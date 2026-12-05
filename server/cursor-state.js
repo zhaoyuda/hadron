@@ -18,9 +18,23 @@
 //              "[a] Trust this workspace" / "[q] Quit"
 // Anything else while cursor-agent runs is "unknown": the reducer holds its
 // state and the detector says so (warnOnce + `hadron doctor`).
+//
+// Grok Build (cursor-agent became a symlink to ~/.grok/bin/agent-host, a native
+// binary — "grok 2.0.x [unified]", 2026-12) draws another screen, read by
+// readGrok below (fixtures grok-*.txt, captured 2026-12-05 on 2.0.13):
+//   composer   a ╭─╮ box whose first row is "│ ❯ <draft> │", the model on its
+//              bottom border "╰──── Grok 4.7 ─╯"; under it one hint row —
+//              "Ctrl+c:cancel" in it while a turn runs, with a "⠹ Thinking… 0.1s
+//              … [stop]" line above the box
+//   dialog     rows behind a "┃" gutter ending in a hint row: options
+//              "3 (●) Yes, proceed" (approval: "1/5:select │ Tab:next option")
+//              or "1 (○) Red" (ask_user_question: "Enter:submit")
+//   sign-in    "Choose a sign-in method" / "Sign in with your Cursor account …
+//              Waiting for approval…" — blocked "Login needed"
+//   context    "16k / 256k │ [Dashboard]" on the top row
 import { execFile } from "child_process";
-import { accessSync, statSync, constants as fsc } from "fs";
-import { join, delimiter, isAbsolute } from "path";
+import { accessSync, statSync, realpathSync, constants as fsc } from "fs";
+import { join, delimiter, isAbsolute, basename } from "path";
 import { homedir } from "os";
 
 export const CURSOR_PLACEHOLDERS = ["Add a follow-up", "Plan, search, build anything"];
@@ -75,6 +89,107 @@ function readTrust(lines, end) {
   return null;
 }
 
+// ── Grok Build ──────────────────────────────────────────────────────────────
+const G_BOX_BOTTOM_RE = /^\s*╰─(.*)─╯\s*$/;
+const G_BOX_TOP_RE = /^\s*╭─+╮\s*$/;
+const G_BOX_ROW_RE = /^\s*│(.*)│\s*$/;
+const G_GUTTER_RE = /^\s*┃(.*)$/;
+// An option row: "3 (●) Yes, proceed", a keyless "(○) …", or a multi-select "[x] …".
+const G_OPTION_RE = /^\s*([0-9a-z])?\s*(?:\(([○●])\)|\[([ xX✓✔])\])\s+(.*)$/;
+const G_DIALOG_HINT_RE = /\b\d+\/\d+:select\b|\bEnter:submit\b|\bTab:next (?:option|answer)\b/;
+const G_CANCEL_HINT_RE = /\bCtrl\+c:cancel\b/;
+const G_STOP_RE = /\[stop\]\s*$/;
+const G_SIGNIN_RE = /Choose a sign-in method|Sign in with your Cursor account|Sign in to Grok|Use a Cursor or xAI API key/;
+const G_TRUST_RE = /Do you trust the contents of this directory\?/;
+const G_TRUST_YES_RE = /\by\s+Yes, proceed\b|Enter or y to trust/;
+const G_CONTEXT_RE = /(\d+(?:\.\d+)?)([kM]?) \/ (\d+(?:\.\d+)?)([kM]?)\s+│/;
+const G_WINDOW = 40;
+// Sign-in screens pin their text to the top and the "… | Quit Ctrl+q" footer to
+// the bottom, so the gap grows with the pane: with that footer in the bottom
+// rows the whole capture is searched, without it only the bottom rows.
+const G_SIGNIN_ROWS = 24;
+const G_SIGNIN_FOOTER_RE = /\|\s*Quit Ctrl\+q\s*$/;
+
+const tokens = (n, unit) => Number(n) * (unit === "M" ? 1e6 : unit === "k" ? 1e3 : 1);
+
+// The dialog behind the "┃" gutter, drawn where the composer was: the gutter
+// block ends within the bottom rows (only hint / blank rows under it) and holds
+// at least two option rows. The hint row is not required — its wording varies
+// between dialogs and versions, and a dialog missed here is the worst miss
+// (the agent would read "working" while Grok waits for an answer); it only
+// decides approval vs question.
+function readGrokDialog(lines, end) {
+  let last = end;
+  while (last >= 0 && end - last < 5 && !G_GUTTER_RE.test(lines[last])) last--;
+  if (last < 0 || !G_GUTTER_RE.test(lines[last])) return null;
+  let top = last;
+  while (top > 0 && G_GUTTER_RE.test(lines[top - 1])) top--;
+  const rows = [];
+  for (let i = top; i <= last; i++) rows.push(lines[i].match(G_GUTTER_RE)[1].trim());
+  const options = [];
+  let question = null;
+  for (const t of rows) {
+    if (!t) continue;
+    const o = t.match(G_OPTION_RE);
+    if (o) { options.push({ label: o[4].trim(), key: o[1] || null, selected: o[2] ? o[2] === "●" : /[xX✓✔]/.test(o[3]) }); continue; }
+    if (!options.length && /^›\s/.test(t)) question = t.replace(/^›\s+/, "");
+    else if (!options.length && !question && !/^[│›]/.test(t) && !/^e edit pattern$/.test(t)) question = t;
+  }
+  if (options.length < 2) return null;
+  const hints = lines.slice(last + 1, end + 1).join(" ");
+  const approval = /\d+\/\d+:select|Tab:next option/.test(hints) || options.some((o) => /^Yes, proceed\b|^(?:Always )?allow\b|^(?:No, )?reject\b/i.test(o.label));
+  return { kind: approval ? "approval" : "question", question, options };
+}
+
+function readGrok(lines, end, opts) {
+  const from = Math.max(0, end - G_WINDOW);
+  // The composer box: its bottom border within the last 4 drawn rows.
+  let bottom = -1;
+  for (let i = end; i >= Math.max(0, end - 4); i--) if (G_BOX_BOTTOM_RE.test(lines[i])) { bottom = i; break; }
+  // A dialog is drawn in the composer's place: with the box up, gutter rows are transcript.
+  const dialog = bottom < 0 ? readGrokDialog(lines, end) : null;
+  if (dialog) return { state: "blocked", blockReason: "Needs input", substatus: null, cursorDialog: dialog, dialect: "grok" };
+  // No composer: a full-screen sign-in or trust question (never read while the
+  // composer is up — a reply quoting "Sign in with …" is transcript), in the
+  // bottom rows only.
+  if (bottom < 0) {
+    let footerAt = false;
+    for (let i = end; i >= Math.max(0, end - 3); i--) if (G_SIGNIN_FOOTER_RE.test(lines[i])) footerAt = true;
+    for (let i = end; i >= (footerAt ? 0 : Math.max(0, end - G_SIGNIN_ROWS)); i--) {
+      if (G_SIGNIN_RE.test(lines[i])) return { state: "blocked", blockReason: "Login needed", substatus: null, cursorDialog: { kind: "login" }, dialect: "grok" };
+      // Grok's own trust screen ("y Yes, proceed"); cursor-agent's box ("[a] Trust this workspace") is read below.
+      if (G_TRUST_RE.test(lines[i]) && end - i <= 12 && lines.slice(i, end + 1).some((l) => G_TRUST_YES_RE.test(l))) return { state: "blocked", blockReason: "Needs input", substatus: null, cursorDialog: { kind: "trust" }, dialect: "grok" };
+    }
+    return null;
+  }
+  let top = bottom - 1;
+  while (top >= 0 && G_BOX_ROW_RE.test(lines[top])) top--;
+  if (top < 0 || !G_BOX_TOP_RE.test(lines[top]) || top === bottom - 1) return null;
+  const rows = lines.slice(top + 1, bottom).map((l) => l.match(G_BOX_ROW_RE)[1].trim());
+  if (!/^❯(\s|$)/.test(rows[0])) return null;
+  const text = [rows[0].replace(/^❯\s?/, ""), ...rows.slice(1)].map((r) => r.trim()).filter(Boolean).join(" ");
+  const label = lines[bottom].match(G_BOX_BOTTOM_RE)[1].replace(/─/g, " ").trim();
+  let contextPct = null;
+  // The stats row is the pane's first: read from the top of what was captured.
+  for (let i = 0; i <= top; i++) {
+    const m = lines[i].match(G_CONTEXT_RE);
+    if (m && tokens(m[3], m[4]) > 0) { contextPct = Math.min(100, Math.round((100 * tokens(m[1], m[2])) / tokens(m[3], m[4]))); break; }
+  }
+  const footer = { model: label.split(" · ")[0] || null, contextPct };
+  // No altScreen flag: Grok's own screen on the alternate screen (started without
+  // --no-alt-screen) is Grok, not a full-screen program — nextState would read
+  // an altScreen snap as idle, mid-turn too.
+  const base = { composer: { text, empty: text === "" }, footer, dialect: "grok" };
+  const hints = lines.slice(bottom + 1, end + 1).join(" ");
+  if (G_CANCEL_HINT_RE.test(hints)) return { ...base, state: "working", substatus: null, promptVisible: true };
+  // The "[stop]" line right above the box without the hint (a narrow pane):
+  // working, on fresh content only.
+  for (let i = top - 1; i >= Math.max(0, top - 2); i--) {
+    if (G_STOP_RE.test(lines[i])) return { ...base, state: "working", substatus: null, stale: true, promptVisible: true };
+  }
+  return { ...base, state: null, promptVisible: true, substatus: null };
+}
+
 /**
  * Cursor's screen → a snap the shared reducer (nextState) understands:
  *   { state: "working", substatus, stale?, promptVisible? }
@@ -85,9 +200,14 @@ function readTrust(lines, end) {
  * {model, contextPct} when the stats row is drawn.
  */
 export function detectCursorState(rawLines, opts = {}) {
-  if (opts.altScreen) return { state: "working", substatus: { type: "editor" }, stale: false, altScreen: true };
   const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
   const end = lastDrawn(lines);
+  // Grok Build draws in the alternate screen unless launched --no-alt-screen
+  // (Hadron launches it so; a hand-started one is read there too). Anything
+  // else on the alternate screen is a full-screen program (an editor).
+  const grok = end >= 0 ? readGrok(lines, end, opts) : null;
+  if (grok) return grok;
+  if (opts.altScreen) return { state: "working", substatus: { type: "editor" }, stale: false, altScreen: true };
   if (end < 0) return { state: "unknown" };
 
   const trust = readTrust(lines, end);
@@ -128,12 +248,15 @@ export function detectCursorState(rawLines, opts = {}) {
 // launcher execs bundled node), so there the pane's process tree is asked: a
 // process whose args name cursor-agent's versioned index.js under the pane's
 // shell (depth ≤ 3) IS cursor-agent.
-export const CURSOR_CMD_RE = /^(cursor-agent|agent)$/;
+// Grok Build is a native binary installed as ~/.grok/bin/agent-host with
+// cursor-agent / agent / grok symlinks to it: the pane command is whichever name
+// launched it.
+export const CURSOR_CMD_RE = /^(cursor-agent|agent|agent-host|grok)$/;
 // argv[0] is cursor-agent (by path or name), or an argument is its versioned
 // index.js run by node (flags allowed between) — never a tool whose arguments
 // merely name cursor-agent or its install dir (grep, cat, ls under the pane).
-export const CURSOR_ARGS_RE = /^(?:\S*\/)?node(?:\s+-\S+)*\s+\S*cursor-agent\/versions\/[^/\s]+\/index\.js(?:\s|$)|^(?:\S*\/)?cursor-agent(?:\s|$)/;
-const TREE_CMD_RE = /^(node|cursor-agent|agent)$/;
+export const CURSOR_ARGS_RE = /^(?:\S*\/)?node(?:\s+-\S+)*\s+\S*cursor-agent\/versions\/[^/\s]+\/index\.js(?:\s|$)|^(?:\S*\/)?(?:cursor-agent|agent-host|grok)(?:\s|$)/;
+const TREE_CMD_RE = /^(node|cursor-agent|agent|agent-host|grok)$/;
 
 export const cursorCmdCandidate = (cmd) => TREE_CMD_RE.test(String(cmd || "").trim());
 
@@ -177,6 +300,34 @@ export function resolveCursorAgent(env = process.env) {
   return exe(local) ? local : null;
 }
 
+// Which CLI a cursor launcher runs: "grok" when the binary (symlinks resolved)
+// is Grok Build's agent-host, else "classic" (the node cursor-agent). Decides
+// the launch flags: Grok's --resume refuses an id it has never seen, a new
+// conversation takes --session-id; classic --resume creates it.
+export function cursorDialect(bin) {
+  if (!bin) return "classic";
+  let real = bin;
+  try { real = realpathSync(bin); } catch {}
+  return /^(agent-host|grok)(?:-[\w.-]+)?$/.test(basename(real)) ? "grok" : "classic";
+}
+
+// A launcher's argv → its dialect: argv[0] as given when absolute, else the
+// first absolute PATH entry holding it (a wrapper script reads "classic").
+export function launcherDialect(argv, env = process.env) {
+  const bin = Array.isArray(argv) ? argv[0] : null;
+  if (!bin) return "classic";
+  if (isAbsolute(bin)) return cursorDialect(bin);
+  if (bin.includes("/")) return "classic";
+  // Resolved like resolveCursorAgent: absolute PATH entries, then ~/.local/bin
+  // (a launchd / systemd server's PATH often lacks it).
+  const dirs = [...String(env.PATH || "").split(delimiter), join(env.HOME || homedir(), ".local", "bin")];
+  for (const dir of dirs) {
+    if (!isAbsolute(dir)) continue;
+    try { if (statSync(join(dir, bin)).isFile()) return cursorDialect(join(dir, bin)); } catch {}
+  }
+  return "classic";
+}
+
 // Why a paste into this cursor screen must wait (null = safe): Enter on the
 // approval box ANSWERS it ("Run (once)" — V0, the text is lost), an unknown
 // screen is never typed into, and text already in the box would join the
@@ -184,8 +335,14 @@ export function resolveCursorAgent(env = process.env) {
 // queues it as a follow-up and sends it after the turn.
 export function cursorPasteHold(snap) {
   if (!snap || snap.state === "unknown") return "cursor-agent shows a screen Hadron cannot read";
-  if (snap.state === "blocked") return snap.cursorDialog?.kind === "trust" ? "cursor-agent is asking whether to trust this folder" : "cursor-agent is waiting for an approval";
-  if (snap.altScreen) return "cursor-agent's pane is in a full-screen program";
+  if (snap.state === "blocked") {
+    const k = snap.cursorDialog?.kind;
+    return k === "trust" ? "cursor-agent is asking whether to trust this folder"
+      : k === "login" ? "cursor-agent is waiting for a sign-in"
+      : k === "question" ? "cursor-agent is asking a question"
+      : "cursor-agent is waiting for an approval";
+  }
+  if (snap.altScreen && snap.dialect !== "grok") return "cursor-agent's pane is in a full-screen program";
   if (!snap.composer || !snap.composer.empty) return "cursor-agent's input box holds text — a paste would join it";
   return null;
 }

@@ -1,0 +1,40 @@
+
+  main ~/work/proj                                                                                 16k / 256k │ [Dashboard]
+
+
+     ❯ Use the shell tool to run exactly: curl -sI https://example.com | head -3                                                 2:19 AM
+
+
+     ◈ Ran fetch example.com response headers
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+   ⠙ Waiting for response… 0.5s                                                                                         2.9s ⇣16.8k [stop]
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                                                                                    │
+  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Grok 4.7 ─╯
+
+  Shift+Tab:mode  │  Ctrl+c:cancel  │  Ctrl+x:shortcuts                                                                          [unified]
+

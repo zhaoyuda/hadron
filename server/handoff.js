@@ -5,6 +5,8 @@
 // and any messages still queued for it — so a claude at its usage limit spends
 // nothing on it. Pure functions here; the route lives in index.js.
 import { readdirSync, statSync, openSync, readSync, closeSync } from "fs";
+import { execFile } from "child_process";
+import { realpathSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 
@@ -89,6 +91,45 @@ export function exchangesFromCursorTranscript(file, n = EXCHANGES) {
     } else if (rec.role === "assistant" && cur && parts.length) cur.reply.push(parts.join("\n"));
   }
   return out.slice(-n).map((x) => ({ user: x.user, reply: x.reply.join("\n\n") }));
+}
+
+// Grok Build keeps its conversation in sqlite; `grok export <id>` prints it as
+// Markdown — "## User" / "## Assistant" / "## Tools" sections (2.0.13). Tools
+// sections are left out like claude's tool calls; a "## …" inside a fenced
+// code block is text.
+export function exchangesFromGrokExport(md, n = EXCHANGES) {
+  const out = [];
+  let cur = null, sect = null, buf = [], fence = null; // fence = the opening run ("```", "~~~~")
+  const flush = () => {
+    const t = buf.join("\n").trim();
+    buf = [];
+    if (!t) return;
+    if (sect === "User") { cur = { user: t, reply: [] }; out.push(cur); }
+    else if (sect === "Assistant" && cur) cur.reply.push(t);
+  };
+  for (const line of String(md || "").split("\n")) {
+    const f = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    // A fence closes only on the same character, at least as long (CommonMark).
+    if (f && !fence) fence = f[1];
+    else if (f && f[1][0] === fence[0] && f[1].length >= fence.length && !line.trim().slice(f[1].length).trim()) fence = null;
+    const h = !fence && line.match(/^## (User|Assistant|Tools)\s*$/);
+    if (h) { flush(); sect = h[1]; continue; }
+    buf.push(line);
+  }
+  flush();
+  return out.slice(-n).map((x) => ({ user: x.user, reply: x.reply.join("\n\n") }));
+}
+
+// Run `<bin> export <id>` (async, bounded) → Markdown | null. The id is a uuid
+// Hadron checked; the binary is the cursor launcher's own.
+export function grokExport(bin, id, cwd, exec = execFile) {
+  return new Promise((resolve) => {
+    if (!bin || !/^[0-9a-fA-F-]{8,64}$/.test(String(id))) return resolve(null);
+    // The real binary, not the cursor-agent symlink (a multi-call binary may read argv[0]).
+    let real = bin;
+    try { real = realpathSync(bin); } catch {}
+    exec(real, ["export", String(id)], { cwd, timeout: 20_000, maxBuffer: 16 << 20 }, (err, out) => resolve(err ? null : String(out)));
+  });
 }
 
 const BACKEND_NAME = { claude: "Claude Code", cursor: "Cursor (cursor-agent)" };

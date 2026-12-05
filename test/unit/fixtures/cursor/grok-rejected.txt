@@ -1,0 +1,40 @@
+
+  main ~/work/proj                                                                                 17k / 256k │ [Dashboard]
+
+
+     ❯ Use the shell to run exactly: rm /work/proj/b.txt        2:21 AM
+       
+
+
+     ◈ Rejected rm /work/proj/b.txt
+
+     Turn cancelled because a permission was denied in 23s.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                                                                                    │
+  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Grok 4.7 ─╯
+
+  Shift+Tab:mode  │  Ctrl+x:shortcuts                                                                                            [unified]
+

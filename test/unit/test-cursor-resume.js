@@ -9,8 +9,9 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { cursorChatsDir, cursorChatMeta, cursorChatExists, newestCursorChat, cursorTranscriptFor, cursorIsUp, CursorRuntimeTracker, CHAT_POLL_MS, CHAT_POLL_NO_ID_MS } from "../../server/cursor-resume.js";
+import { cursorChatsDir, cursorChatMeta, cursorChatExists, newestCursorChat, cursorTranscriptFor, cursorIsUp, CursorRuntimeTracker, CHAT_POLL_MS, CHAT_POLL_NO_ID_MS, grokHome, grokSessionsDir, grokSessionMeta, newestGrokSession, cursorStore } from "../../server/cursor-resume.js";
 import { decideResume } from "../../server/resume.js";
+import { exchangesFromGrokExport, grokExport } from "../../server/handoff.js";
 
 let passed = 0, failed = 0;
 function ok(cond, msg) { if (cond) { passed++; console.log(`  ✓ ${msg}`); } else { failed++; console.log(`  ✗ ${msg}`); } }
@@ -142,6 +143,70 @@ for (const id of [A, B, C]) rmChat(id);
   tick("node"); tick("node"); tick("node", CHAT_POLL_NO_ID_MS + 1);
   ok(s.runtime.desiredRuntime === "cursor", "node with cursorProc true is (macOS)");
   ok(s.runtime.sessionId === B && s.runtime.confidence === "correlated", "no id + exclusive cwd: cursor-agent started by hand adopts the chat with a turn since it came up");
+}
+
+console.log("\n3b. Grok Build's session store");
+{
+  const GH = join(HOME, ".grok");
+  ok(grokHome({}, "/h") === "/h/.grok" && grokHome({ GROK_HOME: "/g" }, "/h") === "/g" && grokHome({ GROK_HOME: "rel" }, "/h") === "/h/.grok", "GROK_HOME (absolute) else ~/.grok");
+  ok(grokSessionsDir(GH) === join(GH, "agent-host", "sessions"), "sessions under agent-host/sessions");
+  const sess = (id, { turns, updatedAtMs = 0, paths = [CWD], archived = false, raw } = {}) => {
+    const d = join(grokSessionsDir(GH), id);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "meta.json"), raw ?? JSON.stringify({ schemaVersion: 1, sessionId: id, createdAtMs: 1, updatedAtMs, title: "t", isArchived: archived, workspacePaths: paths }));
+    if (turns != null) writeFileSync(join(d, "usage.json"), JSON.stringify({ session: { turnCount: turns } }));
+  };
+  sess(A, { updatedAtMs: 1000 });
+  ok(JSON.stringify(grokSessionMeta(CWD, A, GH)) === JSON.stringify({ hasConversation: false, updatedAtMs: 1000 }), "meta.json without usage.json → no conversation yet");
+  sess(A, { updatedAtMs: 2000, turns: 3 });
+  ok(grokSessionMeta(CWD, A, GH)?.hasConversation === true, "usage.json turnCount > 0 → has a conversation");
+  sess(B, { paths: ["/elsewhere"], turns: 1 });
+  ok(grokSessionMeta(CWD, B, GH) === null, "a session opened in another folder → null");
+  sess(B, { paths: [], turns: 1 });
+  ok(grokSessionMeta(CWD, B, GH) === null, "a session naming no folder → null (the store is global)");
+  sess(B, { archived: true, turns: 1 });
+  ok(grokSessionMeta(CWD, B, GH) === null, "an archived session → null");
+  sess(B, { raw: "{torn" });
+  ok(grokSessionMeta(CWD, B, GH) === null && grokSessionMeta(CWD, "../x", GH) === null && grokSessionMeta(CWD, C, GH) === null, "torn / path-shaped / absent → null");
+  sess(B, { updatedAtMs: 5000, turns: 1 });
+  sess(C, { updatedAtMs: 9000 });
+  ok(newestGrokSession(CWD, 0, GH)?.chatId === B && newestGrokSession(CWD, 6000, GH) === null, "newest session with a turn in this folder, since a time");
+  ok(cursorStore("grok").dialect === "grok" && cursorStore("other").dialect === "classic" && cursorStore("classic").where(CWD) === cursorChatsDir(CWD), "cursorStore by dialect");
+  // The tracker on the Grok store: launch id first, the first turn, /clear follow.
+  const s = { id: "g1", cwd: CWD };
+  let t = 1_000_000;
+  const tr = new CursorRuntimeTracker(s, { save: () => {}, cwdShared: () => false, chatMeta: (cwd, id) => grokSessionMeta(cwd, id, GH), newestChat: (cwd, since) => newestGrokSession(cwd, since, GH), where: () => grokSessionsDir(GH), now: () => t });
+  const tick = (cmd, ms = 1000) => { t += ms; tr.observe(cmd); };
+  const D = "dddddddd-eeee-4fff-8aaa-bbbbbbbbbbbb";
+  tick("agent-host"); tick("agent-host"); tick("agent-host");
+  ok(s.runtime.desiredRuntime === "cursor", "agent-host up three polls → desiredRuntime cursor");
+  tr.recordSpawnedSession(D);
+  sess(D, { updatedAtMs: t });
+  tick("agent-host", CHAT_POLL_NO_ID_MS + 1);
+  ok(s.runtime.sessionId === D && !s.runtime.transcriptSeen, "--session-id launch recorded; no turn yet");
+  sess(D, { updatedAtMs: t, turns: 1 });
+  tick("agent-host", CHAT_POLL_MS + 1);
+  ok(s.runtime.transcriptSeen === true, "first turn (usage.json) → transcriptSeen");
+  s.state = "working"; tick("grok", 1000); s.state = "idle";
+  sess(B, { updatedAtMs: t + 10, turns: 1 });
+  tick("grok", CHAT_POLL_MS + 1);
+  ok(s.runtime.sessionId === B && s.runtime.confidence === "correlated", "a newer session with a turn while working → followed");
+}
+
+console.log("\n3c. handoff from Grok: `grok export`");
+{
+  const md = "## User\n\nfirst ask\n\n## Assistant\n\nOn it.\n\n## Tools\n\n- Execute: ls\n\n## Assistant\n\nDone:\n\n```\n## User\nnot a heading\n```\n\n## User\n\nsecond\n\n## Assistant\n\nok";
+  const x = exchangesFromGrokExport(md);
+  ok(x.length === 2 && x[0].user === "first ask" && x[1].user === "second" && x[1].reply === "ok", "## User / ## Assistant sections → exchanges");
+  ok(x[0].reply.startsWith("On it.\n\nDone:") && x[0].reply.includes("## User\nnot a heading") && !x[0].reply.includes("Execute"), "Tools left out; a heading inside a code fence is text");
+  const nested = exchangesFromGrokExport("## User\n\nshow an export\n\n## Assistant\n\n````md\n```\n## User\nquoted\n```\n````\n\n## User\n\nnext");
+  ok(nested.length === 2 && nested[0].reply.includes("## User\nquoted") && nested[1].user === "next", "a ``` inside a ```` fence does not close it");
+  ok(exchangesFromGrokExport("").length === 0 && exchangesFromGrokExport("## Assistant\n\norphan").length === 0, "nothing / a reply with no prompt → none");
+  const calls = [];
+  const fake = (bin, args, opts, cb) => { calls.push([bin, args, opts.cwd]); cb(null, "## User\n\nhi\n"); };
+  ok((await grokExport("/b/agent-host", A, CWD, fake)) === "## User\n\nhi\n" && JSON.stringify(calls[0]) === JSON.stringify(["/b/agent-host", ["export", A], CWD]), "grokExport runs `<bin> export <id>` in the cwd");
+  ok((await grokExport("/b/agent-host", "--help", CWD, fake)) === null && calls.length === 1, "a non-id is never passed");
+  ok((await grokExport("/b/agent-host", A, CWD, (b, a, o, cb) => cb(new Error("x")))) === null, "a failed export → null");
 }
 
 console.log("\n4. decideResume per runtime");

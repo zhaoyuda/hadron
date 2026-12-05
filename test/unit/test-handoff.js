@@ -159,9 +159,39 @@ while IFS= read -r line; do
 done
 `);
 chmodSync(CFIXTURE, 0o755);
+// Grok Build (cursor-agent's successor): a binary named agent-host. --session-id
+// <id> starts a NEW session, --resume <id> opens an existing one; both write the
+// session store under ~/.grok/agent-host/sessions/<id>/; `export <id>` prints the
+// conversation as Markdown.
+// Grok draws to the pane's width; the 190-column capture is narrowed to fit an 80-column pane.
+writeFileSync(join(CUR, "grok-idle.txt"), readFileSync(new URL("./fixtures/cursor/grok-idle.txt", import.meta.url), "utf-8").replace(/\n+$/, "\n").split("\n").map((l) => l.replace(/([─ ])\1{29,}/g, (m) => m.slice(0, 30)).slice(0, 78)).join("\n"));
+const GFIXTURE = join(FIX, "agent-host");
+writeFileSync(GFIXTURE, `#!/usr/bin/env bash
+if [ "$1" = "export" ]; then printf '## User\\n\\nwrite c()\\n\\n## Assistant\\n\\nOn it.\\n\\n## Tools\\n\\n- Execute: cargo test\\n\\n## Assistant\\n\\nc() written, grok says green\\n'; exit 0; fi
+if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a agent-host bash "$0" "$@"; fi
+LOG="$1"; D="$2"; shift 2
+S=""; MODE=""
+while [ $# -gt 0 ]; do case "$1" in --session-id) MODE=NEW; S="$2"; shift;; --resume) MODE=RESUME; S="$2"; shift;; --no-alt-screen) printf 'INLINE\\n' >> "$LOG";; esac; shift; done
+G="$HOME/.grok/agent-host/sessions/$S"
+if [ -n "$S" ]; then
+  if [ "$MODE" = RESUME ] && [ ! -f "$G/meta.json" ]; then printf 'NO SESSION %s\\n' "$S" >> "$LOG"; exit 1; fi
+  mkdir -p "$G"; T0=$(date +%s)
+  printf '{"schemaVersion":1,"sessionId":"%s","createdAtMs":%s000,"updatedAtMs":%s000,"isArchived":false,"workspacePaths":["%s"]}' "$S" "$T0" "$T0" "$PWD" > "$G/meta.json"
+  printf '%s %s\\n' "$MODE" "$S" >> "$LOG"
+fi
+paint() { printf '\\e[2J\\e[H'; cat "$D/$1.txt"; }
+paint grok-idle
+while IFS= read -r line; do
+  [ -n "$S" ] && printf '{"session":{"turnCount":1}}' > "$G/usage.json"
+  if [ -z "$line" ]; then printf '<ENTER>\\n' >> "$LOG"; else printf '%s\\n' "$line" >> "$LOG"; fi
+  paint grok-idle
+done
+`);
+chmodSync(GFIXTURE, 0o755);
+const GLOG = join(T, "grok-input.log");
 writeFileSync(join(WS, ".hadron", "config.json"), JSON.stringify({
   name: "handoff", groups: ["Workers"],
-  launchers: { "cc-fix": { argv: [FIXTURE, LOG], kind: "claude" }, "cur-fix": { argv: [CFIXTURE, CLOG, CUR], kind: "cursor" } },
+  launchers: { "cc-fix": { argv: [FIXTURE, LOG], kind: "claude" }, "cur-fix": { argv: [CFIXTURE, CLOG, CUR], kind: "cursor" }, "grok-fix": { argv: [GFIXTURE, GLOG, CUR], kind: "cursor" } },
   launchCommand: "cc-fix",
 }, null, 2));
 const git = (...a) => execFileSync("git", ["-C", PROJ, ...a], { stdio: "ignore", env: { ...process.env, HOME, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
@@ -334,6 +364,34 @@ async function live() {
   tmuxSafe(["send-keys", "-t", paneOf(pid), "C-c"]);
   ok(await until(() => onDisk(pid).runtime?.cleanExitAt && onDisk(pid).runtime.desiredRuntime === "shell", 15000), "cursor-agent → shell: clean-exit tombstone on the record");
   ok(await until(async () => /exited cleanly/.test((await doctorRow(pid)).message || ""), 8000), "…doctor says it exited cleanly");
+
+  console.log("\n6c. Grok Build (cursor-agent's successor)");
+  {
+    const d = await api("POST", "/api/sessions", { name: "delta", cwd: PROJ, launchCommand: "cc-fix", group: "Workers", task: "grok port", autostart: true });
+    const did = d.json.id;
+    ok(await until(async () => (await listed(did))?.state === "idle", 15000), "a second claude source, idle");
+    const gh = await handoff(did, { to: "cursor", launchCommand: "grok-fix" });
+    const gp = gh.json?.peer?.id;
+    ok(gh.status === 200 && gp === `${did}-cursor`, `handoff to the Grok launcher (${gh.status} ${gh.json?.error || ""})`);
+    const gchat = onDisk(gp).runtime?.sessionId;
+    ok(UUID.test(String(gchat)) && await until(() => read(GLOG).includes(`NEW ${gchat}`), 10000) && read(GLOG).includes("INLINE"), "Grok was launched --no-alt-screen --session-id <the id Hadron picked> (a NEW session, never --resume)");
+    ok(await until(() => read(GLOG).includes("# Handoff from Claude Code"), 20000) && await until(() => read(GLOG).includes("<ENTER>"), 5000), "the Grok box composer took the handoff and Enter");
+    ok(await until(() => onDisk(gp).runtime?.transcriptSeen === true && onDisk(gp).runtime.observedRuntime === "cursor", 12000), `checkpoint: running, the Grok session has a turn (usage.json) (${JSON.stringify({ ...onDisk(gp).runtime, sessionId: "…" })})`);
+    ok(await until(async () => /resumes as authoritative$/.test((await doctorRow(gp)).message || ""), 15000), `doctor green for the Grok agent, no claude-transcript note (${JSON.stringify(await doctorRow(gp))})`);
+    ok(await until(async () => ["idle", "done"].includes((await listed(gp))?.state), 8000), "the Grok screen reads idle");
+    const gb = await handoff(gp, { to: "claude" });
+    const gback = gb.status === 200 ? read(join(WS, gb.json.file)) : "";
+    ok(gback.includes("**User:**\nwrite c()") && gback.includes("On it.\n\nc() written, grok says green") && !gback.includes("cargo test"), `the way back carries \`grok export\`'s exchanges, tools left out (${gb.status} ${gb.json?.error || ""})`);
+    // Reboot with the Grok pane gone → relaunched with --resume <the same session>.
+    await api("POST", `/api/sessions/${gp}/unpark`).catch(() => {});
+    await api("PATCH", `/api/sessions/${gp}`, { parked: false });
+    { const g = new Promise((r) => server.once("exit", r)); server.kill("SIGTERM"); await g; }
+    tmuxSafe(["kill-session", "-t", `=${paneOf(gp)}`]);
+    const GLEN = read(GLOG).length;
+    await startServer("handoff-boot-3");
+    ok(await until(() => read(GLOG).slice(GLEN).includes(`RESUME ${gchat}`), 20000), `after a reboot Grok is relaunched --resume <the same session> (${JSON.stringify(read(GLOG).slice(GLEN).replace(/[0-9a-f-]{36}/g, "<id>").slice(0, 200))})`);
+    ok(read(GLOG).slice(GLEN).includes("INLINE") && !read(GLOG).includes("NO SESSION"), "…inline, and the session was there to open");
+  }
 
   console.log("\n7. no leaks");
   ok(!serverLog.includes(TOKEN), "server log carries no token");

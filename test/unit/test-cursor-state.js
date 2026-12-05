@@ -9,13 +9,19 @@
  * Ctrl+C, and a bad --model (cursor-agent printed its model list and exited:
  * nothing it would draw as its own screen → "unknown").
  *
+ * grok-*.txt are Grok Build 2.0.13 captures (cursor-agent's successor, OCI
+ * 2026-12-05, launched --no-alt-screen): sign-in chooser and browser wait, the
+ * fresh / idle / drafted box composer, a turn thinking and waiting, the
+ * permission dialog (rm), the ask_user_question dialog, the prompt after a
+ * rejected permission.
+ *
  * Run: node test/unit/test-cursor-state.js
  */
-import { readFileSync, mkdtempSync, writeFileSync, chmodSync, mkdirSync, rmSync } from "fs";
+import { readFileSync, mkdtempSync, writeFileSync, chmodSync, mkdirSync, rmSync, symlinkSync } from "fs";
 import { join, dirname, relative } from "path";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
-import { detectCursorState, cursorUnderPid, cursorPasteHold, resolveCursorAgent, cursorCmdCandidate, CURSOR_CMD_RE } from "../../server/cursor-state.js";
+import { detectCursorState, cursorUnderPid, cursorPasteHold, resolveCursorAgent, cursorCmdCandidate, CURSOR_CMD_RE, cursorDialect, launcherDialect } from "../../server/cursor-state.js";
 import { nextState, StateDetector, CURSOR_UNKNOWN_POLLS } from "../../server/state-detector.js";
 import { firedWarnings, resetWarnOnce } from "../../server/log.js";
 
@@ -94,7 +100,91 @@ ok(detectCursorState(fx("05-run-1"), { altScreen: true }).altScreen === true, "a
   ok(detectCursorState(lines).state === "unknown", "a composer row above the bottom window is a ghost → unknown");
 }
 
+console.log("\n── Grok Build screens ──");
+{
+  const s = read("grok-signin-menu");
+  ok(s.state === "blocked" && s.blockReason === "Login needed" && s.cursorDialog?.kind === "login", "sign-in chooser → blocked Login needed");
+  ok(read("grok-signin-wait").blockReason === "Login needed", "browser sign-in wait → Login needed");
+  ok(detectCursorState(fx("grok-signin-menu"), { altScreen: true }).blockReason === "Login needed", "…read on the alternate screen too (a hand-started grok)");
+}
+{
+  const s = read("grok-fresh");
+  ok(s.state === null && s.promptVisible && s.composer?.empty === true && s.composer.text === "", "fresh box composer → at the prompt, empty");
+  ok(s.footer?.model === "Grok 4.7" && s.footer.contextPct === 0, "model from the box border, context from \"0 / 256k\"");
+  ok(s.dialect === "grok", "snap says the dialect");
+  const i = read("grok-idle");
+  ok(i.state === null && i.composer.empty && i.footer.contextPct === 6, "after a turn: idle, 16k / 256k → 6%");
+  const d = read("grok-draft");
+  ok(d.state === null && !d.composer.empty && d.composer.text === "Run the shell command: touch made-by-grok.txt", "a draft in the box");
+  ok(read("grok-rejected").state === null, "after a rejected permission → at the prompt");
+}
+{
+  ok(read("grok-thinking").state === "working" && read("grok-waiting").state === "working", "Ctrl+c:cancel under the box → working (Thinking / Waiting for response)");
+  const noHint = fx("grok-waiting").map((l) => l.replace(/Ctrl\+c:cancel\s+│\s+/, ""));
+  const s = detectCursorState(noHint);
+  ok(s.state === "working" && s.stale === true, "the [stop] line above the box without the hint → working (fresh content only)");
+}
+{
+  const s = read("grok-approval");
+  const d = s.cursorDialog;
+  ok(s.state === "blocked" && s.blockReason === "Needs input" && d?.kind === "approval", "permission dialog → blocked Needs input (approval)");
+  ok(d.question === "Remove the specified b.txt file", "…its question is the › title");
+  ok(d.options.length === 5 && d.options[1].label === "Yes, proceed" && d.options[1].key === "3" && d.options[1].selected, "…options with keys, the ● one selected");
+  ok(d.options[4].key === null && /always-approve/.test(d.options[4].label), "…the keyless always-approve row is kept with key null");
+  const q = read("grok-question");
+  ok(q.state === "blocked" && q.cursorDialog?.kind === "question" && q.cursorDialog.question === "Which color do you prefer?", "ask_user_question → blocked (question)");
+  ok(q.cursorDialog.options.map((o) => o.key).join("") === "12z", "…keys 1, 2, z (type your answer)");
+}
+{
+  // The hint row is not required: a dialog Grok words differently must still block.
+  const qa = fx("grok-question");
+  const qEnd = qa.map((l) => l.trim()).lastIndexOf(qa.map((l) => l.trim()).filter(Boolean).pop());
+  const noHint = qa.slice(0, qEnd).concat(["  Esc:scrollback  │  Shift+x:dismiss"]);
+  const s1 = detectCursorState(noHint);
+  ok(s1.state === "blocked" && s1.cursorDialog?.kind === "question" && s1.cursorDialog.options.length === 3, `question with another hint row → still blocked (${s1.state})`);
+  const ap = fx("grok-approval").map((l) => l.replace(/1\/5:select\s+│\s+Tab:next option/, "↑/↓:select │ Enter:confirm"));
+  const s2 = detectCursorState(ap);
+  ok(s2.state === "blocked" && s2.cursorDialog?.kind === "approval", `approval with another hint row → blocked approval (option labels) (${s2.state})`);
+  const bare = ["  ┃  › Allow write to x.rs?", "  ┃", "  ┃  1 (●) Yes", "  ┃  2 (○) No", "  ┃"];
+  ok(detectCursorState(bare).state === "blocked", "a gutter dialog with no hint row at all → blocked");
+  const multi = ["  ┃  Pick files", "  ┃  a [x] a.rs", "  ┃  b [ ] b.rs", "", "  Space:toggle  │  Enter:submit"];
+  const s3 = detectCursorState(multi);
+  ok(s3.state === "blocked" && s3.cursorDialog.options.map((o) => `${o.key}${o.selected ? "+" : "-"}`).join(" ") === "a+ b-", "multi-select [x] / [ ] options → blocked, checked rows selected");
+  ok(detectCursorState(["  ┃  quoted line", "  ┃  1 (●) only one"]).state !== "blocked", "one option row is not a dialog");
+}
+{
+  // Grok on the alternate screen (started without --no-alt-screen) is Grok: mid-turn stays working.
+  const s = detectCursorState(fx("grok-waiting"), { altScreen: true });
+  ok(s.state === "working" && !s.altScreen, "grok working on the alternate screen → working, no altScreen flag");
+  const d = nextState({ current: "working", blockReason: undefined, notWorking: 0, inconclusive: 0, blockedHits: 0, shellHits: 0 }, { cmd: "agent-host", snap: s, contentChanged: true, canTransition: true, agent: true });
+  ok(!d || d.state === undefined || d.state === "working", `…and the reducer keeps it working (${JSON.stringify(d)})`);
+  // A tall pane: the sign-in text pinned to the top, the footer to the bottom.
+  for (const name of ["grok-signin-wait", "grok-signin-menu"]) {
+    const l = fx(name), fi = l.findIndex((x) => /Quit Ctrl\+q/.test(x));
+    const tall = [...l.slice(0, fi), ...Array(40).fill(""), ...l.slice(fi)];
+    const st = detectCursorState(tall);
+    ok(st.state === "blocked" && st.blockReason === "Login needed", `${name} on a ${tall.length}-row pane → Login needed (${st.state})`);
+  }
+  // A reply quoting a stats-like line does not move the context reading (the header's wins).
+  const ctx = fx("grok-idle"), top = ctx.findIndex((x) => /╭/.test(x));
+  const quoted = [...ctx.slice(0, top), "  | 150k / 200k │ x |", ...ctx.slice(top)];
+  ok(detectCursorState(quoted).footer?.contextPct === detectCursorState(ctx).footer?.contextPct, "a quoted '150k / 200k │' line under the header leaves contextPct alone");
+  // A sign-in phrase far above the bottom (transcript) with no composer is not a sign-in.
+  ok(detectCursorState(["Sign in with your Cursor account", ...Array(30).fill("text")]).blockReason !== "Login needed", "sign-in text 30 rows up → not Login needed");
+}
+{
+  // Transcript text quoting a dialog or a sign-in is not one while the composer is up.
+  const quote = fx("grok-idle").slice();
+  const at = quote.findIndex((l) => /╭/.test(l));
+  quote.splice(at, 0, "  Sign in with your Cursor account in your browser.", "  ┃  3 (●) Yes, proceed", "  ┃  4 (○) No, reject");
+  ok(detectCursorState(quote).state === null, "sign-in / dialog text above the composer is transcript → at the prompt");
+}
+
 console.log("\n── paste guard ──");
+ok(cursorPasteHold(read("grok-idle")) === null && cursorPasteHold(read("grok-waiting")) === null, "grok: empty box idle or mid-turn → paste (Grok queues it)");
+ok(/approval/.test(cursorPasteHold(read("grok-approval")) || "") && /question/.test(cursorPasteHold(read("grok-question")) || "") && /sign-in/.test(cursorPasteHold(read("grok-signin-menu")) || ""), "grok: approval / question / sign-in → hold");
+ok(/holds text/.test(cursorPasteHold(read("grok-draft")) || ""), "grok: a draft → hold");
+ok(cursorPasteHold(detectCursorState(fx("grok-idle"), { altScreen: true })) === null, "grok on the alternate screen at its empty box → paste");
 ok(cursorPasteHold(read("02-idle")) === null, "empty composer at the prompt → paste");
 ok(cursorPasteHold(read("05-run-1")) === null, "working with an empty box → paste (cursor-agent queues it as a follow-up)");
 ok(/approval/.test(cursorPasteHold(read("12-perm-1")) || ""), "approval box → hold (Enter would answer it)");
@@ -121,6 +211,27 @@ const MAC_ARGS = "/Users/x/.local/bin/cursor-agent --use-system-ca /Users/x/.loc
   ok(!cursorUnderPid(` 100 1 -zsh\n 101 100 tail -f /tmp/cursor-agent\n`, 100), "a file named cursor-agent in another program's args → not found");
   ok(!cursorUnderPid(` 100 1 -zsh\n 101 100 grep -r x /h/.local/share/cursor-agent/versions/2026.11.22-e9042b2/index.js\n`, 100), "a tool reading cursor's index.js → not found");
   ok(cursorUnderPid(` 100 1 -zsh\n 101 100 /h/.local/share/cursor-agent/versions/2026.11.22-e9042b2/node --use-system-ca /h/.local/share/cursor-agent/versions/2026.11.22-e9042b2/index.js\n`, 100), "node (with flags) running the versioned index.js → found");
+}
+
+ok(["agent-host", "grok"].every((c) => CURSOR_CMD_RE.test(c) && cursorCmdCandidate(c)), "Grok Build's agent-host / grok pane commands are the process");
+ok(cursorUnderPid("10 1 zsh\n11 10 /home/u/.grok/bin/agent-host --no-alt-screen -s x\n", 10), "agent-host under the pane (process tree)");
+
+console.log("\n── dialect ──");
+{
+  const d = mkdtempSync(join(tmpdir(), "cursor-dialect-"));
+  const grokBin = join(d, ".grok", "bin"); mkdirSync(grokBin, { recursive: true });
+  writeFileSync(join(grokBin, "agent-host"), "#!/bin/sh\n"); chmodSync(join(grokBin, "agent-host"), 0o755);
+  const lb = join(d, "lbin"); mkdirSync(lb);
+  symlinkSync(join(grokBin, "agent-host"), join(lb, "cursor-agent"));
+  writeFileSync(join(lb, "classic"), "#!/bin/sh\n"); chmodSync(join(lb, "classic"), 0o755);
+  ok(cursorDialect(join(lb, "cursor-agent")) === "grok", "cursor-agent → symlink to agent-host → grok");
+  ok(cursorDialect(join(lb, "classic")) === "classic" && cursorDialect(null) === "classic" && cursorDialect(join(d, "nope")) === "classic", "anything else → classic");
+  ok(launcherDialect(["cursor-agent"], { PATH: lb, HOME: join(d, "nohome") }) === "grok" && launcherDialect([join(lb, "cursor-agent")]) === "grok", "launcher argv: bare name via absolute PATH, or absolute path");
+  const home = join(d, "home"); mkdirSync(join(home, ".local", "bin"), { recursive: true });
+  symlinkSync(join(grokBin, "agent-host"), join(home, ".local", "bin", "agent"));
+  ok(launcherDialect(["agent"], { PATH: "/usr/bin", HOME: home }) === "grok", "a bare name not on PATH → ~/.local/bin (like resolveCursorAgent)");
+  ok(launcherDialect(["cursor-agent"], { PATH: relative(process.cwd(), lb), HOME: join(d, "nohome") }) === "classic" && launcherDialect(["./cursor-agent"], { PATH: lb, HOME: join(d, "nohome") }) === "classic", "relative PATH entry / relative path → classic");
+  rmSync(d, { recursive: true, force: true });
 }
 
 console.log("\n── resolveCursorAgent ──");

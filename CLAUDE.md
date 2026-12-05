@@ -593,7 +593,17 @@ npm test
 #                            /message: a paste into claude's dialog field is not proven and the field is one line;
 #                            -l is reliable only for short text, hence the cap); no token → 401)
 #   + test-cursor-state.js  (cursor backend — server/cursor-state.js over real cursor-agent 2026.11.x captures
-#                            (fixtures/cursor): trust box / approval box (a right-aligned hint under it ignored) → blocked
+#                            and Grok Build 2.0.13 ones (fixtures/cursor/grok-*, cursor-agent's successor: one backend, two
+#                            dialects — cursorDialect = "grok" when the launcher's realpath basename is agent-host|grok,
+#                            launcherDialect resolves a bare argv[0] through absolute PATH entries only): Grok's box composer
+#                            (╭─╮ / │ ❯ draft │ / ╰── Grok 4.7 ─╯, model from the border, context from "16k / 256k") → at the
+#                            prompt; "Ctrl+c:cancel" under the box → working, a "[stop]" line right above it alone → working
+#                            stale; a ┃-gutter dialog over a hint row (blank rows between skipped) → blocked "Needs input" with
+#                            cursorDialog approval (1/5:select · "Yes, proceed") or question (Tab:next answer), options keyed
+#                            1-9/a-z, keyless rows key null; sign-in screens with no composer → blocked "Login needed" {kind
+#                            login}; sign-in / dialog text above a drawn composer is transcript; Grok is read on the alternate
+#                            screen too; paste hold names approval / question / sign-in; agent-host / grok are process names
+#                            (pane command and argv[0]). Classic (fixtures/cursor): trust box / approval box (a right-aligned hint under it ignored) → blocked
 #                            "Needs input" with cursorDialog {kind, question, options[{label, key, selected}]}; "ctrl+c to
 #                            stop" on the bottom-most "→" composer row → working, a spinner above it without the hint →
 #                            working stale; the composer → at the prompt with composer {text, empty} (the two placeholders
@@ -621,7 +631,13 @@ npm test
 #                            when:idle → 400, /interrupt → 409; outside the suites: the annotation review trigger refuses a
 #                            cursor agent (dispatchError, nothing typed), a respawn on the other backend drops runtime/draft/
 #                            outbox, doctor's "not found on PATH" row only for the builtin `cursor` launcher)
-#   + test-cursor-resume.js (cursor identity + resume — server/cursor-resume.js: chats dir = md5 of the absolute cwd
+#   + test-cursor-resume.js (cursor identity + resume — server/cursor-resume.js: Grok's store (cursorStore("grok"):
+#                            <GROK_HOME|~/.grok>/agent-host/sessions/<id>/meta.json — null when archived or its workspacePaths
+#                            lack the cwd; usage.json turnCount > 0 = has a turn; newestGrokSession; the tracker over it);
+#                            Grok is launched `--no-alt-screen --session-id <id>` (a NEW session; --resume only opens an
+#                            existing one) and resumed `--no-alt-screen --resume <id>`; handoff out of Grok reads `<bin>
+#                            export <id>` Markdown (exchangesFromGrokExport: ## User / ## Assistant, ## Tools left out, a
+#                            heading inside a code fence is text; grokExport passes only an id-shaped arg). Classic: chats dir = md5 of the absolute cwd
 #                            (probed value), meta.json → {hasConversation, updatedAtMs} (another cwd / torn / path-shaped
 #                            id → null), newestCursorChat counts chats with a turn at or after since; cursorIsUp: pane command
 #                            cursor-agent|agent, or node with the detector's cursorProc; CursorRuntimeTracker: 3 polls to
@@ -658,7 +674,12 @@ npm test
 #                            HADRON_HANDOFF_WAIT_MS → handoff.error + warnOnce; a second handoff reuses the linked peer;
 #                            the way back unparks the source, carries the cursor transcript's exchanges and reaches the
 #                            running claude; an archived peer is revived. UI: context menu "Continue in Cursor" /
-#                            "Continue in Claude" (disabled mid-turn); CLI `hadron handoff [agent] --to cursor|claude`)
+#                            "Continue in Claude" (disabled mid-turn); CLI `hadron handoff [agent] --to cursor|claude`;
+#                            6c: a Grok-shaped fixture (a script named agent-host painting the box composer, writing the
+#                            Grok session store, answering `export`) — launched --no-alt-screen --session-id <Hadron's id>,
+#                            takes the handoff, doctor green with no claude-transcript note (cursor agents never read a
+#                            claude transcript), the way back carries `grok export`'s exchanges, a reboot relaunches
+#                            --resume <the same session>)
 ```
 
 ### Reliability gate

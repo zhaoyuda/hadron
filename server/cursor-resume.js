@@ -13,8 +13,16 @@
 // while this agent's pane was working — is this agent's: taken at "correlated".
 // An idle agent never moves (a cursor-agent run by hand in a plain terminal
 // writes chats there too). In a shared cwd the known id stands.
+//
+// Grok Build (cursor-agent's successor, a native agent-host binary) keeps every
+// session under <GROK_HOME|~/.grok>/agent-host/sessions/<id>/: meta.json
+// {sessionId, createdAtMs, updatedAtMs, title, isArchived, workspacePaths:[cwd]}
+// and usage.json {session: {turnCount}}. Its --resume refuses an id it has never
+// seen, so Hadron launches a new conversation with --session-id <uuid> and
+// resumes with --resume <uuid>; the tracker below works on either store
+// (cursorStore(dialect)).
 import { createHash } from "crypto";
-import { readFileSync, readdirSync, statSync } from "fs";
+import { readFileSync, readdirSync, statSync, realpathSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 import { UUID_RE, PINNED_CONFIDENCE } from "./resume.js";
@@ -54,6 +62,69 @@ export function newestCursorChat(cwd, sinceMs = 0, home = homedir()) {
   return best;
 }
 
+// ── Grok Build's session store ──────────────────────────────────────────────
+export const grokHome = (env = process.env, home = homedir()) => (env.GROK_HOME && String(env.GROK_HOME).startsWith("/") ? env.GROK_HOME : join(home, ".grok"));
+export const grokSessionsDir = (gh = grokHome()) => join(gh, "agent-host", "sessions");
+
+const samePath = (a, b) => {
+  if (a === b) return true;
+  try { return realpathSync(a) === realpathSync(b); } catch { return false; }
+};
+
+// One session's meta.json + usage.json → {hasConversation, updatedAtMs} | null
+// (missing / unreadable / archived / not opened in this cwd).
+export function grokSessionMeta(cwd, id, gh = grokHome()) {
+  if (!cwd || !CHAT_ID_RE.test(String(id))) return null;
+  const dir = join(grokSessionsDir(gh), id);
+  try {
+    const m = JSON.parse(readFileSync(join(dir, "meta.json"), "utf-8"));
+    if (!m || typeof m !== "object" || m.isArchived === true) return null;
+    const paths = Array.isArray(m.workspacePaths) ? m.workspacePaths.filter((p) => typeof p === "string") : [];
+    // The store is global (not per folder): a session must name this folder.
+    if (!paths.some((p) => samePath(p, cwd))) return null;
+    let turns = 0;
+    try { turns = Number(JSON.parse(readFileSync(join(dir, "usage.json"), "utf-8"))?.session?.turnCount) || 0; } catch {}
+    return { hasConversation: turns > 0, updatedAtMs: Number.isFinite(m.updatedAtMs) ? m.updatedAtMs : 0 };
+  } catch { return null; }
+}
+
+export function newestGrokSession(cwd, sinceMs = 0, gh = grokHome()) {
+  if (!cwd) return null;
+  let names;
+  try { names = readdirSync(grokSessionsDir(gh)); } catch { return null; }
+  let best = null;
+  for (const name of names) {
+    if (!CHAT_ID_RE.test(name)) continue;
+    // Cheap skip: a session untouched since `since` cannot qualify.
+    if (sinceMs > 0) { try { if (statSync(join(grokSessionsDir(gh), name)).mtimeMs < sinceMs - 60_000 && statSync(join(grokSessionsDir(gh), name, "usage.json")).mtimeMs < sinceMs - 60_000) continue; } catch {} }
+    const m = grokSessionMeta(cwd, name, gh);
+    if (!m || !m.hasConversation || m.updatedAtMs < sinceMs) continue;
+    if (!best || m.updatedAtMs > best.updatedAtMs) best = { chatId: name, updatedAtMs: m.updatedAtMs };
+  }
+  return best;
+}
+
+// The store for a dialect ("grok" | "classic"): meta/newest feed the tracker,
+// exists/where performResume's transcript gate and the doctor row.
+export function cursorStore(dialect) {
+  if (dialect === "grok") {
+    return {
+      dialect,
+      meta: (cwd, id) => grokSessionMeta(cwd, id),
+      newest: (cwd, since) => newestGrokSession(cwd, since),
+      exists: (cwd, id) => grokSessionMeta(cwd, id) !== null,
+      where: () => grokSessionsDir(),
+    };
+  }
+  return {
+    dialect: "classic",
+    meta: (cwd, id) => cursorChatMeta(cwd, id),
+    newest: (cwd, since) => newestCursorChat(cwd, since),
+    exists: (cwd, id) => cursorChatExists(cwd, id),
+    where: (cwd) => cursorChatsDir(cwd),
+  };
+}
+
 // The transcript cursor-agent writes for a chat (handoff.js reads it).
 export const cursorTranscriptFor = (cwd, chatId, slug, home = homedir()) => {
   if (!CHAT_ID_RE.test(String(chatId))) return null;
@@ -72,12 +143,13 @@ export function cursorIsUp(cmd, session) {
 export class CursorRuntimeTracker {
   // save(session, urgent); cwdShared(): another cursor agent works in this cwd;
   // chatMeta / newestChat injectable for tests; now() for the clock.
-  constructor(session, { save, cwdShared, chatMeta = cursorChatMeta, newestChat = newestCursorChat, now = Date.now }) {
+  constructor(session, { save, cwdShared, chatMeta = cursorChatMeta, newestChat = newestCursorChat, where = cursorChatsDir, now = Date.now }) {
     this.session = session;
     this.save = save;
     this.cwdShared = cwdShared || (() => false);
     this.chatMeta = chatMeta;
     this.newestChat = newestChat;
+    this.where = where;
     this.now = now;
     this.polls = 0;
     this.upSince = 0;
@@ -151,7 +223,7 @@ export class CursorRuntimeTracker {
     // A chat that had a turn and is gone (deleted) is no checkpoint; a pinned
     // id that never had one is a fresh chat cursor-agent has not written yet.
     if (rt.sessionId && !known && rt.transcriptSeen && !PINNED_CONFIDENCE.has(rt.confidence)) {
-      warnOnce(`cursor-stalechat:${this.session.id}`, `[resume] cursor agent ${this.session.id}: its chat is gone from ${cursorChatsDir(cwd)} — checkpoint dropped`);
+      warnOnce(`cursor-stalechat:${this.session.id}`, `[resume] cursor agent ${this.session.id}: its chat is gone from ${this.where(cwd)} — checkpoint dropped`);
       rt.sessionId = null;
       delete rt.confidence;
       delete rt.transcriptSeen;
@@ -160,7 +232,8 @@ export class CursorRuntimeTracker {
     return changed;
   }
 
-  // Hadron launched cursor-agent with --resume <uuid> of its own choosing.
+  // Hadron launched cursor-agent with an id of its own choosing (--resume <uuid>
+  // on the classic CLI, --session-id <uuid> on Grok Build).
   recordSpawnedSession(chatId) {
     const rt = this.session.runtime || (this.session.runtime = {});
     rt.sessionId = chatId;

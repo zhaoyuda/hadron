@@ -23,14 +23,14 @@ import { collectProvenance } from "./provenance.js";
 import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, readTranscriptFiles, filesWire, FILES_CHUNK_BYTES, FILES_MAX_LINE, FILES_CORE } from "./transcript.js";
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
 import { parseDialog } from "./dialog.js";
-import { detectCursorState, resolveCursorAgent, cursorPasteHold } from "./cursor-state.js";
+import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
 import { createTmuxHealth, sendNtfy, readNtfyTopic } from "./tmux-health.js";
 import { createPerfLog, validateClientPerf } from "./perf-log.js";
 import { gitChanges, gitDiffFile } from "./changes.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { readQuota } from "./quota.js";
-import { CursorRuntimeTracker, cursorIsUp, cursorChatExists, cursorChatMeta, cursorChatsDir, cursorTranscriptFor } from "./cursor-resume.js";
-import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor } from "./handoff.js";
+import { CursorRuntimeTracker, cursorIsUp, cursorStore, cursorTranscriptFor } from "./cursor-resume.js";
+import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, exchangesFromGrokExport, grokExport } from "./handoff.js";
 import { validateCheckpoint, safeCheckpoint, verifyHookClaim, applyHookClaim } from "./checkpoint.js";
 import { createConversation, readConversation, backfillBefore, conversationWire, conversationIdFor, validateDraftPatch, safeDraft, draftEmpty, PAGE_MAX, PAGE_DEFAULT, MAX_LINE } from "./conversation.js";
 import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX } from "./outbox.js";
@@ -427,10 +427,13 @@ async function launchLine(id, launcher) {
     cmdLine += ` --session-id ${sid}`;
     runtimeTrackers.get(id)?.recordSpawnedSession(sid);
   } else if (launcher.kind === "cursor") {
-    // cursor-agent opens (and for a new id creates) the chat named by --resume:
-    // Hadron picks the id, so the chat is known from the first keystroke.
+    // Hadron picks the chat id, so the chat is known from the first keystroke.
+    // The classic cursor-agent opens (and for a new id creates) the chat named
+    // by --resume; Grok Build refuses an id it has never seen there ("Couldn't
+    // load session") and takes a new one as --session-id — and runs inline
+    // (--no-alt-screen) so its transcript stays in the pane's scrollback.
     const chat = randomUUID();
-    cmdLine += ` --resume ${chat}`;
+    cmdLine += launcherDialect(launcher.argv) === "grok" ? ` --no-alt-screen --session-id ${chat}` : ` --resume ${chat}`;
     runtimeTrackers.get(id)?.recordSpawnedSession(chat);
   }
   return cmdLine;
@@ -824,10 +827,11 @@ function classifyCursorHealth(session, now) {
       : { level: "yellow", message: "cursor agent — no chat id yet: cursor-agent was not launched by Hadron; the chat is taken from the folder once it records a turn" };
   }
   if (rt.restoreAttempt && rt.restoreAttempt.state === "failed") return { level: "red", message: "cursor agent — last resume failed — cursor-agent did not come up" };
-  if (session.cwd && UUID_RE.test(String(rt.sessionId)) && !cursorChatMeta(session.cwd, rt.sessionId)) {
+  const store = cursorStoreFor(session);
+  if (session.cwd && UUID_RE.test(String(rt.sessionId)) && !store.meta(session.cwd, rt.sessionId)) {
     const pinned = PINNED_CONFIDENCE.has(rt.confidence);
-    if (pinned && !rt.transcriptSeen) return { level: "yellow", message: `cursor agent — chat id known (${safeConfidence(rt.confidence)}), not resumable yet — cursor-agent has not created the chat under ${cursorChatsDir(session.cwd)} (folder trust pending?)` };
-    return { level: "red", message: `cursor agent — checkpoint chat missing under ${cursorChatsDir(session.cwd)} — \`cursor-agent --resume\` would start an empty chat` };
+    if (pinned && !rt.transcriptSeen) return { level: "yellow", message: `cursor agent — chat id known (${safeConfidence(rt.confidence)}), not resumable yet — cursor-agent has not created the chat under ${store.where(session.cwd)} (folder trust or sign-in pending?)` };
+    return { level: "red", message: `cursor agent — checkpoint chat missing under ${store.where(session.cwd)} — \`cursor-agent --resume\` ${store.dialect === "grok" ? "would refuse it" : "would start an empty chat"}` };
   }
   return { level: "green", message: `cursor agent — resumes as ${safeConfidence(rt.confidence) || "ambiguous"}` };
 }
@@ -2907,6 +2911,15 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
     let exchanges = [];
     if (from === "claude") {
       try { exchanges = exchangesFromItems(conversationFor(s)?.conv.items || []); } catch {}
+    } else if (cursorStoreFor(s).dialect === "grok") {
+      // Grok Build: the session the checkpoint names, else the newest one in
+      // this folder with a turn in the agent's lifetime, through `grok export`.
+      const since = Date.parse(s.handoff?.dir === "in" && s.handoff.at ? s.handoff.at : s.autostartedAt || "") || 0;
+      const store = cursorStoreFor(s);
+      const sid = (UUID_RE.test(String(s.runtime?.sessionId || "")) && store.meta(cwdOk.cwd, s.runtime.sessionId) ? s.runtime.sessionId : null)
+        || store.newest(cwdOk.cwd, since ? since - 60_000 : 0)?.chatId;
+      const md = sid ? await grokExport(cursorLauncherArgv(s)[0], sid, cwdOk.cwd) : null;
+      if (md) exchanges = exchangesFromGrokExport(md);
     } else {
       // The chat the checkpoint names; without one, the newest written in the
       // cursor agent's own lifetime.
@@ -3750,6 +3763,15 @@ function startMonitor(sessionId, { ensured = null } = {}) {
   }
 }
 
+// A cursor agent's launcher argv (its own cursor-kind launcher, else the
+// builtin) and the chat store of the CLI it runs (classic cursor-agent or
+// Grok Build — cursor-state.js launcherDialect).
+function cursorLauncherArgv(session) {
+  const own = getLaunchers()[session.launchCommand];
+  return own?.kind === "cursor" ? own.argv : getLaunchers().cursor.argv;
+}
+const cursorStoreFor = (session) => cursorStore(launcherDialect(cursorLauncherArgv(session)));
+
 // Another agent at work in this cwd? Any backend: a claude agent can run
 // `cursor-agent -p` from its Bash tool and write a chat into the same folder.
 // A parked or archived agent is not at work (a handoff source is parked while
@@ -3762,14 +3784,16 @@ function isCursorCwdShared(sessionId) {
 // The cursor agent's checkpoint (cursor-resume.js) and, on a tmux session this
 // boot had to create, its resume through the agent's own cursor launcher.
 function startCursorTracking(sessionId, session, detector, created) {
-  const tracker = new CursorRuntimeTracker(session, { save: saveRuntimeCheckpoint, cwdShared: () => isCursorCwdShared(sessionId) });
+  const store = cursorStoreFor(session);
+  const tracker = new CursorRuntimeTracker(session, { save: saveRuntimeCheckpoint, cwdShared: () => isCursorCwdShared(sessionId), chatMeta: store.meta, newestChat: store.newest, where: store.where });
   runtimeTrackers.set(sessionId, tracker);
   detector.onCmd = (cmd) => tracker.observe(cmd);
   console.log(`Monitor started for session: ${sessionId} (cursor)`);
   if (!created) return;
-  const own = getLaunchers()[session.launchCommand];
-  const launchArgv = own?.kind === "cursor" ? own.argv : getLaunchers().cursor.argv;
-  const cursor = { fileExists: (cwd, chat) => cursorChatExists(cwd, chat), isUp: (cmd) => cursorIsUp(cmd, session), where: (cwd) => cursorChatsDir(cwd) };
+  const argv = cursorLauncherArgv(session);
+  // Grok Build resumes inline like it was launched (launchLine).
+  const launchArgv = store.dialect === "grok" ? [...argv, "--no-alt-screen"] : argv;
+  const cursor = { fileExists: store.exists, isUp: (cmd) => cursorIsUp(cmd, session), where: store.where };
   // Held for the whole resume — and only when one will happen (a new agent's
   // autostart checks the same lock): a pending handoff delivery
   // (resumeHandoffDeliveries) sees the fresh pane's shell too and would type a
@@ -3823,7 +3847,8 @@ function pollTranscripts() {
     const s = sessions.get(id);
     if (!s) { transcriptCaches.delete(id); continue; }
     const sid = s.runtime?.sessionId;
-    if (s.archived || !s.cwd || typeof sid !== "string" || !UUID_RE.test(sid)) {
+    // A cursor agent's id names a cursor chat / Grok session, never a claude transcript.
+    if (s.archived || !s.cwd || s.backend === "cursor" || typeof sid !== "string" || !UUID_RE.test(sid)) {
       delete s.transcript;
       delete s.files;
       transcriptCaches.delete(id);

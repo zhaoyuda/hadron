@@ -1,0 +1,40 @@
+
+  main ~/work/proj                                                                                 17k / 256k │ [Dashboard]
+
+
+     ❯ Before doing anything, ask me which color I prefer (red or blue) using your ask-user-question tool.                       2:19 AM
+
+
+     ◆ Thought for 0.8s
+
+     Which color do you prefer?                                                                                                  2:19 AM
+
+     ◆ Ask Which color do you prefer?
+
+
+
+
+
+
+
+
+
+
+
+
+
+   ◆ Waiting for answers: Which color do you prefer?…                                                                   2.3s ⇣17.1k [stop]
+
+  ┃
+  ┃  Which color do you prefer?
+  ┃
+  ┃
+  ┃  1 (○) Red
+  ┃  2 (○) Blue
+  ┃  z (○) Type your answer here
+  ┃
+  ┃  ↑/↓ navigate · y copy                                                                                                Enter:submit
+  ┃
+
+  Tab:next answer  │  Esc:scrollback  │  Shift+x:dismiss  │  Ctrl+e:expand thinking                                              [unified]
+

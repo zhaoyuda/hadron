@@ -1,0 +1,40 @@
+
+  main ~/work/proj                                                                                 17k / 256k │ [Dashboard]
+
+
+     ❯ Use the shell to run exactly: rm /work/proj/b.txt        2:21 AM
+       
+
+
+     ◆ Thought for 1.1s
+     ◆ Running remove the specified b.txt file
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+   ◆ Remove the specified b.txt file… 11s                                                                             15s ⇣17.9k [↓][stop]
+
+  ┃
+  ┃  ›  Remove the specified b.txt file
+  ┃  │ rm /work/proj/b.txt
+  ┃  e edit pattern
+  ┃
+  ┃  1 (○) Always allow: rm /work/proj/b.txt
+  ┃  3 (●) Yes, proceed
+  ┃  4 (○) No, reject (type to add feedback)
+  ┃  5 (○) Never allow: rm /work/proj/b.txt
+  ┃    (○) Yes, and don't ask again for anything (always-approve mode)
+  ┃
+
+  1/5:select  │  Tab:next option  │  e:edit pattern  │  Ctrl+c:cancel  │  Esc:scrollback                                         [unified]
+
