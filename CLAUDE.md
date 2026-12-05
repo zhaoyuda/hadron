@@ -601,8 +601,12 @@ npm test
 #                            stale; a ┃-gutter dialog over a hint row (blank rows between skipped) → blocked "Needs input" with
 #                            cursorDialog approval (1/5:select · "Yes, proceed") or question (Tab:next answer), options keyed
 #                            1-9/a-z, keyless rows key null; sign-in screens with no composer → blocked "Login needed" {kind
-#                            login}; sign-in / dialog text above a drawn composer is transcript; Grok's terminal title (tmux
-#                            #{pane_title}, grokTitle: items joined by " - " ending in "grok" — "⚠ Action required" (or
+#                            login}; Grok's trust screen (grok-trust, a live 2.0.13 capture: question centred, "Yes, proceed   y"
+#                            key after the label or "y Yes, proceed" before it, version footer pinned to the bottom row 27 rows
+#                            down) → blocked trust, anchored on the question (readGrokTrust: yes-row within 10 rows, nothing under
+#                            the options but the no-row / key hint / footer); sign-in / dialog text above a drawn composer is
+#                            transcript; Grok's terminal title (tmux #{pane_title} — every tmux call carries -u (tmuxArgv): a
+#                            server without LANG (launchd) read the title's non-ASCII as "_" and the signal went dark; grokTitle: items joined by " - " ending in "grok" — "⚠ Action required" (or
 #                            "Action required" before the spinner; a session merely NAMED so is a name) → blocked approval,
 #                            "<spinner> - Waiting for answers…" / "…plan approval" → question / plan (the plan title is from Grok's strings,
 #                            not yet captured), a braille spinner first →
@@ -625,7 +629,11 @@ npm test
 #                            the pre-Enter re-read) reads screen + title (readCursorPane — test-outbox 12b: empty box + title
 #                            "Action required" → 202 queued, legacy 409, delivered once the title clears); Grok is read on the alternate
 #                            screen too; paste hold names approval / question / sign-in; agent-host / grok are process names
-#                            (pane command and argv[0]). Classic (fixtures/cursor): trust box / approval box (a right-aligned hint under it ignored) → blocked
+#                            (pane command and argv[0]). Classic (fixtures/cursor): trust box / approval box (read bottom-up from its last option row: up to 2 wrapped rows
+#                            joined into an option's label, blank rows skipped, the block ends at the question / "Not in
+#                            allowlist" / the $ row / the ──── rule, which may be any distance up — a long wrapped command
+#                            read idle under the old 30-row search, a command row ending in "(pwd)" is never an option; a
+#                            right-aligned hint under it ignored) → blocked
 #                            "Needs input" with cursorDialog {kind, question, options[{label, key, selected}]}; "ctrl+c to
 #                            stop" on the bottom-most "→" composer row → working, a spinner above it without the hint →
 #                            working stale; the composer → at the prompt with composer {text, empty} (the two placeholders

@@ -1,0 +1,46 @@
+
+  /t/claude-1001/grok-trust-probe2
+
+
+
+
+
+
+                                                                         ⠀⠀⠀⠀⢀⣠⣴⣦⣄⡀⠀⠀⠀⠀
+                                                                         ⠀⣀⣤⣶⣿⣿⣿⣿⣿⣿⣶⣤⣀⠀
+                                                                         ⠀⣿⣶⣤⣀⠀⠀⠀⠀⠀⠀⢠⣿⠀
+                                                                         ⠀⣿⣿⣿⣿⣷⣦⠀⠀⠀⣰⣿⣿⠀
+                                                                         ⠀⣿⣿⣿⣿⣿⣿⠀⠀⣰⣿⣿⣿⠀
+                                                                         ⠀⠉⠛⠿⣿⣿⣿⠀⣼⣿⠿⠛⠉⠀
+                                                                         ⠀⠀⠀⠀⠈⠙⠻⠞⠋⠁⠀⠀⠀⠀
+
+
+                                                          Do you trust the contents of this directory?
+                                                               /tmp/claude-1001/grok-trust-probe2
+
+                                                    Grok Build may run or modify contents in this directory,
+                                                                     posing security risks.
+
+                                                                 Yes, proceed                 y
+                                                                 No, quit                     n
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                                                                                                  Grok Build  2.0.13 [unified]
+

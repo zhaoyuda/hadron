@@ -55,29 +55,59 @@ function lastDrawn(lines) {
   return end;
 }
 
-// The approval box: the last ──── rule within the bottom window, with option
-// rows below it that end in their key hint, one of them marked "→", and the
-// last drawn row one of those options (the box is the bottom of the screen).
+// The approval box, read bottom-up from the last drawn row (a right-aligned
+// hint under the box such as "ctrl+r to review changed files" aside), which must
+// be an option ending in its key hint. Each key-hinted row starts an option;
+// up to 2 plain rows directly above it are its wrapped first part (a narrow
+// pane: "Skip & tell the agent what to do" / "instead (esc or n)"), and a "→"
+// row is an option's first row. The block ends at the question ("…?"), "Not in
+// allowlist: …", the "$ command" row or the ──── rule — so a command line that
+// happens to end in "(pwd)" is never an option. The rule is searched over the
+// whole capture: a long command wraps between it and "Run this command?", 30+
+// rows on a narrow pane. Blank rows between options are skipped.
 function readApproval(lines, end) {
+  let last = end;
+  while (last >= 0 && (RIGHT_HINT_RE.test(lines[last]) || !lines[last].trim())) last--;
+  const isKeyRow = (t) => KEY_HINT_RE.test(t) && !t.startsWith("$");
+  if (last < 0 || !isKeyRow(lines[last].trim())) return null;
   let rule = -1;
-  for (let i = end; i >= Math.max(0, end - 30); i--) if (RULE_RE.test(lines[i])) { rule = i; break; }
+  for (let i = last - 1; i >= 0; i--) if (RULE_RE.test(lines[i])) { rule = i; break; }
   if (rule < 0) return null;
   const options = [];
-  let question = null;
-  for (let i = rule + 1; i <= end; i++) {
+  let cur = null, i = last;
+  const close = () => { if (cur) options.unshift(cur); cur = null; };
+  for (; i > rule; i--) {
     const t = lines[i].trim();
     if (!t) continue;
-    const key = t.match(KEY_HINT_RE);
-    if (key && !t.startsWith("$")) options.push({ label: t.replace(/^→\s*/, ""), key: key[1], selected: /^→\s/.test(t) });
-    else if (!options.length && /\?\s*$/.test(t)) question = t;
+    if (isKeyRow(t)) {
+      close();
+      cur = { rows: [t], frags: 0 };
+      if (/^→\s/.test(t)) close();
+      continue;
+    }
+    // A key alone on its row ("(tab)") is the tail of the option above, even
+    // when that part ends in "?" ("Add Shell(rm) to allowlist?").
+    const bareKey = cur && cur.frags === 0 && /^\([^)]*\)$/.test(cur.rows[0]);
+    if ((/\?\s*$/.test(t) && !bareKey) || /^Not in allowlist\b/i.test(t) || t.startsWith("$")) break;
+    if (!cur || cur.frags >= 2) break;
+    cur.rows.unshift(t); cur.frags++;
+    if (/^→\s/.test(t)) close();
   }
-  if (options.length < 2 || !options.some((o) => o.selected)) return null;
-  // The bottom row is an option; a right-aligned hint under the box
-  // ("ctrl+r to review changed files") does not count.
-  let last = end;
-  while (last > rule && (RIGHT_HINT_RE.test(lines[last]) || !lines[last].trim())) last--;
-  if (!KEY_HINT_RE.test(lines[last].trim())) return null;
-  return { kind: "approval", question, options };
+  close();
+  const opts = options.map(({ rows }) => ({
+    label: rows.map((r) => r.replace(/^→\s*/, "")).join(" "),
+    key: rows[rows.length - 1].match(KEY_HINT_RE)[1],
+    selected: /^→\s/.test(rows[0]),
+  }));
+  if (opts.length < 2 || !opts.some((o) => o.selected)) return null;
+  // The question: where the block ended, or just above ("Run this command?"
+  // over "Not in allowlist: rm").
+  let question = null;
+  for (let j = i; j > Math.max(rule, i - 4); j--) {
+    const t = lines[j].trim();
+    if (/\?\s*$/.test(t) && !t.startsWith("$")) { question = t; break; }
+  }
+  return { kind: "approval", question, options: opts };
 }
 
 function readTrust(lines, end) {
@@ -101,7 +131,11 @@ const G_CANCEL_HINT_RE = /\bCtrl\+c:cancel\b/;
 const G_STOP_RE = /\[stop\]\s*$/;
 const G_SIGNIN_RE = /Choose a sign-in method|Sign in with your Cursor account|Sign in to Grok|Use a Cursor or xAI API key/;
 const G_TRUST_RE = /Do you trust the contents of this directory\?/;
-const G_TRUST_YES_RE = /\by\s+Yes, proceed\b|Enter or y to trust/;
+// The key sits after the label in 2.0.13 ("Yes, proceed      y"), before it in
+// the strings of other builds ("y Yes, proceed").
+const G_TRUST_YES_RE = /\by\s+Yes, proceed\b|Yes, proceed\s+y\s*$|Enter or y to trust/;
+// What may sit under the trust options: the no-row, the key hint, the version footer.
+const G_TRUST_TAIL_RE = /^(?:n\s+No, quit|No, quit\s+n|.*\bn or Esc to quit.*|Grok Build\s+\S+(?:\s+\[[^\]]*\])?)$/;
 const G_CONTEXT_RE = /(\d+(?:\.\d+)?)([kM]?) \/ (\d+(?:\.\d+)?)([kM]?)\s+│/;
 const G_WINDOW = 40;
 // Sign-in screens pin their text to the top and the "… | Quit Ctrl+q" footer to
@@ -141,6 +175,26 @@ function readGrokDialog(lines, end) {
   return { kind: approval ? "approval" : "question", question, options };
 }
 
+// Grok's trust screen is centred in the pane with the version footer pinned to
+// the bottom row, so the distance between them grows with the pane (27 rows in
+// a 46-row pane). Anchored on the question instead: the last one on screen, a
+// yes-option within 10 rows under it, and nothing under the options but the
+// no-option, the key hint and the footer.
+function readGrokTrust(lines, end) {
+  let q = -1;
+  for (let i = end; i >= 0; i--) if (G_TRUST_RE.test(lines[i])) { q = i; break; }
+  if (q < 0) return false;
+  let yes = -1;
+  for (let j = q + 1; j <= Math.min(end, q + 10); j++) if (G_TRUST_YES_RE.test(lines[j].trim())) { yes = j; break; }
+  if (yes < 0) return false;
+  for (let j = yes + 1; j <= end; j++) {
+    const t = lines[j].trim();
+    // A selection glyph on the no-row ("❯ No, quit  n") is not ruled out.
+    if (t && !G_TRUST_YES_RE.test(t) && !G_TRUST_TAIL_RE.test(t.replace(/^[❯>›●→]\s*/, ""))) return false;
+  }
+  return true;
+}
+
 function readGrok(lines, end, opts) {
   const from = Math.max(0, end - G_WINDOW);
   // The composer box: its bottom border within the last 4 drawn rows.
@@ -157,9 +211,9 @@ function readGrok(lines, end, opts) {
     for (let i = end; i >= Math.max(0, end - 3); i--) if (G_SIGNIN_FOOTER_RE.test(lines[i])) footerAt = true;
     for (let i = end; i >= (footerAt ? 0 : Math.max(0, end - G_SIGNIN_ROWS)); i--) {
       if (G_SIGNIN_RE.test(lines[i])) return { state: "blocked", blockReason: "Login needed", substatus: null, cursorDialog: { kind: "login" }, dialect: "grok" };
-      // Grok's own trust screen ("y Yes, proceed"); cursor-agent's box ("[a] Trust this workspace") is read below.
-      if (G_TRUST_RE.test(lines[i]) && end - i <= 12 && lines.slice(i, end + 1).some((l) => G_TRUST_YES_RE.test(l))) return { state: "blocked", blockReason: "Needs input", substatus: null, cursorDialog: { kind: "trust" }, dialect: "grok" };
     }
+    // Grok's own trust screen; cursor-agent's box ("[a] Trust this workspace") is read below.
+    if (readGrokTrust(lines, end)) return { state: "blocked", blockReason: "Needs input", substatus: null, cursorDialog: { kind: "trust" }, dialect: "grok" };
     return null;
   }
   let top = bottom - 1;

@@ -158,9 +158,11 @@ console.log("exact targets (pure) — tmux resolves a bare -t name as exact-THEN
   ok(exactTarget("name:0.0") === "name:0.0" && exactTarget("name:1") === "name:1", "window/pane targets are untouched");
   ok(exactTarget("") === "" && exactTarget(undefined) === undefined, "empty/undefined pass through");
   const argv = tmuxArgv(["capture-pane", "-t", "hadron-ws-a", "-p"]).filter((a) => a !== "-S" && a !== SOCK);
-  ok(argv.join(" ") === "capture-pane -t =hadron-ws-a: -p", `tmuxArgv rewrites every -t value (${argv.join(" ")})`);
+  ok(argv.join(" ") === "-u capture-pane -t =hadron-ws-a: -p", `tmuxArgv rewrites every -t value (${argv.join(" ")})`);
   const argv2 = tmuxArgv(["-u", "attach-session", "-t", "hadron-ws-a"]).filter((a) => a !== "-S" && a !== SOCK);
   ok(argv2.join(" ") === "-u attach-session -t =hadron-ws-a:", "the WS terminal's attach goes through the same rewrite");
+  ok(tmuxArgv(["list-panes", "-a"])[0] === "-u" && tmuxArgv(["-u", "list-panes"]).filter((a) => a === "-u").length === 1,
+    "every call carries -u once (a launchd server without LANG printed #{pane_title}'s non-ASCII as _)");
   ok(tmuxArgv(["send-keys", "-t", "%5", "x"]).includes("%5") && !tmuxArgv(["send-keys", "-t", "%5", "x"]).includes("=%5"), "a %N pane target is not rewritten");
 }
 

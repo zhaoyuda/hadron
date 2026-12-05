@@ -101,12 +101,73 @@ ok(detectCursorState(fx("05-run-1"), { altScreen: true }).altScreen === true, "a
   ok(detectCursorState(lines).state === "unknown", "a composer row above the bottom window is a ghost → unknown");
 }
 
+{
+  // A long command wraps between the box's ──── rule and "Run this command?",
+  // pushing the rule 30+ rows above the bottom: anchored on the options instead.
+  const lines = fx("12-perm-1"), cmd = lines.findIndex((l) => /^[─━]{20,}\s*$/.test(l)) + 1; // the box's "$  mkdir …" row
+  const long = [...lines.slice(0, cmd + 1), ...Array.from({ length: 40 }, (_, i) => `  && echo step ${i} > /tmp/out-${i}.txt`), ...lines.slice(cmd + 1)];
+  const s = detectCursorState(long);
+  ok(s.state === "blocked" && s.cursorDialog?.kind === "approval" && s.cursorDialog.question === "Run this command?" && s.cursorDialog.options.length === 4,
+    `approval box under a 40-row command → blocked approval with its question and 4 options (${s.state}/${s.cursorDialog?.kind})`);
+  const opt = (re) => lines.findIndex((l) => re.test(l));
+  const wrapLast = lines.slice(); wrapLast.splice(opt(/Skip & tell/), 1, "    Skip & tell the agent what to do", "    instead (esc or n)");
+  const w1 = detectCursorState(wrapLast).cursorDialog;
+  ok(w1?.kind === "approval" && w1.options.length === 4 && w1.options[3].label === "Skip & tell the agent what to do instead (esc or n)" && w1.options[3].key === "esc or n",
+    "the last option wrapped on a narrow pane → still the approval, its label joined");
+  const wrapMid = lines.slice(); wrapMid.splice(opt(/Add Shell\(rm\)/), 1, "    Add Shell(mkdir, touch, rm) to", "    allowlist? (tab)");
+  const w2 = detectCursorState(wrapMid).cursorDialog;
+  ok(w2?.kind === "approval" && w2.options.length === 4 && w2.options[1].key === "tab" && w2.question === "Run this command?", "a middle option wrapped → 4 options, the question kept");
+  const wrapSel = lines.slice(); wrapSel.splice(opt(/→ Run \(once\)/), 1, "  → Run (once) and", "    report back (y)");
+  const w3 = detectCursorState(wrapSel).cursorDialog;
+  ok(w3?.options[0].selected && w3.options[0].label === "Run (once) and report back (y)", "the marked option wrapped → still the selected one");
+  const bare = lines.slice(); bare.splice(opt(/Add Shell\(rm\)/), 1, "    Add Shell(mkdir, touch, rm) to allowlist?", "    (tab)");
+  const w4 = detectCursorState(bare).cursorDialog;
+  ok(w4?.options.length === 4 && w4.options[1].label === "Add Shell(mkdir, touch, rm) to allowlist? (tab)" && w4.question === "Run this command?", "a key wrapped alone onto its own row → joined to its \"…?\" first part");
+  const gap = lines.slice(); gap.splice(opt(/Run Everything/), 0, "");
+  ok(detectCursorState(gap).cursorDialog?.options.length === 4, "a blank row between options → still the approval");
+  const cmdRow = lines.findIndex((l) => /^[─━]{20,}\s*$/.test(l)) + 1;
+  const pwd = lines.slice(); pwd.splice(cmdRow + 1, 0, "    && cd $(pwd)", "    && grep -c '(y)' log && echo (n)");
+  const p1 = detectCursorState(pwd).cursorDialog;
+  ok(p1?.kind === "approval" && p1.options.length === 4 && p1.question === "Run this command?", "a command row ending in \"(n)\" / \"(pwd)\" → never an option, the box still read");
+  const arrow = lines.map((l) => l.replace("→ Run (once)", "  Run (once)").replace("  Run Everything", "→ Run Everything"));
+  arrow.splice(cmdRow + 1, 0, "    → echo done");
+  const a1 = detectCursorState(arrow).cursorDialog;
+  ok(a1?.options.length === 4 && a1.options.filter((o) => o.selected).length === 1 && a1.options[2].selected && a1.options[0].label === "Run (once) (y)",
+    "a \"→\" row in the command, selection on option 3 → one selected option, labels clean");
+  const unmarked = long.map((l) => l.replace(/→ Run \(once\)/, "  Run (once)"));
+  ok(detectCursorState(unmarked).cursorDialog?.kind !== "approval", "…no option marked → not an approval");
+}
+
 console.log("\n── Grok Build screens ──");
 {
   const s = read("grok-signin-menu");
   ok(s.state === "blocked" && s.blockReason === "Login needed" && s.cursorDialog?.kind === "login", "sign-in chooser → blocked Login needed");
   ok(read("grok-signin-wait").blockReason === "Login needed", "browser sign-in wait → Login needed");
   ok(detectCursorState(fx("grok-signin-menu"), { altScreen: true }).blockReason === "Login needed", "…read on the alternate screen too (a hand-started grok)");
+}
+{
+  // Grok 2.0.13's trust screen, captured live in a 46-row pane: the question is
+  // centred, the key after the label ("Yes, proceed      y"), the version footer
+  // 27 rows below on the bottom row.
+  const s = read("grok-trust");
+  ok(s.state === "blocked" && s.blockReason === "Needs input" && s.cursorDialog?.kind === "trust" && s.dialect === "grok", "grok trust screen (2.0.13, label then key, footer far below) → blocked trust");
+  ok(detectCursorState(fx("grok-trust"), { altScreen: true }).cursorDialog?.kind === "trust", "…on the alternate screen too");
+  ok(/trust/.test(cursorPasteHold(s) || ""), "…and a paste is held");
+  const lines = fx("grok-trust"), yes = lines.findIndex((l) => /Yes, proceed/.test(l)), no = lines.findIndex((l) => /No, quit/.test(l));
+  const keyFirst = lines.slice(); keyFirst[yes] = "   y Yes, proceed"; keyFirst[no] = "   n No, quit"; keyFirst.splice(no + 1, 0, "   Enter or y to trust | n or Esc to quit");
+  ok(detectCursorState(keyFirst).cursorDialog?.kind === "trust", "key before the label + the hint row → trust as well");
+  const below = lines.slice(); below[no + 3] = "  some other output under the options";
+  ok(detectCursorState(below).cursorDialog?.kind !== "trust", "anything else under the options → not the trust screen");
+  const marked = lines.slice(); marked[no] = marked[no].replace("No, quit", "❯ No, quit");
+  ok(detectCursorState(marked).cursorDialog?.kind === "trust", "a selection glyph on the no-row → still trust");
+  const twice = [...lines.slice(0, 5), "  Do you trust the contents of this directory?", ...lines.slice(5)];
+  ok(detectCursorState(twice).cursorDialog?.kind === "trust", "an earlier copy of the question above → the last one is read");
+  const far = lines.slice(); far.splice(yes, 0, ...Array(10).fill(""));
+  ok(detectCursorState(far).cursorDialog?.kind !== "trust", "the yes-option more than 10 rows under the question → not trust");
+  const quoted = [...lines.slice(0, lines.length - 2), ...fx("grok-fresh")];
+  ok(detectCursorState(quoted).cursorDialog?.kind !== "trust", "the trust screen above a drawn composer box → transcript, not trust");
+  const noYes = lines.slice(); noYes[yes] = ""; noYes[no] = "";
+  ok(detectCursorState(noYes).cursorDialog?.kind !== "trust", "the question without its options → not the trust screen");
 }
 {
   const s = read("grok-fresh");

@@ -38,7 +38,12 @@ export function exactTarget(t) {
 export function tmuxArgv(args) {
   if (args.includes("kill-server")) throw new Error("tmux kill-server is never issued by Hadron");
   const out = args.map((a, i) => (i > 0 && args[i - 1] === "-t" ? exactTarget(a) : a));
-  return SOCKET ? ["-S", SOCKET, ...out] : out;
+  // -u on every call: a server started without LANG/LC_* (a launchd plist sets
+  // only PATH and PORT) makes tmux print every non-ASCII character of a FORMAT
+  // as "_" — #{pane_title} read "_ Action required - … - grok" and the Grok
+  // title signal went dark. capture-pane output is unaffected; -u is harmless.
+  const flags = out[0] === "-u" ? [] : ["-u"];
+  return SOCKET ? [...flags, "-S", SOCKET, ...out] : [...flags, ...out];
 }
 
 // Every tmux call is a SYNCHRONOUS spawn on the main thread (monitor polls,
