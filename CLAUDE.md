@@ -66,7 +66,7 @@ test/
 
 - **Workspace**: A directory (e.g., `~/work`) containing `.hadron/` config. All agent file paths can be relative to this root.
 - **Agent**: A named unit of work with its own tmux session, artifacts, notes, and state. Persisted as `.hadron/agents/<id>.json`.
-- **State detection**: Every second the server reads the foreground command / alt-screen / cwd of ALL agent panes in one batched `tmux list-panes -a` (two spawns per tick total, not per agent), then `capture-pane`s each pane and pattern-matches Claude Code output to determine state (idle/working/blocked/done). Quiet panes (content unchanged for 3 captures, state not `working`) are captured only every 5th tick until the command, content, or input changes. See `server/state-detector.js`.
+- **State detection**: Every second the server reads the foreground command / alt-screen / cwd of ALL agent panes in one batched `tmux list-panes -a` (two spawns per tick total, not per agent; a third — `#{pane_title}` — only while a cursor-backend agent is live, Grok states its state in its terminal title), then `capture-pane`s each pane and pattern-matches Claude Code output to determine state (idle/working/blocked/done). Quiet panes (content unchanged for 3 captures, state not `working`) are captured only every 5th tick until the command, content, or input changes. See `server/state-detector.js`.
 - **Artifacts**: Files attached to an agent, rendered in the right panel. Paths can be absolute, `~/`-relative, or workspace-relative.
 - **Tmux namespacing**: Sessions are named `hadron-<workspace-basename>-<agent-id>` (the workspace *directory basename*, not the configurable display name) to prevent collisions between multiple Hadron instances.
 - **Session identity** (auto-resume): the id of the claude conversation in an agent's pane comes, in order, from claude's own session registry (`~/.claude/sessions/<pid>.json`, matched to the exact tmux pane and a live pid that is claude — `server/session-registry.js`, confidence `registry`), Hadron's own launch (`authoritative`), the operator (`hadron adopt`, `manual`), or a content-validated transcript scrape (`correlated`, refused in shared cwds). Identity and resumability are separate: a pinned id is never demoted by a scrape, but a missing transcript is refused by performResume and shown by `hadron doctor` — yellow while the transcript was never seen (claude has not written the first turn), red once it was seen and is gone (`runtime.transcriptSeen`). When the pid's start time cannot be verified (a record without `procStart`; on macOS when `ps -o lstart=` cannot be parsed; record and live start of different kinds) the match is `unverified`: it fills an empty checkpoint at scrape grade (`transcriptSeen: false`, so the missing-file drop waits for the file to have existed once) but never replaces a known id. `CLAUDE_CONFIG_DIR` relocates registry and transcripts together (`CLAUDE_CONFIG_DIR`/`CLAUDE_PROJECTS_ROOT` in session-registry.js).
@@ -601,7 +601,29 @@ npm test
 #                            stale; a ┃-gutter dialog over a hint row (blank rows between skipped) → blocked "Needs input" with
 #                            cursorDialog approval (1/5:select · "Yes, proceed") or question (Tab:next answer), options keyed
 #                            1-9/a-z, keyless rows key null; sign-in screens with no composer → blocked "Login needed" {kind
-#                            login}; sign-in / dialog text above a drawn composer is transcript; Grok is read on the alternate
+#                            login}; sign-in / dialog text above a drawn composer is transcript; Grok's terminal title (tmux
+#                            #{pane_title}, grokTitle: items joined by " - " ending in "grok" — "⚠ Action required" (or
+#                            "Action required" before the spinner; a session merely NAMED so is a name) → blocked approval,
+#                            "<spinner> - Waiting for answers…" / "…plan approval" → question / plan (the plan title is from Grok's strings,
+#                            not yet captured), a braille spinner first →
+#                            working, else no spinner; any other title → no signal) only ADDS to the screen in
+#                            detectCursorState(lines, {title}): blocked over an unreadable screen (a dialog the reader cannot
+#                            parse, on the alternate screen too — screenUnknown, still counted by the "cannot read" warning) or
+#                            the box at rest (cursorDialog {kind} only, signal "title"), never over a screen that reads working
+#                            (the item is a notification, one left up after an answer must not hold the turn); working only over
+#                            the drawn composer, never on the alternate screen; a blocked screen stands (details kept), no spinner
+#                            is no evidence (an unknown screen stays unknown, the silent-failure warning fires); a title not
+#                            ending in "grok" (classic cursor-agent sets none) is no signal; the
+#                            blink (focus-events on: "Action required" comes and goes, the off frame reads like a tool) —
+#                            grokTitleHold remembers the approval title, the same title without the action item within
+#                            GROK_BLINK_HOLD_MS (5 s) is still the approval wherever the screen decided nothing (grokHoldApplies:
+#                            unreadable, alternate screen, a verdict the title made): one blocked entry, held through (nextState
+#                            sequence over all three); the memory is dropped once the screen reads the turn or the prompt; the detector reads titles in a third list-panes (parallel to the path
+#                            list) only while a cursor detector is live and wakes a quiet pane when the title (spinner frame
+#                            aside) changes — cursor agents only (test-pane-resolution: 2 list-panes per tick without one, 3 with; select-pane -T
+#                            wakes, a spinner frame does not); every paste gate (autostart, legacy /message, outbox dispatch,
+#                            the pre-Enter re-read) reads screen + title (readCursorPane — test-outbox 12b: empty box + title
+#                            "Action required" → 202 queued, legacy 409, delivered once the title clears); Grok is read on the alternate
 #                            screen too; paste hold names approval / question / sign-in; agent-host / grok are process names
 #                            (pane command and argv[0]). Classic (fixtures/cursor): trust box / approval box (a right-aligned hint under it ignored) → blocked
 #                            "Needs input" with cursorDialog {kind, question, options[{label, key, selected}]}; "ctrl+c to

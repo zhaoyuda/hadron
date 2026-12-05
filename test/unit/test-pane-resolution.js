@@ -44,7 +44,7 @@ const SOCK = join(T, "tmux.sock");
 process.env.HADRON_TMUX_SOCKET = SOCK;
 const {
   StateDetector, parseCmdProbe, stripLine, CMD_PROBE_FORMAT,
-  parsePaneList, probePanes, BATCH_CMD_FORMAT, BATCH_PATH_FORMAT,
+  parsePaneList, probePanes, BATCH_CMD_FORMAT, BATCH_PATH_FORMAT, BATCH_TITLE_FORMAT,
   QUIET_AFTER_POLLS, CAPTURE_BACKOFF_POLLS, livePollerCount, raiseAttention, needsAttention,
 } = await import("../../server/state-detector.js");
 const { tmux, tmuxSafe, tmuxAsync, TMUX_TIMEOUT_MS, tmuxArgv, exactTarget } = await import("../../server/tmux.js");
@@ -134,6 +134,20 @@ console.log("parsePaneList (pure) — the batched list-panes read");
   const dup = parsePaneList("hadron-ws-a|11|0|claude\nhadron-ws-a|11|11|0|bash\n", "hadron-ws-a|11|/p\n");
   ok(dup.get("hadron-ws-a")?.ambiguous === true && dup.get("hadron-ws-a").cmd === undefined,
     `duplicate active-pane lines for one name → ambiguous, no cmd/path taken from either (${JSON.stringify(dup.get("hadron-ws-a"))})`);
+
+  // The title line (cursor agents only): the title is its one unbounded field.
+  ok(!/[\x00-\x1f]/.test(BATCH_TITLE_FORMAT) && BATCH_TITLE_FORMAT.endsWith("|#{pane_title}"), "title line ends in the title — the one unbounded field on that line");
+  const tm = parsePaneList(cmdOut, pathOut, [
+    "hadron-ws-a|11|⚠ Action required - ⠦ - Remove d.txt… - a|b - grok",
+    "hadron-ws-b|11|",
+    "hadron-ws-c|10|not the active pane",
+    "hadron-ws-zzz|11|no cmd line",
+    "",
+  ].join("\n"));
+  ok(tm.get("hadron-ws-a")?.title === "⚠ Action required - ⠦ - Remove d.txt… - a|b - grok" && tm.get("hadron-ws-b")?.title === "" && tm.get("hadron-ws-c")?.title === undefined && !tm.has("hadron-ws-zzz"),
+    `title read whole ("|" inside kept), empty title is "", inactive pane / title-only lines ignored (${JSON.stringify([...tm].map(([k, v]) => [k, v.title]))})`);
+  ok(m.get("hadron-ws-a")?.title === undefined, "no title read (claude-only tick) → title undefined, the screen alone decides");
+  ok(parsePaneList("hadron-ws-a|11|0|claude\nhadron-ws-a|11|11|0|bash\n", "", "hadron-ws-a|11|grok\n").get("hadron-ws-a").title === undefined, "an ambiguous session takes no title either");
 }
 
 console.log("exact targets (pure) — tmux resolves a bare -t name as exact-THEN-PREFIX");
@@ -392,6 +406,52 @@ if (!haveTmux) {
       ok(livePollerCount() === 2, "two auto-polling detectors registered on the shared ticker");
       d1.dispose(); ok(livePollerCount() === 1, "dispose unregisters"); d2.dispose();
       ok(livePollerCount() === 0, "last dispose leaves nothing polling");
+
+      // Titles are read only while a cursor-backend detector is live: a third
+      // list-panes per tick then, two otherwise.
+      tx(["send-keys", "-t", "agentA", "printf '\\033]2;⚠ Action required - ⠦ - Remove d.txt… - grok\\007'", "Enter"]);
+      await sleep(200);
+      reset();
+      let pt = await probePanes();
+      ok(tally().list === 2 && pt.get("agentA")?.title === undefined, `no cursor detector → 2 list-panes, no title read (${tally().list})`);
+      const dc = new StateDetector("agentA", { id: "tc", state: "idle", backend: "cursor" });
+      reset();
+      pt = await probePanes();
+      ok(tally().list === 3 && pt.get("agentA")?.title === "⚠ Action required - ⠦ - Remove d.txt… - grok",
+        `a live cursor detector → 3 list-panes, the pane's OSC title read (${tally().list}, ${JSON.stringify(pt.get("agentA")?.title)})`);
+      dc.dispose();
+      reset(); await probePanes();
+      ok(tally().list === 2, `cursor detector disposed → back to 2 list-panes per tick (${tally().list})`);
+
+      // Wake on a title change (cursor agents): a quiet pane is captured on the
+      // tick its title changes — not on a spinner frame alone. select-pane -T
+      // sets the title without touching the screen.
+      const keep = new StateDetector("no-such-session", { id: "tk", state: "idle", backend: "cursor" });   // keeps titles read
+      const { det: dq, session: sq } = makeDetector("agentA");
+      sq.backend = "cursor";
+      let wakes = 0; const realWake = dq.wake.bind(dq); dq.wake = () => { wakes++; realWake(); };
+      const tickQ = async (n) => { for (let i = 0; i < n; i++) { await dq._poll(); await sleep(20); } };
+      tx(["select-pane", "-t", "agentA", "-T", "⠋ - Thinking - grok"]);
+      await tickQ(QUIET_AFTER_POLLS + 3);
+      wakes = 0;
+      tx(["select-pane", "-t", "agentA", "-T", "⠙ - Thinking - grok"]);
+      await tickQ(2);
+      ok(wakes === 0 && dq.lastTitle === " - Thinking - grok", `a spinner frame alone does not wake (wakes=${wakes}, key=${JSON.stringify(dq.lastTitle)})`);
+      await tickQ(CAPTURE_BACKOFF_POLLS);
+      ok(dq.quietPolls >= QUIET_AFTER_POLLS, `cursor pane quiet (quietPolls=${dq.quietPolls})`);
+      reset(); wakes = 0;
+      tx(["select-pane", "-t", "agentA", "-T", "⚠ Action required - ⠙ - Thinking - grok"]);
+      await tickQ(1);
+      ok(wakes === 1 && tally().capA === 1, `"Action required" over an unchanged screen wakes the quiet pane on that tick (wakes=${wakes}, captured=${tally().capA})`);
+      ok(sq.state !== "blocked", `a shell in the pane (agent not up) → the title is not read as Grok's (state=${sq.state})`);
+      // A block the title made over a screen the reader cannot parse still
+      // counts toward the "screen Hadron cannot read" warning.
+      sq.cursorUnknownSince = null; dq._cursorUnknownPolls = 0;
+      dq._cursorScreen(true, { state: "blocked", screenUnknown: true });
+      ok(typeof sq.cursorUnknownSince === "string", "title-blocked over an unreadable screen → cursorUnknownSince set (silent-failure rule)");
+      dq._cursorScreen(true, { state: "blocked" });
+      ok(sq.cursorUnknownSince === null, "a dialog the reader parsed → cleared");
+      keep.dispose();
       detF.dispose();
     }
 

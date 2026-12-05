@@ -660,6 +660,21 @@ async function main() {
   paint("IDLE");
   ok(await until(() => ctyped().includes("NOT-INTO-DRAFT"), 15000), "box empty again → delivered");
 
+  // Grok's title says an approval waits while the screen shows the empty box
+  // (a dialog not drawn yet / one the reader cannot parse): every gate reads
+  // the title beside the screen — the paste waits.
+  tmuxS(["select-pane", "-t", paneOf(cid), "-T", "⚠ Action required - ⠋ - Remove d.txt… - grok"]);
+  const c5 = rid();
+  a = await msg(cid, { text: "NOT-UNDER-TITLE", requestId: c5, when: "auto" });
+  ok(a.status === 202 && a.json.entry?.state === "queued", `empty box + title "Action required" → 202 queued (${a.status}, ${a.json.entry?.state})`);
+  const lt = await msg(cid, { text: "LEGACY-UNDER-TITLE" });
+  ok(lt.status === 409 && /approval/.test(lt.json?.error || ""), `legacy /message under that title → 409, an approval reason (${lt.status}: ${lt.json?.error})`);
+  ok(await until(async () => (await listed(cid))?.state === "blocked", 15000), "the detector reads the title as blocked over the empty box");
+  await sleep(1500);
+  ok(!ctyped().some((l) => /UNDER-TITLE/.test(l)), "…nothing typed while the title says an approval waits");
+  tmuxS(["select-pane", "-t", paneOf(cid), "-T", "Fix the tests - grok"]);
+  ok(await until(() => ctyped().includes("NOT-UNDER-TITLE"), 15000), "title back to the session name → the queued entry is delivered");
+
   // The approval box comes up between the paste and the Enter: the screen is
   // read again before Enter, which would otherwise answer it ("Run (once)").
   paint("ARM");

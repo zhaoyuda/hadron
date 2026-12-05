@@ -10,7 +10,7 @@
 import { parseDialog } from "./dialog.js";
 import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
-import { detectCursorState, CURSOR_CMD_RE, cursorCmdCandidate, cursorUnderPid, psTable } from "./cursor-state.js";
+import { detectCursorState, grokTitleHold, grokHoldApplies, CURSOR_CMD_RE, cursorCmdCandidate, cursorUnderPid, psTable } from "./cursor-state.js";
 
 // An answered dialog still on the same screen this long after the keystroke
 // is a dialog claude never took the answer for — answerable again.
@@ -72,6 +72,12 @@ export function parseCmdProbe(out) {
 // either line win.
 export const BATCH_CMD_FORMAT = "#{session_name}|#{window_active}#{pane_active}|" + CMD_PROBE_FORMAT;
 export const BATCH_PATH_FORMAT = "#{session_name}|#{window_active}#{pane_active}|#{pane_current_path}";
+// The pane title is a third unbounded field, so it is its own line too — read
+// only on ticks where a cursor-backend detector is live (Grok states its state
+// in the title, cursor-state.js grokTitle): a claude-only server keeps two
+// spawns per tick. tmux drops C0 controls inside an OSC title, so a title never
+// holds a newline and cannot forge another session's line.
+export const BATCH_TITLE_FORMAT = "#{session_name}|#{window_active}#{pane_active}|#{pane_title}";
 const ACTIVE_FLAGS = "11|";
 
 function eachActivePane(out, fn) {
@@ -88,7 +94,7 @@ function eachActivePane(out, fn) {
 // { altScreen, cmd, path }. A session with a cmd line but no path line gets
 // path null (the path read is non-fatal, as it always was); a path line for a
 // session without a cmd line is ignored.
-export function parsePaneList(cmdOut, pathOut) {
+export function parsePaneList(cmdOut, pathOut, titleOut) {
   const panes = new Map();
   const seen = new Set();
   eachActivePane(cmdOut, (name, rest) => {
@@ -99,6 +105,10 @@ export function parsePaneList(cmdOut, pathOut) {
   eachActivePane(pathOut, (name, rest) => {
     const p = panes.get(name);
     if (p && !p.ambiguous) p.path = rest || null;
+  });
+  if (titleOut != null) eachActivePane(titleOut, (name, rest) => {
+    const p = panes.get(name);
+    if (p && !p.ambiguous) p.title = rest;
   });
   return panes;
 }
@@ -136,8 +146,12 @@ export function probePanes() {
     }
     try { probeObserver?.(Date.now() - t0, false, false); } catch {}
     try {
-      const pathOut = await tmuxAsync(["list-panes", "-a", "-F", BATCH_PATH_FORMAT], { timeout: 2000 }).catch(() => "");
-      const panes = parsePaneList(cmdOut, pathOut);
+      // A failed title read is no title (title undefined): the screen alone decides, as before.
+      const [pathOut, titleOut] = await Promise.all([
+        tmuxAsync(["list-panes", "-a", "-F", BATCH_PATH_FORMAT], { timeout: 2000 }).catch(() => ""),
+        titlesWanted() ? tmuxAsync(["list-panes", "-a", "-F", BATCH_TITLE_FORMAT], { timeout: 2000 }).catch(() => null) : null,
+      ]);
+      const panes = parsePaneList(cmdOut, pathOut, titleOut);
       // Seen once on prod (2026-09-25 12:23:59): a batch with no active pane at
       // all while every session was alive — the next tick was normal. One such
       // read is a glitch, not "all agents gone": treat it like a failed probe
@@ -173,6 +187,10 @@ function unregisterDetector(d) {
   if (liveDetectors.size === 0 && tickTimer) { clearInterval(tickTimer); tickTimer = null; }
 }
 export const livePollerCount = () => liveDetectors.size;
+function titlesWanted() {
+  for (const d of liveDetectors) if (d.session?.backend === "cursor") return true;
+  return false;
+}
 
 // ── capture-pane backoff for quiet panes ─────────────────────────────────────
 // capture-pane is the one per-agent spawn left. A pane whose content has not
@@ -989,6 +1007,7 @@ export class StateDetector {
     this.quietPolls = 0;
     this.sinceCapture = 0;
     this.lastCmd = undefined;
+    this.lastTitle = undefined;
 
     // Skip first 3 polls (3s — let Claude start up)
     this.skipCount = 3;
@@ -1050,7 +1069,7 @@ export class StateDetector {
         : `[state] agent ${this.session.id}: tmux session ${this.paneTarget} is not on the server — state detection and resume tracking are idle until it exists`);
       return;
     }
-    const { altScreen, cmd, path: panePath } = pane;
+    const { altScreen, cmd, path: panePath, title } = pane;
 
     // Runtime-checkpoint piggyback (resume.js): the tracker just needs the
     // pane's foreground command each poll (every tick, backoff or not). Never
@@ -1068,6 +1087,14 @@ export class StateDetector {
     if (cmd !== this.lastCmd) {
       this.lastCmd = cmd;
       this.wake();
+    }
+    // So is a title change (read for cursor agents only): Grok's "Action
+    // required" can come up over a screen the quiet backoff is not capturing.
+    // The spinner frame is left out: it turns every tick while a dialog waits.
+    const titleKey = title === undefined || this.session.backend !== "cursor" ? undefined : title.replace(/[\u2801-\u28ff]/g, "");
+    if (titleKey !== undefined && titleKey !== this.lastTitle) {
+      if (this.lastTitle !== undefined) this.wake();
+      this.lastTitle = titleKey;
     }
     if (this.skipCount === 0 && this.session.state !== "working" && this.quietPolls >= QUIET_AFTER_POLLS) {
       if (++this.sinceCapture < CAPTURE_BACKOFF_POLLS) return;   // quiet pane: skip this capture
@@ -1096,7 +1123,17 @@ export class StateDetector {
     const isCursor = this.session.backend === "cursor";
     const agentUp = isCursor ? await this._cursorProcess(cmd) : AGENT_PROCESS_RE.test(cmd);
     if (this.disposed) return;
-    const snapNow = isCursor ? detectCursorState(rawLines, { altScreen }) : detectState(rawLines, { altScreen });
+    let snapNow = isCursor ? detectCursorState(rawLines, { altScreen, title: agentUp ? title : undefined }) : detectState(rawLines, { altScreen });
+    if (isCursor && agentUp && title !== undefined) {
+      // A blinking "Action required" over a dialog the screen reader cannot
+      // parse: the off frame is still that approval (cursor-state.js grokTitleHold).
+      const h = grokTitleHold(this.grokTitleMemo, title, Date.now());
+      this.grokTitleMemo = h.memo;
+      if (h.held && grokHoldApplies(snapNow)) snapNow = detectCursorState(rawLines, { altScreen, title: h.held });
+      // The screen reads the turn or the prompt by itself: the approval was
+      // answered — the tool now running carries the very title the memory holds.
+      else if (!snapNow.signal && (snapNow.state === null || snapNow.state === "working") && !snapNow.altScreen) this.grokTitleMemo = null;
+    }
     if (agentUp) this.session.contextPct = isCursor ? snapNow.footer?.contextPct ?? null : contextFromPane(rawLines)?.pct ?? null;
     else if (this.session.state !== "working") this.session.contextPct = null;
     if (isCursor) this._cursorScreen(agentUp, snapNow);
@@ -1149,7 +1186,7 @@ export class StateDetector {
   // state is held (nextState returns null for "unknown") — say so once per
   // agent after it lasts, and give doctor the row (silent-failure rule).
   _cursorScreen(agentUp, snap) {
-    if (!agentUp || snap.state !== "unknown") { this.session.cursorUnknownSince = null; this._cursorUnknownPolls = 0; return; }
+    if (!agentUp || (snap.state !== "unknown" && !snap.screenUnknown)) { this.session.cursorUnknownSince = null; this._cursorUnknownPolls = 0; return; }
     this._cursorUnknownPolls = (this._cursorUnknownPolls || 0) + 1;
     if (this._cursorUnknownPolls === 1) this.session.cursorUnknownSince = new Date().toISOString();
     if (this._cursorUnknownPolls >= CURSOR_UNKNOWN_POLLS) {

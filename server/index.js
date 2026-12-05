@@ -491,10 +491,9 @@ async function cursorAutostartTask(id, tmuxName, task) {
     const sent = await withPaneLock(id, async () => {
       // Until the pane command leaves the shell, a "→" on screen is not cursor-agent's.
       if (shellCheck()) return false;
-      let lines;
-      try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); } catch { return false; }
+      let snap;
+      try { ({ snap } = await readCursorPane(tmuxName)); } catch { return false; }
       booted = true;
-      const snap = detectCursorState(lines);
       if (snap.state !== null || cursorPasteHold(snap)) return false;
       await deliverToPane(tmuxName, task, true, shellCheck);
       return true;
@@ -2220,7 +2219,7 @@ app.post("/api/sessions/:id/message", async (req, res) => {
       // bare shell" only — it never answers a cursor dialog.
       const cursor = sessions.get(id)?.backend === "cursor";
       if (cursor && !(force && shellCheck())) {
-        const hold = cursorPasteHold(detectCursorState((await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n")));
+        const hold = cursorPasteHold((await readCursorPane(tmuxName)).snap);
         if (hold) throw Object.assign(new Error(`${hold} — not sent`), { cursorHold: true });
       }
       await deliverToPane(tmuxName, text, enter, force ? null : shellCheck, cursor && !(force && shellCheck()) ? () => cursorEnterHold(tmuxName) : null);
@@ -2356,8 +2355,11 @@ async function deliverOutboxEntry(s, entry, { auto = false } = {}) {
       // every 5th tick: read the screen now. A dialog holds the entry — and so
       // does a tmux that does not answer: an unknown screen is never pasted into
       // and never a failure, the dispatcher asks again next second.
-      let lines = null;
-      try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
+      let lines = null, cursorSnap = null;
+      try {
+        if (cursor) ({ lines, snap: cursorSnap } = await readCursorPane(tmuxName));
+        else lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n");
+      }
       catch (e) {
         // Silent-failure rule: a capture that keeps failing holds every auto
         // message for this agent — say so (log + doctor) and ask less often.
@@ -2366,7 +2368,7 @@ async function deliverOutboxEntry(s, entry, { auto = false } = {}) {
         warnOnce(`outbox-capture:${s.id}`, `[outbox] ${s.id}: the pane could not be captured (${e.message}) — queued messages are held until it can; \`hadron doctor\` has the note`);
       }
       if (lines) { delete s.outboxCaptureFails; delete s.outboxCaptureRetryAt; }
-      const cursorHold = cursor && lines ? cursorPasteHold(detectCursorState(lines)) : null;
+      const cursorHold = cursor && lines ? cursorPasteHold(cursorSnap) : null;
       if (!lines || idleHold || behind || (cursor ? cursorHold : parseDialog(lines)) || (!cursor && entry.idleOnly && (!(await atClaudePrompt(tmuxName)) || await turnOnScreen(tmuxName, lines)))) {
         entry.state = "queued";
         // A cursor screen can hold for long (a draft, an unknown screen) while the
@@ -2471,11 +2473,22 @@ app.delete("/api/sessions/:id/outbox/:entryId", async (req, res) => {
 // guard: optional () => shellName|null, consulted after the buffer is loaded
 // and immediately before the paste — the last possible moment to notice the
 // target became a shell. Throws { shell } and reclaims the buffer.
+// A cursor pane's screen + its title (Grok states an approval it is waiting
+// on there — cursor-state.js grokTitle): the title can only add a hold. A
+// capture that fails throws; a title read that fails is no title.
+async function readCursorPane(tmuxName) {
+  const [out, title] = await Promise.all([
+    tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 }),
+    tmuxAsync(["display-message", "-p", "-t", tmuxName, "#{pane_title}"], { timeout: 2000 }).then((t) => t.replace(/\n$/, ""), () => undefined),
+  ]);
+  const lines = out.split("\n");
+  return { lines, snap: detectCursorState(lines, { title }) };
+}
 // cursor-agent: the screen right before Enter. An approval box that came up
 // between the paste and the Enter would take the Enter as "Run (once)".
 async function cursorEnterHold(tmuxName) {
   let snap;
-  try { snap = detectCursorState((await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n")); }
+  try { snap = (await readCursorPane(tmuxName)).snap; }
   catch { return "the pane could not be read"; }
   return snap.state === "blocked" || snap.state === "unknown" ? cursorPasteHold(snap) : null;
 }

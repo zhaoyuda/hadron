@@ -190,6 +190,92 @@ function readGrok(lines, end, opts) {
   return { ...base, state: null, promptVisible: true, substatus: null };
 }
 
+// Grok's terminal title (OSC 0/2, read as tmux #{pane_title}) — Grok's own
+// statement of its state, items joined by " - " and ending in "grok" (config
+// [ui.notifications.title] items, default action-required, spinner, activity,
+// session-name, grok). Captured on 2.0.13 in tmux:
+//   "grok" / "<session name> - grok"                     at the prompt
+//   "⠹ - Thinking - <session name> - grok"               a turn running (braille spinner)
+//   "⚠ Action required - ⠦ - Remove d.txt… - … - grok"  an approval waiting
+//   "⠧ - Waiting for answers: Which color…? - … - grok"  a question waiting
+// With the terminal unfocused (tmux focus-events on) the "Action required"
+// item blinks — off, the title reads like a tool running; with focus-events off
+// (tmux's default) it stays. A title not ending in "grok" (a custom items list,
+// or not Grok's) is no signal: null. The session name is free text (Grok names
+// it from the conversation, the user can rename it), so "Action required"
+// counts only with its ⚠ or followed by the spinner, and "Waiting for …" only
+// right after the spinner.
+const T_SPINNER_RE = /^[\u2801-\u28ff]$/;
+const T_ACTION_RE = /^(?:(⚠)\s*)?Action required$/;
+const T_WAITING_RE = /^Waiting for (answers|plan approval)\b/;
+export function grokTitle(title) {
+  const items = String(title ?? "").trim().split(" - ").map((t) => t.trim());
+  if (items[items.length - 1] !== "grok") return null;
+  const last = items.length - 1;
+  let i = 0;
+  const am = items.length > 1 ? items[0].match(T_ACTION_RE) : null;
+  if (am) i++;
+  const spinner = i < last && T_SPINNER_RE.test(items[i]);
+  if (spinner) i++;
+  if (am && (am[1] || spinner)) return { state: "blocked", kind: "approval" };
+  if (am) i = 0;  // a session named "Action required" — just a name
+  const wait = spinner && i < last ? items[i].match(T_WAITING_RE) : null;
+  if (wait) return { state: "blocked", kind: wait[1] === "answers" ? "question" : "plan" };
+  return { state: spinner ? "working" : null };
+}
+
+// The blink: with focus-events on and the terminal unfocused, Grok's
+// "⚠ Action required" item comes and goes, and the frame without it reads like
+// a tool running. The detector remembers the last approval title (spinner
+// frame aside); the same title without the action item within
+// GROK_BLINK_HOLD_MS is that approval still waiting. `held` is the title to
+// read in its place (undefined: read the title as it is). The detector uses it
+// only over a screen it cannot read — a readable screen decides by itself.
+export const GROK_BLINK_HOLD_MS = 5000;
+const T_ACTION_PREFIX_RE = /^(?:⚠\s*)?Action required - /;
+export function grokTitleHold(memo, title, now) {
+  if (title == null) return { memo, held: undefined };
+  const key = String(title).replace(/[\u2801-\u28ff]/g, "");
+  const t = grokTitle(title);
+  if (t?.state === "blocked" && t.kind === "approval") return { memo: { key: key.replace(T_ACTION_PREFIX_RE, ""), at: now }, held: undefined };
+  if (memo && key === memo.key && now - memo.at < GROK_BLINK_HOLD_MS) return { memo, held: "⚠ Action required - " + title };
+  return { memo: memo && now - memo.at < GROK_BLINK_HOLD_MS ? memo : null, held: undefined };
+}
+
+// Where the held title replaces the one on screen: wherever the screen did not
+// decide by itself — unreadable, the alternate screen, or a verdict the title made.
+export const grokHoldApplies = (snap) => snap.state === "unknown" || !!snap.altScreen || snap.signal === "title";
+
+// The title beside the screen. It only ever adds what the screen cannot see:
+//   - blocked (Grok says it waits on an answer) over a screen the reader
+//     cannot read (a dialog it cannot parse — on the alternate screen too,
+//     where that reads like an editor) or the box composer at rest (a dialog
+//     not drawn yet). Never over a screen that reads working: the item is a
+//     notification, and one left up after an answer typed with no focus-in must
+//     not hold the agent blocked through its turn;
+//   - working (spinner) over the box composer at rest — a turn whose screen
+//     shows no "Ctrl+c:cancel" yet / any more.
+// A blocked screen stands (it carries what the card and the hold need; the
+// title says only "grok" over a trust or sign-in screen). No spinner is no
+// evidence (a custom items list may drop it): the screen keeps its verdict,
+// an unreadable one stays "unknown" (the reducer holds the state and the
+// silent-failure warning fires). A blocked verdict the title made over an
+// unreadable screen says so (`screenUnknown`) — the detector still counts it
+// for that warning: the dialog itself is not being read. A title ending in
+// anything but "grok" (classic cursor-agent sets none) is no signal.
+function withTitle(snap, opts) {
+  if (opts.title == null || snap.state === "blocked") return snap;
+  const t = grokTitle(opts.title);
+  if (!t || t.state === null) return snap;
+  const unread = snap.state === "unknown" || !!snap.altScreen;
+  if (t.state === "blocked" && !(unread || (snap.composer && snap.state === null))) return snap;
+  if (t.state === "working" && (snap.altScreen || !(snap.composer && (snap.state === null || snap.state === "working")))) return snap;
+  const { stale, altScreen, ...rest } = snap;
+  const base = { ...rest, dialect: "grok", signal: "title", substatus: null };
+  if (t.state === "blocked") return { ...base, state: "blocked", blockReason: "Needs input", cursorDialog: { kind: t.kind }, ...(unread ? { screenUnknown: true } : {}) };
+  return { ...base, state: "working", promptVisible: true };
+}
+
 /**
  * Cursor's screen → a snap the shared reducer (nextState) understands:
  *   { state: "working", substatus, stale?, promptVisible? }
@@ -197,9 +283,15 @@ function readGrok(lines, end, opts) {
  *   { state: null, promptVisible: true, substatus: null }     (at the composer)
  *   { state: "unknown" }                                       (nothing recognised)
  * plus `composer` {text, empty} when the composer is the screen, and `footer`
- * {model, contextPct} when the stats row is drawn.
+ * {model, contextPct} when the stats row is drawn. opts.title (the pane's
+ * title, Grok only) refines it — see withTitle; `signal: "title"` marks a snap
+ * the title decided.
  */
 export function detectCursorState(rawLines, opts = {}) {
+  return withTitle(detectCursorScreen(rawLines, opts), opts);
+}
+
+function detectCursorScreen(rawLines, opts) {
   const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
   const end = lastDrawn(lines);
   // Grok Build draws in the alternate screen unless launched --no-alt-screen
@@ -340,6 +432,7 @@ export function cursorPasteHold(snap) {
     return k === "trust" ? "cursor-agent is asking whether to trust this folder"
       : k === "login" ? "cursor-agent is waiting for a sign-in"
       : k === "question" ? "cursor-agent is asking a question"
+      : k === "plan" ? "cursor-agent is waiting for a plan approval"
       : "cursor-agent is waiting for an approval";
   }
   if (snap.altScreen && snap.dialect !== "grok") return "cursor-agent's pane is in a full-screen program";

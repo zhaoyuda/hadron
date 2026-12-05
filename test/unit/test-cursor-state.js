@@ -13,7 +13,8 @@
  * 2026-12-05, launched --no-alt-screen): sign-in chooser and browser wait, the
  * fresh / idle / drafted box composer, a turn thinking and waiting, the
  * permission dialog (rm), the ask_user_question dialog, the prompt after a
- * rejected permission.
+ * rejected permission, the question dialog after Esc (focus left it: "Tab:question"),
+ * a permission-rule approval with the "← widen scope" line and options 2-4 + a keyless row.
  *
  * Run: node test/unit/test-cursor-state.js
  */
@@ -21,7 +22,7 @@ import { readFileSync, mkdtempSync, writeFileSync, chmodSync, mkdirSync, rmSync,
 import { join, dirname, relative } from "path";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
-import { detectCursorState, cursorUnderPid, cursorPasteHold, resolveCursorAgent, cursorCmdCandidate, CURSOR_CMD_RE, cursorDialect, launcherDialect } from "../../server/cursor-state.js";
+import { detectCursorState, cursorUnderPid, cursorPasteHold, resolveCursorAgent, cursorCmdCandidate, CURSOR_CMD_RE, cursorDialect, launcherDialect, grokTitle, grokTitleHold, grokHoldApplies, GROK_BLINK_HOLD_MS } from "../../server/cursor-state.js";
 import { nextState, StateDetector, CURSOR_UNKNOWN_POLLS } from "../../server/state-detector.js";
 import { firedWarnings, resetWarnOnce } from "../../server/log.js";
 
@@ -338,6 +339,102 @@ console.log("\n── detector: unknown screen is said once ──");
   await det._cursorProcess("zsh");
   ok(await det._cursorProcess("tsx") === true && session.cursorProc === true, "any non-shell foreground with cursor-agent under it (a renamed process, a tool it runs) → up");
   det.dispose?.();
+}
+
+console.log("grok: the pane title (OSC title via #{pane_title}) — grokTitle + the merge");
+{
+  const T = {
+    approval: "⚠ Action required - ⠦ - Remove d.txt from workspace… - Remove d.txt with rm command - grok",
+    approvalBlinkOff: "⠧ - Remove d.txt from workspace… - Remove d.txt with rm command - grok",
+    question: "⠧ - Waiting for answers: Which color do you prefer?… - Fetch example.com headers then delete s… - grok",
+    plan: "⠋ - Waiting for plan approval - My plan - grok",
+    thinking: "⠋ - Thinking - Fix the tests - grok",
+    named: "Fix the tests - grok",
+    bare: "grok",
+  };
+  ok(JSON.stringify(grokTitle(T.approval)) === '{"state":"blocked","kind":"approval"}', "title: ⚠ Action required → blocked approval");
+  ok(grokTitle("Action required - ⠋ - Remove d.txt… - grok")?.kind === "approval", "title: Action required without the ⚠ but before the spinner → approval");
+  ok(grokTitle("Action required - grok")?.state === null && grokTitle("Action required - Fix it - grok")?.state === null,
+    "title: a session NAMED \"Action required\" (no ⚠, no spinner after it) is just a name → at the prompt");
+  ok(grokTitle(T.question)?.kind === "question" && grokTitle(T.plan)?.kind === "plan", "title: Waiting for answers → question, Waiting for plan approval → plan");
+  ok(grokTitle(T.thinking)?.state === "working" && grokTitle(T.approvalBlinkOff)?.state === "working", "title: spinner first → working");
+  ok(grokTitle(T.named)?.state === null && grokTitle(T.bare)?.state === null, "title: no spinner → at the prompt (state null)");
+  ok(grokTitle("Waiting for answers: x - grok")?.state === null, "title: \"Waiting for answers\" as a session name (no spinner before it) is not a question");
+  ok(grokTitle("⠋ - grok")?.state === "working" && grokTitle("⠋ - Waiting for answers - grok")?.kind === "question", "title: spinner alone / spinner + activity read");
+  ok(grokTitle("ubuntu@host: ~/w") === null && grokTitle("") === null && grokTitle(null) === null && grokTitle("⠋ - Thinking - grok build") === null,
+    "title: not ending in the grok item (a shell's title, empty, custom) → no signal");
+  ok(grokTitle("⚠ Action required") === null, "title: Action required without the grok item → no signal");
+
+  const sc = read("grok-approval-scope");
+  ok(sc.state === "blocked" && sc.cursorDialog?.kind === "approval" && sc.cursorDialog.question === "Delete e.txt with rm"
+    && sc.cursorDialog.options.map((o) => o.key).join() === "2,3,4," && sc.cursorDialog.options[0].selected,
+    `a rule-asked approval ("← widen scope", options keyed 2-4 + one keyless) reads off the screen alone (${JSON.stringify(sc.cursorDialog?.options?.map((o) => o.key))})`);
+
+  // Merge: a blocked screen stands; otherwise the title decides.
+  const withT = (name, title, o = {}) => detectCursorState(fx(name), { ...o, title });
+  const a = withT("grok-approval", T.bare);
+  ok(a.state === "blocked" && a.cursorDialog?.kind === "approval" && a.cursorDialog.options?.length && !a.signal,
+    "a dialog read off the screen stands over a title saying \"grok\" (options kept, no title signal)");
+  const q = withT("grok-question-unfocused", T.bare);
+  ok(q.state === "blocked" && q.cursorDialog?.kind === "question" && q.cursorDialog.options?.length === 3, `the question after Esc ("Tab:question" footer) is still the question with its 3 options (${q.cursorDialog?.options?.length})`);
+  ok(withT("grok-signin-menu", T.thinking).cursorDialog?.kind === "login", "the sign-in screen stands over any title");
+  const i = withT("grok-idle", T.approval);
+  ok(i.state === "blocked" && i.blockReason === "Needs input" && i.cursorDialog?.kind === "approval" && i.signal === "title" && i.composer,
+    "the box composer drawn + title Action required → blocked approval (the dialog not yet / not readably drawn), composer kept");
+  ok(/approval/.test(cursorPasteHold(i) || ""), "title-blocked → the paste is held");
+  ok(withT("grok-idle", T.question).cursorDialog?.kind === "question" && /question/.test(cursorPasteHold(withT("grok-idle", T.question)) || ""), "title question → blocked question, held");
+  ok(/plan/.test(cursorPasteHold(withT("grok-idle", T.plan)) || ""), "title plan → held as a plan approval");
+  const w = withT("grok-idle", T.thinking);
+  ok(w.state === "working" && !w.stale && w.signal === "title" && cursorPasteHold(w) === null, "the empty box + spinner title → working (not stale), paste allowed");
+  const iw = withT("grok-thinking", T.named);
+  ok(iw.state === "working" && !iw.signal, "a screen saying \"Ctrl+c:cancel\" + a title without spinner → working (no spinner is no evidence: a custom items list may drop it)");
+  const u = detectCursorState(["garbage", "more"], { title: T.approval });
+  ok(u.state === "blocked" && u.cursorDialog?.kind === "approval", "an unreadable screen + Action required → blocked, not unknown");
+  ok(detectCursorState(["garbage", "more"], { title: T.bare }).state === "unknown" && detectCursorState(["garbage", "more"], { title: T.named }).state === "unknown",
+    "an unreadable screen + a plain title → still unknown (never \"at the prompt\": the silent-failure warning keeps firing)");
+  ok(detectCursorState(["garbage", "more"], { title: T.thinking }).state === "unknown" && detectCursorState(["garbage", "more"], { title: T.approvalBlinkOff }).state === "unknown",
+    "an unreadable screen + a spinner title → unknown (working only over the drawn composer)");
+  const ed = detectCursorState(["x"], { altScreen: true, title: T.thinking });
+  ok(ed.state === "working" && ed.altScreen === true && !ed.signal, "alternate screen + a spinner title → left as it reads (an editor, altScreen kept)");
+  const ea = detectCursorState(["x"], { altScreen: true, title: T.approval });
+  ok(ea.state === "blocked" && ea.cursorDialog?.kind === "approval" && ea.screenUnknown === true && !ea.altScreen,
+    "Grok on the alternate screen (no --no-alt-screen) with a dialog the reader cannot parse + Action required → blocked, screenUnknown");
+  const ow = withT("grok-thinking", T.approval);
+  ok(ow.state === "working" && !ow.signal, "a screen that reads working + Action required → working (a notification left up after an answer must not hold the turn blocked)");
+  ok(u.screenUnknown === true && withT("grok-idle", T.approval).screenUnknown === undefined,
+    "a title-made block over an unreadable screen says screenUnknown (the detector's warning still counts it), over the drawn box it does not");
+  {
+    let h = grokTitleHold(null, T.approval, 0);
+    ok(h.held === undefined && h.memo?.key === " - Remove d.txt from workspace… - Remove d.txt with rm command - grok", `hold: an approval title is remembered without its action item and spinner (${JSON.stringify(h.memo)})`);
+    const off = grokTitleHold(h.memo, T.approvalBlinkOff, 900);
+    ok(grokTitle(off.held)?.kind === "approval", "hold: the blink-off frame (other spinner frame) within the window reads as the approval");
+    ok(grokTitleHold(h.memo, T.approvalBlinkOff, GROK_BLINK_HOLD_MS + 1).held === undefined && grokTitleHold(h.memo, T.approvalBlinkOff, GROK_BLINK_HOLD_MS + 1).memo === null, "hold: past the window it is a tool running again, the memory dropped");
+    ok(grokTitleHold(h.memo, T.thinking, 900).held === undefined && grokTitleHold(h.memo, T.named, 900).held === undefined, "hold: any other title is read as it is");
+    ok(grokTitleHold(null, undefined, 0).held === undefined, "hold: no title → nothing");
+  }
+  // The blink: Action required on/off (focus-events on, terminal unfocused)
+  // over a dialog the screen decides nothing about — unreadable, Grok on the
+  // alternate screen, the box not yet replaced by the dialog → ONE blocked
+  // entry, held through (what the detector does: the held title wherever
+  // grokHoldApplies).
+  for (const [name, lines, altScreen] of [["an unreadable screen", ["garbage", "more"], false], ["the alternate screen", ["x"], true], ["the box at rest", fx("grok-idle"), false]]) {
+    const m = machine("working");
+    const entries = [];
+    let memo = null;
+    for (let i = 0; i < 12; i++) {
+      const title = i % 2 ? T.approvalBlinkOff : T.approval;
+      const h = grokTitleHold(memo, title, 1000 * i); memo = h.memo;
+      let snap = detectCursorState(lines, { altScreen, title });
+      if (h.held && grokHoldApplies(snap)) snap = detectCursorState(lines, { altScreen, title: h.held });
+      const d = nextState(m, { cmd: "agent-host", snap, contentChanged: false, canTransition: true, agent: true });
+      if (d?.state) { entries.push(d.state); m.current = d.state; m.blockReason = d.blockReason; }
+    }
+    ok(entries.join() === "blocked" && m.current === "blocked", `the blinking title over ${name} → one blocked entry, held through (${entries.join() || "none"})`);
+  }
+
+  ok(detectCursorState(["garbage"], { title: "ubuntu@host: ~" }).state === "unknown", "an unreadable screen + a non-Grok title → unknown as before");
+  ok(JSON.stringify(withT("02-idle", undefined)) === JSON.stringify(read("02-idle")), "no title (claude-only tick / title read failed) → the screen snap unchanged");
+  ok(withT("grok-draft", T.named).composer?.empty === false && /holds text/.test(cursorPasteHold(withT("grok-draft", T.named)) || ""), "title idle keeps the screen's draft → still held");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);
