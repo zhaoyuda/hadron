@@ -196,7 +196,7 @@ export function saveAgent(agent) {
   if (launchCommand) data.launchCommand = launchCommand;
   // Which CLI the agent runs (absent = claude): picks the screen reader and the
   // claude-only machinery (resume, chat, dialog cards) — never the pane command.
-  if (agent.backend === "cursor") data.backend = "cursor";
+  if (agent.backend === "cursor" || agent.backend === "pi") data.backend = agent.backend;
   // The claude ⇄ cursor handoff link (server/handoff.js): the peer agent, which
   // way the work went, when, and the handoff file — absent unless handed off.
   const h = agent.handoff;

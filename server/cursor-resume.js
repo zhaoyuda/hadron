@@ -143,8 +143,12 @@ export function cursorIsUp(cmd, session) {
 export class CursorRuntimeTracker {
   // save(session, urgent); cwdShared(): another cursor agent works in this cwd;
   // chatMeta / newestChat injectable for tests; now() for the clock.
-  constructor(session, { save, cwdShared, chatMeta = cursorChatMeta, newestChat = newestCursorChat, where = cursorChatsDir, now = Date.now }) {
+  // runtime / isUp / label: the same tracker serves Pi (pi.js piIsUp, runtime "pi").
+  constructor(session, { save, cwdShared, chatMeta = cursorChatMeta, newestChat = newestCursorChat, where = cursorChatsDir, now = Date.now, runtime = "cursor", isUp = cursorIsUp, label = "cursor agent" }) {
     this.session = session;
+    this.runtime = runtime;
+    this.isUp = isUp;
+    this.label = label;
     this.save = save;
     this.cwdShared = cwdShared || (() => false);
     this.chatMeta = chatMeta;
@@ -160,7 +164,7 @@ export class CursorRuntimeTracker {
 
   observe(cmd) {
     const rt = this.session.runtime || (this.session.runtime = {});
-    if (!cursorIsUp(cmd, this.session)) {
+    if (!this.isUp(cmd, this.session)) {
       // cursor-agent → shell for SETTLE_POLLS polls in a row while the server is
       // alive = a deliberate exit (one tick of a tool's shell in the foreground is not).
       if (this.polls >= SETTLE_POLLS && ++this.downPolls >= SETTLE_POLLS) {
@@ -179,14 +183,14 @@ export class CursorRuntimeTracker {
     if (this.polls < SETTLE_POLLS) return;
     let urgent = false;
     if (this.polls === SETTLE_POLLS) {
-      if (rt.desiredRuntime !== "cursor" || rt.cleanExitAt) {
-        rt.desiredRuntime = "cursor";
+      if (rt.desiredRuntime !== this.runtime || rt.cleanExitAt) {
+        rt.desiredRuntime = this.runtime;
         rt.cleanExitAt = null;
         delete rt.restoreAttempt;
       }
       urgent = true;
     }
-    rt.observedRuntime = "cursor";
+    rt.observedRuntime = this.runtime;
     rt.lastObservedAt = new Date(this.now()).toISOString();
     const now = this.now();
     if (now - this.lastChatAt > (rt.sessionId ? CHAT_POLL_MS : CHAT_POLL_NO_ID_MS) && this.session.cwd) {
@@ -203,7 +207,7 @@ export class CursorRuntimeTracker {
     let changed = false;
     if (known && known.hasConversation && !rt.transcriptSeen) { rt.transcriptSeen = true; changed = true; }
     if (this.cwdShared()) {
-      if (!rt.sessionId) warnOnce(`cursor-sharedcwd:${this.session.id}`, `[resume] cursor agent ${this.session.id}: another cursor agent works in ${JSON.stringify(cwd)} — its chat cannot be told apart there; auto-resume is off for it until it is launched by Hadron`);
+      if (!rt.sessionId) warnOnce(`cursor-sharedcwd:${this.session.id}`, `[resume] ${this.label} ${this.session.id}: another agent works in ${JSON.stringify(cwd)} — its ${this.runtime === "pi" ? "session" : "chat"} cannot be told apart there; auto-resume is off for it until it is launched by Hadron`);
       return changed;
     }
     // A chat in this folder with a turn after cursor-agent came up and after the
@@ -217,13 +221,13 @@ export class CursorRuntimeTracker {
       rt.sessionId = hit.chatId;
       rt.confidence = "correlated";
       rt.transcriptSeen = true;
-      console.log(`[resume] cursor agent ${this.session.id}: now in another chat of its folder (the newest one with a turn) — checkpoint follows it`);
+      console.log(`[resume] ${this.label} ${this.session.id}: now in another ${this.runtime === "pi" ? "session" : "chat"} of its folder (the newest one with a turn) — checkpoint follows it`);
       return true;
     }
     // A chat that had a turn and is gone (deleted) is no checkpoint; a pinned
     // id that never had one is a fresh chat cursor-agent has not written yet.
     if (rt.sessionId && !known && rt.transcriptSeen && !PINNED_CONFIDENCE.has(rt.confidence)) {
-      warnOnce(`cursor-stalechat:${this.session.id}`, `[resume] cursor agent ${this.session.id}: its chat is gone from ${this.where(cwd)} — checkpoint dropped`);
+      warnOnce(`cursor-stalechat:${this.session.id}`, `[resume] ${this.label} ${this.session.id}: its ${this.runtime === "pi" ? "session" : "chat"} is gone from ${this.where(cwd)} — checkpoint dropped`);
       rt.sessionId = null;
       delete rt.confidence;
       delete rt.transcriptSeen;
@@ -238,7 +242,7 @@ export class CursorRuntimeTracker {
     const rt = this.session.runtime || (this.session.runtime = {});
     rt.sessionId = chatId;
     rt.confidence = "authoritative";
-    rt.desiredRuntime = "cursor";
+    rt.desiredRuntime = this.runtime;
     rt.cleanExitAt = null;
     delete rt.transcriptSeen;
     // The launch IS the answer; the next check comes at the short cadence (the

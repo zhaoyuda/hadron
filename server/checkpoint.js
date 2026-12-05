@@ -101,7 +101,9 @@ export function safeCheckpoint(c) {
 // session id is a throwaway, not this pane's conversation, so it is refused
 // rather than resolved to the outermost. Returns
 // { ok: true, claudePid, claudeStart } or { ok: false, reason }.
-export function verifyHookClaim({ panes, pane, hookPid, identity, parent, depth = HOOK_ANCESTRY_DEPTH }) {
+// includeSelf: the claim comes from INSIDE the program (Pi's extension runs in
+// the pi process), so hookPid itself is counted — still exactly one.
+export function verifyHookClaim({ panes, pane, hookPid, identity, parent, depth = HOOK_ANCESTRY_DEPTH, includeSelf = false }) {
   if (typeof pane !== "string" || !/^%\d+$/.test(pane)) return { ok: false, reason: "pane must be a tmux pane id (%N)" };
   if (!Number.isInteger(hookPid) || hookPid <= 0) return { ok: false, reason: "pid must be a positive integer" };
   const p = (panes || []).find((x) => x.paneId === pane);
@@ -110,7 +112,7 @@ export function verifyHookClaim({ panes, pane, hookPid, identity, parent, depth 
   const claudes = [];
   let cur = hookPid;
   for (let i = 0; i <= depth; i++) {
-    if (cur !== hookPid) {
+    if (includeSelf || cur !== hookPid) {
       const id = identity(cur);
       if (id.alive && id.claude) claudes.push({ claudePid: cur, claudeStart: id.start });
     }

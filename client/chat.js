@@ -1614,7 +1614,7 @@ function chatComposer(el, m, sessionId, { list }) {
     // A slash command (/rc, /compact …) pasted mid-turn would be queued by
     // claude as prompt TEXT: it waits for the prompt, like the bar's /model.
     const s = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
-    const command = CHAT_SLASH_RE.test(text) && !(s && s.backend === "cursor");
+    const command = CHAT_SLASH_RE.test(text) && !(s && (s.backend === "cursor" || s.backend === "pi"));
     const row = { id: chatRequestId(), text, state: "pending", at: new Date().toISOString(), server: false, ...(command ? { idleOnly: true } : {}) };
     m.outbox.set(row.id, row);
     post(row);

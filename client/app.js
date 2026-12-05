@@ -2218,6 +2218,7 @@ function showAddPopover(e, group) {
       <div class="add-pop-backend" role="radiogroup" aria-label="Agent CLI">
         <button type="button" data-backend="claude" role="radio">Claude</button>
         <button type="button" data-backend="cursor" role="radio">Cursor</button>
+        <button type="button" data-backend="pi" role="radio">Pi</button>
       </div>
       <div class="add-pop-hint">Enter to create · Esc to cancel</div>
     `;
@@ -2229,11 +2230,11 @@ function showAddPopover(e, group) {
     const input = pop.querySelector("#add-agent-name");
     input.focus();
     input.select();
-    // Claude (a shell the operator launches claude in, as before) or Cursor
-    // (cursor-agent launched for them; the record is a cursor agent — its own
+    // Claude (a shell the operator launches claude in, as before), Cursor or Pi
+    // (the CLI launched for them; the record carries the backend — its own
     // screen reader). The choice is remembered per browser.
     let backend = "claude";
-    try { if (localStorage.getItem("hadron-new-agent-backend") === "cursor") backend = "cursor"; } catch {}
+    try { const b = localStorage.getItem("hadron-new-agent-backend"); if (b === "cursor" || b === "pi") backend = b; } catch {}
     const paintBackend = () => pop.querySelectorAll("[data-backend]").forEach((b) => {
       b.classList.toggle("on", b.dataset.backend === backend);
       b.setAttribute("aria-checked", String(b.dataset.backend === backend));
@@ -2387,7 +2388,7 @@ async function createAgent(name, group, backend = "claude") {
     const res = await fetch("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(backend === "cursor" ? { name, group, launchCommand: "cursor", autostart: true } : { name, group }),
+      body: JSON.stringify(backend === "cursor" || backend === "pi" ? { name, group, launchCommand: backend, autostart: true } : { name, group }),
     });
     if (!res.ok) {
       const err = await res.json();
@@ -2545,10 +2546,10 @@ const togglePark = (sessionId) => toggleFlag(sessionId, "parked");
 
 // "Continue in Cursor" / "Continue in Claude" (server: POST …/handoff): the
 // server writes the handoff, starts (or revives) the linked agent on the other
-// CLI and parks this one. Offered for claude and cursor agents only; refused
+// CLI and parks this one. Offered for claude and cursor agents only (not Pi yet); refused
 // mid-turn (the reason is on the item).
 function handoffMenuItem(s) {
-  const to = s.backend === "cursor" ? "claude" : ["shell", "codex"].includes(s.launchCommand) ? null : "cursor";
+  const to = s.backend === "pi" ? null : s.backend === "cursor" ? "claude" : ["shell", "codex"].includes(s.launchCommand) ? null : "cursor";
   if (!to) return "";
   const label = to === "cursor" ? "Continue in Cursor" : "Continue in Claude";
   const busy = s.state === "working";

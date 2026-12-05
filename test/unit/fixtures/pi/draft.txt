@@ -1,0 +1,40 @@
+lar --session-id 11111111-2222-4333-8444-555555555555
+ubuntu@homelab-sg:/home/user/proj$ bas
+h pi --tui-mode regular
+ --session-id 11111111-2222-4333-8444-555555555555
+Warning: No project session found with id '11111111-2222-4333-8444-555555555555'; creating a new session with that id.
+
+ ▀▀█  v1.8.0
+ █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ Press ctrl+o to show full startup help and loaded resources.
+
+ Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.
+
+[Extensions]
+  gate.ts, probe.ts
+
+
+ Warning: tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf
+ and restart tmux.
+
+
+ Run the bash command: sleep 6 && touch made.txt . Then say done.
+
+
+
+ $ sleep 6 && touch made.txt
+
+ (no output)
+
+ Took 6.0s
+
+
+ Done.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+a draft here
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/home/user/proj
+↑1.2k ↓27 R1.2k CH95.4% $0.000 0.9%/128k (auto)                                                       openai/gpt-4o-mini
+
+

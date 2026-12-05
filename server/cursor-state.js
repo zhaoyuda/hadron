@@ -408,7 +408,7 @@ export const cursorCmdCandidate = (cmd) => TREE_CMD_RE.test(String(cmd || "").tr
 
 // Pure: `ps -A -o pid=,ppid=,args=` output + the pane's pid → true when a
 // cursor-agent process lives under it (the pane pid itself included).
-export function cursorUnderPid(psOut, panePid, depth = 3) {
+export function cursorUnderPid(psOut, panePid, depth = 3, argsRe = CURSOR_ARGS_RE) {
   const kids = new Map();
   const args = new Map();
   for (const line of String(psOut || "").split("\n")) {
@@ -421,7 +421,7 @@ export function cursorUnderPid(psOut, panePid, depth = 3) {
   }
   let level = [Number(panePid)];
   for (let d = 0; d <= depth && level.length; d++) {
-    for (const pid of level) if (CURSOR_ARGS_RE.test(args.get(pid) || "")) return true;
+    for (const pid of level) if (argsRe.test(args.get(pid) || "")) return true;
     level = level.flatMap((p) => kids.get(p) || []);
   }
   return false;

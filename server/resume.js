@@ -404,7 +404,7 @@ export class RuntimeTracker {
 // ── resume decision (pure) ───────────────────────────────────────────────
 // policy: "authoritative" (only spawn-injected ids) | "correlated" (default:
 // also content-validated scraped ids) | "off"
-// runtimeName: "claude" | "cursor" — the program the checkpoint must say was running.
+// runtimeName: "claude" | "cursor" | "pi" — the program the checkpoint must say was running.
 export function decideResume(runtime, { now = Date.now(), ttlMs = RESUME_TTL_MS, policy = "correlated", generation = BOOT_GENERATION, runtimeName = "claude" } = {}) {
   if (policy === "off") return { resume: false, reason: "autoResume off" };
   if (!runtime) return { resume: false, reason: "no checkpoint" };
@@ -438,11 +438,13 @@ export function readyPollsFrom(raw) {
 }
 const READY_POLLS = readyPollsFrom(process.env.HADRON_RESUME_READY_POLLS);
 
-// cursor: { fileExists(cwd, chatId), isUp(cmd), where(cwd) } — the cursor backend's
-// chat check, process check and the folder its chats live in (cursor-resume.js).
+// cursor: { fileExists(cwd, chatId), isUp(cmd), where(cwd), runtime?, program?, resumeFlag? }
+// — a screen-read backend's chat check, process check and the folder its chats
+// live in (cursor-resume.js; Pi: runtime "pi", program "Pi", resumeFlag
+// "--session-id", which opens the cwd's session with that id).
 export async function performResume(session, tmuxName, { deliver, save, generation = BOOT_GENERATION, log = console.log, launchArgv = ["claude"], readyPolls = READY_POLLS, fileExists = sessionFileExists, cursor = null }) {
   const rt = session.runtime;
-  const runtimeName = cursor ? "cursor" : "claude";
+  const runtimeName = cursor ? cursor.runtime || "cursor" : "claude";
   if (cursor) fileExists = cursor.fileExists;
   const where = cursor ? cursor.where : claudeProjectDir;
   const isUp = cursor ? cursor.isUp : isClaudeCmd;
@@ -468,7 +470,7 @@ export async function performResume(session, tmuxName, { deliver, save, generati
   // the same wrapper, not bare claude — the provider config lives in it).
   // shellQuoteArgv: the line is re-parsed by the pane's shell, so argv boundaries
   // must be quoted through it. sessionId is UUID-validated by decideResume.
-  deliver(tmuxName, `${shellQuoteArgv(launchArgv)} --resume ${decision.sessionId}`, true);
+  deliver(tmuxName, `${shellQuoteArgv(launchArgv)} ${cursor?.resumeFlag || "--resume"} ${decision.sessionId}`, true);
 
   // Wait for the TUI to own the pane before declaring ready (and before any
   // resumeCommand — pasting into a bash prompt would be shell execution).
@@ -481,7 +483,7 @@ export async function performResume(session, tmuxName, { deliver, save, generati
   rt.restoreAttempt.state = up ? "ready" : "failed";
   save(session);
   if (!up) {
-    log(`[resume] ${session.id}: ${cursor ? "cursor-agent" : "claude TUI"} did not come up`);
+    log(`[resume] ${session.id}: ${cursor ? cursor.program || "cursor-agent" : "claude TUI"} did not come up`);
     return { resume: true, failed: true };
   }
 

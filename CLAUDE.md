@@ -710,6 +710,29 @@ npm test
 #                            takes the handoff, doctor green with no claude-transcript note (cursor agents never read a
 #                            claude transcript), the way back carries `grok export`'s exchanges, a reboot relaunches
 #                            --resume <the same session>)
+#   + test-pi-state.js      (Pi backend — server/pi.js, @earendil-works/pi-coding-agent 1.8 launched `pi --tui-mode regular
+#                            -e <checkout>/extensions/pi/hadron.ts --session-id <Hadron's uuid>` (the same --session-id opens it
+#                            again on resume; Pi reuses the cursor machinery: CursorRuntimeTracker runtime "pi", performResume,
+#                            doctor's screen-backend row). Screen (fixtures/pi = real captures): the editor is the LAST pair of
+#                            ──── rules above the cwd + stats footer; "── ⠦ Working ──" / "Retrying" on the top rule → working,
+#                            an extension dialog between the rules (confirm / select / input, "↑↓ navigate" / "enter submit" hint)
+#                            → blocked "Needs input" with piDialog {kind, title, question, options}, else at the prompt with
+#                            composer {text, empty} and footer {model, contextPct}; anything else / cut off → unknown (held);
+#                            piPasteHold: only into an empty box (working included — Pi steers it in), never a dialog / draft /
+#                            alt screen / unknown; process identity (pane command pi, argv shapes), resolvePi (HADRON_PI never
+#                            falls back), the session store (cwd slug, PI_CODING_AGENT_DIR / sessionDir / session dir env,
+#                            header cwd checked, newest session with a turn). Events: the extension POSTs session_start /
+#                            agent_start / ui_prompt_start {kind, title} / ui_prompt_end / agent_settled {aborted} /
+#                            session_shutdown to /api/hook/pi-event (token, pane + its own pid from the pane env, fire and
+#                            forget) — validatePiEvent (allowlisted events and dialog kinds, title control chars stripped, a
+#                            future `at` refused); verifyPiClaim: the claimant pid must BE a live pi and the only pi between it
+#                            and the agent's conversation pane (verifyHookClaim includeSelf — a pi run by Pi's bash tool is a
+#                            nested pi, refused); the route also refuses a non-Pi agent / shell tab / split / another session
+#                            id / an older event (409); session.piEvent is runtime-only. reconcilePiEvent: the screen wins
+#                            wherever it reads; the event fills an unknown screen (not the alternate screen); a disagreement
+#                            for PI_MISMATCH_POLLS (event older than 3 s) → warnOnce + yellow doctor row; a turn the detector
+#                            saw start (Pi at rest or launched in the pane) with no event → "no events from Hadron's Pi
+#                            extension" warnOnce + yellow doctor row (silent-failure rule). Handoff, chat reader: not yet)
 ```
 
 ### Reliability gate

@@ -10,7 +10,18 @@
 import { parseDialog } from "./dialog.js";
 import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
-import { detectCursorState, grokTitleHold, grokHoldApplies, CURSOR_CMD_RE, cursorCmdCandidate, cursorUnderPid, psTable } from "./cursor-state.js";
+import { detectCursorState, grokTitleHold, grokHoldApplies, CURSOR_CMD_RE, CURSOR_ARGS_RE, cursorCmdCandidate, cursorUnderPid, psTable } from "./cursor-state.js";
+import { detectPiState, PI_CMD_RE, PI_ARGS_RE, piCmdCandidate, reconcilePiEvent } from "./pi.js";
+
+// Backends whose state is read from their own screen (not claude's): how the
+// agent process is recognised and what it is called in log lines. The pane
+// record's runtime-only `cursorProc` / `cursorUnknownSince` serve both.
+const SCREEN_BACKENDS = {
+  cursor: { cmdRe: CURSOR_CMD_RE, argsRe: CURSOR_ARGS_RE, candidate: cursorCmdCandidate, label: "cursor agent", program: "cursor-agent" },
+  pi: { cmdRe: PI_CMD_RE, argsRe: PI_ARGS_RE, candidate: piCmdCandidate, label: "Pi agent", program: "pi" },
+};
+export const PI_MISMATCH_POLLS = 10;
+export const isScreenBackend = (b) => Object.hasOwn(SCREEN_BACKENDS, String(b));
 
 // An answered dialog still on the same screen this long after the keystroke
 // is a dialog claude never took the answer for — answerable again.
@@ -951,11 +962,11 @@ export function ackByTurn(session, persist) {
 
 // Is a cursor-agent process under the pane? true / false, or null when it
 // could not be asked (tmux or ps failed) — the caller keeps its last answer.
-async function cursorLookup(paneTarget) {
+async function cursorLookup(paneTarget, argsRe = CURSOR_ARGS_RE) {
   const pid = (await tmuxAsync(["display-message", "-p", "-t", paneTarget, "#{pane_pid}"], { timeout: 2000 })).trim();
   if (!/^\d+$/.test(pid)) return null;
   const table = await psTable();
-  return table === null ? null : cursorUnderPid(table, pid);
+  return table === null ? null : cursorUnderPid(table, pid, 3, argsRe);
 }
 
 export class StateDetector {
@@ -1120,11 +1131,12 @@ export class StateDetector {
     // While a tool child (bash, python3) is the foreground command of a working
     // agent the last reading stands — the meter is still on screen behind it
     // and the badge must not flip between sources every capture.
-    const isCursor = this.session.backend === "cursor";
+    const isPi = this.session.backend === "pi";
+    const isCursor = isPi || this.session.backend === "cursor";   // a screen-read backend
     const agentUp = isCursor ? await this._cursorProcess(cmd) : AGENT_PROCESS_RE.test(cmd);
     if (this.disposed) return;
-    let snapNow = isCursor ? detectCursorState(rawLines, { altScreen, title: agentUp ? title : undefined }) : detectState(rawLines, { altScreen });
-    if (isCursor && agentUp && title !== undefined) {
+    let snapNow = isPi ? detectPiState(rawLines, { altScreen }) : isCursor ? detectCursorState(rawLines, { altScreen, title: agentUp ? title : undefined }) : detectState(rawLines, { altScreen });
+    if (isCursor && !isPi && agentUp && title !== undefined) {
       // A blinking "Action required" over a dialog the screen reader cannot
       // parse: the off frame is still that approval (cursor-state.js grokTitleHold).
       const h = grokTitleHold(this.grokTitleMemo, title, Date.now());
@@ -1137,6 +1149,7 @@ export class StateDetector {
     if (agentUp) this.session.contextPct = isCursor ? snapNow.footer?.contextPct ?? null : contextFromPane(rawLines)?.pct ?? null;
     else if (this.session.state !== "working") this.session.contextPct = null;
     if (isCursor) this._cursorScreen(agentUp, snapNow);
+    if (isPi) snapNow = this._piEvents(agentUp, snapNow);
 
     if (this.skipCount > 0) {
       this.skipCount--;
@@ -1162,23 +1175,24 @@ export class StateDetector {
   // so for any non-shell command the pane's process tree is read — once per
   // command change (the answer is cached until the pane command moves).
   async _cursorProcess(cmd) {
+    const be = SCREEN_BACKENDS[this.session.backend] || SCREEN_BACKENDS.cursor;
     const c = String(cmd || "").trim();
-    if (CURSOR_CMD_RE.test(c)) { this.session.cursorProc = true; return true; }
+    if (be.cmdRe.test(c)) { this.session.cursorProc = true; return true; }
     // Not a candidate (a shell, after cursor-agent exited): forget the cached
     // answer, so a later unrelated `node` in this pane is asked about afresh.
     if (!c || isShellCmd(c)) { this._cursorProc = null; this.session.cursorProc = null; return false; }
     if (this._cursorProc && this._cursorProc.cmd === c) { this.session.cursorProc = this._cursorProc.shown; return this._cursorProc.up; }
     let up;
-    try { up = await (this.cursorLookup || cursorLookup)(this.paneTarget); } catch { up = null; }
+    try { up = await (this.cursorLookup || cursorLookup)(this.paneTarget, be.argsRe); } catch { up = null; }
     // A failed lookup (null) keeps the last answer and asks again next tick:
     // one slow ps must not read as "cursor-agent exited" and resolve a block.
     if (up === null) return this._cursorProc?.up ?? false;
     // runtime-only: doctor's row. false only where cursor-agent was expected
     // (its process names); any other program without it under it is just not it.
-    const shown = up || cursorCmdCandidate(c) ? up : null;
+    const shown = up || be.candidate(c) ? up : null;
     this._cursorProc = { cmd: c, up, shown };
     this.session.cursorProc = shown;
-    if (!up && cursorCmdCandidate(c)) warnOnce(`cursor-proc:${this.session.id}`, `[state] cursor agent ${this.session.id}: the pane runs \`${c}\` but no cursor-agent process is under it — its state is not tracked (\`hadron doctor\` has the row)`);
+    if (!up && be.candidate(c)) warnOnce(`cursor-proc:${this.session.id}`, `[state] ${be.label} ${this.session.id}: the pane runs \`${c}\` but no ${be.program} process is under it — its state is not tracked (\`hadron doctor\` has the row)`);
     return up;
   }
 
@@ -1190,8 +1204,58 @@ export class StateDetector {
     this._cursorUnknownPolls = (this._cursorUnknownPolls || 0) + 1;
     if (this._cursorUnknownPolls === 1) this.session.cursorUnknownSince = new Date().toISOString();
     if (this._cursorUnknownPolls >= CURSOR_UNKNOWN_POLLS) {
-      warnOnce(`cursor-screen:${this.session.id}`, `[state] cursor agent ${this.session.id}: cursor-agent shows a screen Hadron cannot read — its state is held as it was (\`hadron doctor\` has the row; a newer cursor-agent?)`);
+      const be = SCREEN_BACKENDS[this.session.backend] || SCREEN_BACKENDS.cursor;
+      warnOnce(`cursor-screen:${this.session.id}`, `[state] ${be.label} ${this.session.id}: ${be.program} shows a screen Hadron cannot read — its state is held as it was (\`hadron doctor\` has the row; a newer ${be.program}?)`);
     }
+  }
+
+  // Pi: the Hadron extension's last event (session.piEvent, set by
+  // /api/hook/pi-event) against the screen. The event fills in a screen the
+  // reader cannot parse; a disagreement that lasts PI_MISMATCH_POLLS is said
+  // once and shown by doctor; a turn the screen saw start with no event at all
+  // means the extension is not loaded or cannot reach the server (silent-
+  // failure rule). Runtime-only fields: piEventMismatch, piEventsMissing.
+  _piEvents(agentUp, snap) {
+    const s = this.session;
+    // Pi gone: forgotten only after 3 down polls in a row (one odd tick of the
+    // pane command must not wipe a running turn's event).
+    if (!agentUp) {
+      this._piDown = (this._piDown || 0) + 1;
+      if (this._piDown >= 3) { this._piMismatch = 0; this._piWorkStart = null; this._piSawRest = false; this._piUp = false; s.piEventMismatch = null; s.piEvent = null; }
+      return snap;
+    }
+    this._piDown = 0;
+    // A turn counts as "should have sent events" only when this detector saw
+    // it begin: Pi at rest first, or Pi starting in this pane (from a shell). A
+    // turn already running when the server booted had its agent_start before.
+    if (this._piUp === false) this._piSawRest = true;
+    this._piUp = true;
+    const now = Date.now();
+    const ev = s.piEvent || null;
+    if (snap.state === "working") {
+      if (this._piWorkStart == null && this._piSawRest) this._piWorkStart = now;
+    } else if (snap.state === null) { this._piWorkStart = null; this._piSawRest = true; }
+    if (this._piWorkStart != null && now - this._piWorkStart >= PI_MISMATCH_POLLS * POLL_INTERVAL_MS && (!ev || ev.at < this._piWorkStart - 5000)) {
+      if (!s.piEventsMissing) {
+        s.piEventsMissing = true;
+        warnOnce(`pi-events:${s.id}`, `[state] Pi agent ${s.id}: a turn ran with no event from Hadron's Pi extension — it is not loaded (Pi started by hand, or a launcher without -e) or cannot reach the server; state comes from the screen alone (\`hadron doctor\` has the row)`);
+      }
+    } else if (ev && this._piWorkStart != null && ev.at >= this._piWorkStart - 5000) s.piEventsMissing = false;
+    const r = reconcilePiEvent(snap, ev, now);
+    if (r.agree === false) {
+      this._piMismatch = (this._piMismatch || 0) + 1;
+      if (this._piMismatch === PI_MISMATCH_POLLS) {
+        const screen = snap.state === null ? "prompt" : snap.state;
+        s.piEventMismatch = { since: new Date(now).toISOString(), screen, events: ev.state };
+        warnOnce(`pi-mismatch:${s.id}:${screen}:${ev.state}`, `[state] Pi agent ${s.id}: the screen reads ${screen} but Pi's last event says ${ev.state} — the screen wins; a newer Pi may draw differently (\`hadron doctor\` has the row)`);
+      }
+    } else {
+      // Consecutive polls only: nothing to compare (fresh event, unreadable
+      // screen) breaks the run as well.
+      this._piMismatch = 0;
+      if (r.agree === true) s.piEventMismatch = null;
+    }
+    return r.snap;
   }
 
   _applySnap(cmd, snap, contentChanged, agent) {
