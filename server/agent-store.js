@@ -197,6 +197,14 @@ export function saveAgent(agent) {
   // Which CLI the agent runs (absent = claude): picks the screen reader and the
   // claude-only machinery (resume, chat, dialog cards) — never the pane command.
   if (agent.backend === "cursor" || agent.backend === "pi") data.backend = agent.backend;
+  // The launcher this agent last used for each backend kind, kept when the
+  // agent followed its pane to another backend (index.js followBackend) so the
+  // way back restores e.g. a cc-kimi wrapper — absent unless it ever followed.
+  if (agent.launchersByKind && typeof agent.launchersByKind === "object") {
+    const lk = {};
+    for (const k of ["claude", "cursor", "pi"]) if (typeof agent.launchersByKind[k] === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(agent.launchersByKind[k])) lk[k] = agent.launchersByKind[k];
+    if (Object.keys(lk).length) data.launchersByKind = lk;
+  }
   // The claude ⇄ cursor handoff link (server/handoff.js): the peer agent, which
   // way the work went, when, and the handoff file — absent unless handed off.
   const h = agent.handoff;

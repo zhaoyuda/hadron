@@ -685,6 +685,26 @@ npm test
 #                            is not carried), a revive opens a fresh chat, a reboot (new HADRON_BOOT_ID, pane gone) relaunches
 #                            --resume <same chat> → restoreAttempt ready, Ctrl+C → clean-exit tombstone + doctor "exited
 #                            cleanly"; the chat id is in no log line)
+#   + test-backend-follow.js (the agent follows the program in its pane — state-detector.js paneProgram over
+#                            `ps -A -o pid=,ppid=,args=`: the pane's process and its DIRECT children only (what the operator
+#                            typed at the pane's shell) classified cursor (CURSOR_ARGS_RE: cursor-agent, agent-host, grok) /
+#                            pi (PI_ARGS_RE) / claude (CLAUDE_ARGS_RE: claude[.exe], node …@anthropic-ai/claude-code/cli.js),
+#                            two kinds or none → null; a cursor-agent run by claude's Bash tool is a grandchild and says
+#                            nothing. _followBackend asks once per pane-command change, only when the command is neither a
+#                            shell nor the current backend's own, and only in a session of ONE pane and window (a split →
+#                            undefined, asked again next poll — never cached: the split may close under the same command
+#                            name); the same answer for BACKEND_FOLLOW_POLLS (3) polls → onBackendSeen every poll from then
+#                            on → index.js followBackend (declines during a handoff / launch): backend set (claude = absent),
+#                            launchCommand = the one the record last used for that kind (launchersByKind, persisted — a
+#                            cc-kimi wrapper survives a round trip through cursor-agent) else the builtin of that kind,
+#                            runtime/draft/outbox dropped (the respawn rule), runtime-only reader fields cleared, Pi
+#                            control channel dropped, "[backend] <id>: the pane now runs … (from → to), launcher a → b;
+#                            dropped …" logged, monitor restarted with ensured:false (nothing launched, no resume) in a
+#                            try/finally, then saveAgentLocked — a failed save sets runtime-only backendFollowError →
+#                            warnOnce + yellow doctor row. Live on a private tmux: an agent on a claude-kind wrapper
+#                            launcher whose pane starts a process named cursor-agent → backend cursor, launcher cursor,
+#                            wrapper remembered, draft dropped and logged, read idle at the composer; a `sleep`, and claude
+#                            in a split, change nothing; a process named claude → back to claude on the wrapper, idle at ❯)
 #   + test-handoff.js       (handoff between backends, C3 — server/handoff.js + POST /api/sessions/:id/handoff {to,
 #                            launchCommand?} (token): the handoff text is written mechanically (title naming the source
 #                            backend + agent, why it stopped, cwd, task, checkpoint, git changes with +/−, the last 6

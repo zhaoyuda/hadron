@@ -874,6 +874,8 @@ function classifyCursorHealth(session, now) {
 function classifyAgentHealth(session, { paneExists, paneCmd, cwdShared, now, registry = null, oldClaude = null, tmuxless = null }) {
   const rt = session.runtime || {};
   if (!paneExists) return { level: "red", message: "no pane — tmux session missing" };
+  const bf = session.backendFollowError;
+  if (bf) return { level: "yellow", message: `the pane switched ${bf.from} → ${bf.to} and the agent followed, but its record could not be saved (${bf.error}) — after a restart it reads as ${bf.from} again` };
   if (isScreenBackend(session.backend)) return classifyCursorHealth(session, now);
   const looksClaude = /^claude/i.test((paneCmd || "").trim());
   if (looksClaude) {
@@ -1483,7 +1485,7 @@ function piControlWire(id) {
   return { connected: true, models: info.models, model: info.model, thinking: info.thinking, levels: PI_THINKING_LEVELS };
 }
 function resolvedSession(s, { authenticated = false } = {}) {
-  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, ...rest } = s;
+  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, ...rest } = s;
   const dr = authenticated ? draftOut(s) : null;
   if (recoveredFrom) rest.recoveredFrom = safeRecoveredFrom(recoveredFrom);
   const context = contextWire(s);
@@ -3978,6 +3980,7 @@ function startMonitor(sessionId, { ensured = null } = {}) {
   const created = ensured === null ? ensureTmuxSession(sessionId, resolveAgentCwd(session)) : ensured;
   const detector = new StateDetector(tmuxSessionName(sessionId), session);
   detector.onAttention = (s) => saveAgentLocked(s).catch((e) => console.error(`[attention] ${sessionId}: ${e.message}`));
+  detector.onBackendSeen = (prog) => followBackend(sessionId, detector, prog);
   monitors.set(sessionId, detector);
 
   if (isScreenBackend(session.backend)) { startCursorTracking(sessionId, session, detector, created); return; }
@@ -4056,6 +4059,46 @@ function startCursorTracking(sessionId, session, detector, created) {
     .then((r) => { if (r.reason) console.log(`[resume] ${sessionId}: skip — ${r.reason}`); })
     .catch((e) => console.error(`[resume] ${sessionId}: ${e.message}`))
     .finally(() => launchLocks.delete(sessionId));
+}
+
+// The operator quit the agent's program and started another backend's in its
+// pane (the detector saw it for BACKEND_FOLLOW_POLLS polls, in a session of ONE
+// pane): the record moves to that backend — as a respawn on it would
+// (createAgentSession): the old conversation's identity, draft and queued
+// messages stay behind (counted in the log line) — and the monitor restarts
+// with that backend's reader and resume tracking. Nothing is launched (the
+// program already runs). The launcher: the one this record last used for that
+// kind (launchersByKind — a cc-kimi wrapper survives a round trip through
+// cursor-agent), else the builtin of that kind. Never during a handoff or a
+// launch (the detector asks again next poll). A save that fails leaves the
+// monitor running on the new backend and says so (warnOnce + doctor row).
+function followBackend(sessionId, detector, prog) {
+  const s = sessions.get(sessionId);
+  if (!s || s.archived || monitors.get(sessionId) !== detector) return;
+  if (handoffLocks.has(sessionId) || handoffPending.has(sessionId) || launchLocks.has(sessionId)) return;
+  const from = s.backend || "claude";
+  if (from === prog || !(prog === "claude" || isScreenBackend(prog))) return;
+  const launchers = getLaunchers();
+  const byKind = { ...(s.launchersByKind || {}) };
+  const curKind = launchers[s.launchCommand]?.kind;
+  if (curKind === from) byKind[from] = s.launchCommand;
+  const prevLauncher = s.launchCommand || "shell";
+  if (curKind !== prog) s.launchCommand = launchers[byKind[prog]]?.kind === prog ? byKind[prog] : prog;
+  s.launchersByKind = byKind;
+  if (prog === "claude") delete s.backend; else s.backend = prog;
+  const dropped = [];
+  if (Array.isArray(s.outbox) && s.outbox.some((e) => e.state === "queued")) dropped.push(`${s.outbox.filter((e) => e.state === "queued").length} queued message(s)`);
+  if (s.draft?.text) dropped.push("the composer draft");
+  delete s.runtime; delete s.draft; delete s.outbox; delete s.backendFollowError;
+  for (const k of ["cursorProc", "cursorUnknownSince", "piEvent", "piEventMismatch", "piEventsMissing", "dialog", "dialogMisses", "contextPct", "substatus"]) delete s[k];
+  if (from === "pi") piControl.drop(sessionId);
+  piControlMissingSince.delete(sessionId);
+  console.log(`[backend] ${sessionId}: the pane now runs ${prog === "cursor" ? "cursor-agent" : prog} — the agent follows (${from} → ${prog}), launcher ${prevLauncher} → ${s.launchCommand}${dropped.length ? `; dropped ${dropped.join(" and ")} of the ${from} conversation` : ""}; not launched by Hadron, so no resume id until one is seen`);
+  try { stopMonitor(sessionId); } finally { startMonitorSafe(sessionId, { ensured: false }); }
+  saveAgentLocked(s).catch((e) => {
+    s.backendFollowError = { from, to: prog, at: new Date().toISOString(), error: String(e.code || e.message).slice(0, 120) };
+    warnOnce(`backend-follow:${sessionId}`, `[backend] ${sessionId}: followed ${from} → ${prog} but the record could not be saved (${e.code || e.message}) — the file on disk still says ${from}; \`hadron doctor\` has the note`);
+  });
 }
 
 function stopMonitor(sessionId) {

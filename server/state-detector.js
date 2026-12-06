@@ -960,6 +960,41 @@ export function ackByTurn(session, persist) {
   return true;
 }
 
+// Which agent program the pane itself runs: the pane's process or one of its
+// direct children (what the operator typed at the pane's shell) — "claude",
+// "cursor" (cursor-agent, Grok Build), "pi", or null (none of them, or two
+// different ones). Never deeper: a cursor-agent that claude's Bash tool runs
+// is claude's grandchild and says nothing about the pane. Pure (unit-tested).
+export const CLAUDE_ARGS_RE = /^(?:\S*\/)?claude(?:\.exe)?(?:\s|$)|^(?:\S*\/)?(?:node|bun)(?:\s+-\S+)*\s+\S*@anthropic-ai\/claude-code\/cli\.js(?:\s|$)/;
+export function paneProgram(psOut, panePid) {
+  const rows = [];
+  for (const line of String(psOut || "").split("\n")) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
+    if (m && (m[1] === String(panePid) || m[2] === String(panePid))) rows.push(m[3]);
+  }
+  const found = new Set();
+  for (const a of rows) {
+    if (CURSOR_ARGS_RE.test(a)) found.add("cursor");
+    else if (PI_ARGS_RE.test(a)) found.add("pi");
+    else if (CLAUDE_ARGS_RE.test(a)) found.add("claude");
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+// A session with a split or a second window is never followed: the active pane
+// may be a side pane (cursor-agent tried next to the claude conversation). That
+// answer is not cached (undefined: asked again next poll — one display-message,
+// no ps): the split may close with the same command name in the agent's pane.
+async function paneProgramLookup(paneTarget) {
+  const [pid, panes, windows] = (await tmuxAsync(["display-message", "-p", "-t", paneTarget, "#{pane_pid} #{window_panes} #{session_windows}"], { timeout: 2000 })).trim().split(" ");
+  if (!/^\d+$/.test(pid || "")) return undefined;
+  if (panes !== "1" || windows !== "1") return undefined;
+  const table = await psTable();
+  return table === null ? undefined : paneProgram(table, pid);
+}
+// Polls in a row the pane must show another backend's program before the
+// agent follows it (one odd tick of the pane command is not a switch).
+export const BACKEND_FOLLOW_POLLS = 3;
+
 // Is a cursor-agent process under the pane? true / false, or null when it
 // could not be asked (tmux or ps failed) — the caller keeps its last answer.
 async function cursorLookup(paneTarget, argsRe = CURSOR_ARGS_RE) {
@@ -1086,6 +1121,8 @@ export class StateDetector {
     // pane's foreground command each poll (every tick, backoff or not). Never
     // let it break detection.
     if (this.onCmd) try { this.onCmd(cmd); } catch {}
+    await this._followBackend(cmd);
+    if (this.disposed) return;
 
     // No await between the disposed check above and this write.
     if (panePath && panePath !== this.session.cwd) {
@@ -1168,6 +1205,32 @@ export class StateDetector {
     this.quietPolls = contentChanged ? 0 : this.quietPolls + 1;
 
     this._applySnap(cmd, snapNow, contentChanged, isCursor ? agentUp : undefined);
+  }
+
+  // The operator quit the agent's program and started another backend's in
+  // the pane (claude → cursor-agent, Pi → claude…): after BACKEND_FOLLOW_POLLS
+  // polls showing it, onBackendSeen(program) — index.js moves the record to
+  // that backend and restarts this monitor. The process table is read once per
+  // pane-command change, and only when the command is not the expected one.
+  async _followBackend(cmd) {
+    const c = String(cmd || "").trim();
+    const cur = this.session.backend || "claude";
+    const expected = cur === "cursor" ? CURSOR_CMD_RE.test(c) : cur === "pi" ? PI_CMD_RE.test(c) : /^(claude(\.exe)?|\d+\.\d+\.\d+)$/i.test(c);
+    if (!c || isShellCmd(c) || expected || !this.onBackendSeen) { this._follow = null; return; }
+    if (!this._follow || this._follow.cmd !== c) {
+      let prog;
+      try { prog = await (this.programLookup || paneProgramLookup)(this.paneTarget); } catch { prog = undefined; }
+      if (prog === undefined) return;   // could not ask — next tick asks again
+      this._follow = { cmd: c, prog, polls: 0 };
+    }
+    const f = this._follow;
+    if (!f.prog || f.prog === cur) return;
+    // Every poll from the third on: index.js declines during a handoff or a
+    // launch, and the next poll asks again; a follow replaces this detector.
+    if (++f.polls >= BACKEND_FOLLOW_POLLS) {
+      try { this.onBackendSeen(f.prog); }
+      catch (e) { warnOnce(`backend-follow-throw:${this.session.id}`, `[backend] ${this.session.id}: following the pane to ${f.prog} failed: ${e.message}`); }
+    }
   }
 
   // Is cursor-agent the pane's process? Linux names it in the pane command;
