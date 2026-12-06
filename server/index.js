@@ -25,6 +25,7 @@ import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
 import { parseDialog } from "./dialog.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
 import { detectPiState, piPasteHold, resolvePi, piStore, piIsUp, PI_LAUNCH_FLAGS, PI_EXTENSION, verifyPiClaim, validatePiEvent, nextPiEvent, piSessionSwitch } from "./pi.js";
+import { createPiControl, validatePiPoll, validatePiCommand, piTypedOnly, PI_THINKING_LEVELS, PI_CONTROL_GAP_MS } from "./pi-control.js";
 import { createTmuxHealth, sendNtfy, readNtfyTopic } from "./tmux-health.js";
 import { createPerfLog, validateClientPerf } from "./perf-log.js";
 import { gitChanges, gitDiffFile } from "./changes.js";
@@ -352,6 +353,8 @@ app.use("/api", (req, res, next) => {
     // a router mounted below /api would carry its prefix in baseUrl.
     const rp = req.route && typeof req.route.path === "string" ? req.route.path : null;
     const route = rp === null ? "(unmatched)" : rp.startsWith("/api") ? rp : `${req.baseUrl || "/api"}${rp}`;
+    // Pi's control poll is held open by design (up to 25 s): not latency.
+    if (route === "/api/hook/pi-control") return;
     perfLog.record("http", { method: req.method, route, status: res.statusCode, ms: Math.round(ms * 10) / 10 });
   };
   res.on("finish", done);
@@ -363,6 +366,8 @@ app.use("/api", requireAuth);
 // ═══ SESSION MANAGEMENT ═══
 
 const sessions = new Map();
+// Pi agents' control channels (server/pi-control.js) — runtime only.
+const piControl = createPiControl();
 
 // Autostart launch commands are a known table, NOT a free-form string — a string
 // would be a shell footgun (and agent-supplied via the API). "shell" means no
@@ -830,6 +835,12 @@ function classifyCursorHealth(session, now) {
     const mm = session.piEventMismatch;
     if (mm) return { level: "yellow", message: `${n.label} — the screen reads ${mm.screen} but Pi's own events say ${mm.events} (since ${mm.since}); the screen wins — a newer Pi may draw differently` };
     if (session.piEventsMissing) return { level: "yellow", message: `${n.label} — no events from Hadron's Pi extension during a turn (Pi started without \`-e ${PI_EXTENSION}\`, or it cannot reach the server); state comes from the screen alone` };
+    // Events arrive (the extension runs) but it never polls for commands: an
+    // older copy of the extension, or polls refused — messages go by paste.
+    // Not in the first 15 s after a restart: the extension is in its backoff.
+    if (process.uptime() > 15 && session.piEvent && now - session.piEvent.at < 10 * 60 * 1000 && !piControl.connected(session.id) && now - piControl.lastPollAt(session.id) > PI_CONTROL_GAP_MS * 2) {
+      return { level: "yellow", message: `${n.label} — Hadron's Pi extension sends events but its control channel is not connected (restart Pi to load the current \`${PI_EXTENSION}\`); messages go by paste, stop and model switches are terminal-only` };
+    }
   }
   if (!n.path && session.launchCommand === n.builtin) return { level: "yellow", message: `${n.label} — ${n.program} was not found on PATH or in ~/.local/bin when the server started` };
   if (!session.cursorProc) {
@@ -1466,6 +1477,11 @@ function safeRecoveredFrom(rf, now = Date.now()) {
   if (!rf || typeof rf !== "object") return null;
   return { file: String(rf.file || "").replace(/[^\w.@-]/g, "").slice(0, 200), at: safeTimestamp(rf.at, now), bytes: Number.isInteger(rf.bytes) && rf.bytes >= 0 ? rf.bytes : null };
 }
+function piControlWire(id) {
+  const info = piControl.info(id);
+  if (!info) return { connected: false };
+  return { connected: true, models: info.models, model: info.model, thinking: info.thinking, levels: PI_THINKING_LEVELS };
+}
 function resolvedSession(s, { authenticated = false } = {}) {
   const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, ...rest } = s;
   const dr = authenticated ? draftOut(s) : null;
@@ -1499,6 +1515,9 @@ function resolvedSession(s, { authenticated = false } = {}) {
     // The dialog claude is showing (parsed from the pane — the command, the
     // file, the choices): the agent's business, token-bearing readers only.
     ...(authenticated && dialog && typeof dialog === "object" ? { dialog } : {}),
+    // A Pi agent's control channel: whether Hadron can send/stop/switch through
+    // its extension, and what it can switch to. Token-bearing readers only.
+    ...(authenticated && s.backend === "pi" ? { piControl: piControlWire(s.id) } : {}),
     ...(dr ? { draft: { revision: dr.revision, deviceId: dr.deviceId, updatedAt: dr.updatedAt, conversationId: dr.conversationId, chars: dr.text.length, attachments: dr.attachments.length, ...(dr.stale ? { stale: true } : {}) } } : {}),
     // `files` (what the session edited — file paths, not conversation, but
     // still the agent's private business): token-bearing readers only. A path
@@ -1683,26 +1702,37 @@ app.post("/api/hook/session-start", (req, res) => {
 // refused), and the session id, when the agent has one, is the agent's. The
 // event is runtime-only (session.piEvent) — the detector weighs it against
 // the screen (state-detector.js _piEvents); nothing is saved.
+// Who is claiming: the pane must be a Pi agent's conversation pane and the pid
+// the ONE pi between it and the pane's process. → { id, session } or
+// { status, error } (the refusal is logged once per agent + reason).
+function verifyPiClaimant(pane, pid, what) {
+  const owner = tmuxSafe(["display-message", "-t", pane, "-p", "#{session_name}"]);
+  if (!owner || !owner.startsWith(`${TMUX_PREFIX}-`)) return { status: 404, error: "pane is not under a Hadron agent" };
+  const suffix = owner.slice(TMUX_PREFIX.length + 1);
+  const id = agentIdFromSuffix(suffix);
+  if (id !== suffix) return { status: 409, error: "pane is a shell tab / editor pane, not the agent's conversation" };
+  const session = sessions.get(id);
+  if (!session || session.archived) return { status: 404, error: "agent not found" };
+  if (session.backend !== "pi") return { status: 409, error: "agent is not a Pi agent" };
+  const conv = tmuxSafe(["display-message", "-t", owner, "-p", "#{pane_id} #{pane_pid}"]);
+  const [convPane, convPid] = (conv || "").split(" ");
+  if (convPane !== pane) return { status: 409, error: "pane is not the agent's conversation pane (a split of its window?)" };
+  const v = verifyPiClaim({ panes: [{ paneId: convPane, panePid: Number(convPid) }], pane, pid, parent: parentPid });
+  if (!v.ok) {
+    warnOnce(`pi-${what}-claim:${id}:${v.reason}`, what === "event"
+      ? `[state] Pi agent ${id}: an extension event was refused (${v.reason}) — state comes from the screen while that holds`
+      : `[outbox] Pi agent ${id}: the extension's control poll was refused (${v.reason}) — messages go by paste while that holds`);
+    return { status: 403, error: v.reason };
+  }
+  return { id, session };
+}
+
 app.post("/api/hook/pi-event", (req, res) => {
   const r = validatePiEvent(req.body);
   if (r.error) return res.status(400).json({ error: r.error });
-  const owner = tmuxSafe(["display-message", "-t", r.pane, "-p", "#{session_name}"]);
-  if (!owner || !owner.startsWith(`${TMUX_PREFIX}-`)) return res.status(404).json({ error: "pane is not under a Hadron agent" });
-  const suffix = owner.slice(TMUX_PREFIX.length + 1);
-  const id = agentIdFromSuffix(suffix);
-  if (id !== suffix) return res.status(409).json({ error: "pane is a shell tab / editor pane, not the agent's conversation" });
-  const session = sessions.get(id);
-  if (!session || session.archived) return res.status(404).json({ error: "agent not found" });
-  if (session.backend !== "pi") return res.status(409).json({ error: "agent is not a Pi agent" });
-  const conv = tmuxSafe(["display-message", "-t", owner, "-p", "#{pane_id} #{pane_pid}"]);
-  const [convPane, convPid] = (conv || "").split(" ");
-  if (convPane !== r.pane) return res.status(409).json({ error: "pane is not the agent's conversation pane (a split of its window?)" });
-  const v = verifyPiClaim({ panes: [{ paneId: convPane, panePid: Number(convPid) }], pane: r.pane, pid: r.pid, parent: parentPid });
-  if (!v.ok) {
-    const reason = v.reason;
-    warnOnce(`pi-event-claim:${id}:${reason}`, `[state] Pi agent ${id}: an extension event was refused (${reason}) — state comes from the screen while that holds`);
-    return res.status(403).json({ error: reason });
-  }
+  const who = verifyPiClaimant(r.pane, r.pid, "event");
+  if (who.error) return res.status(who.status).json({ error: who.error });
+  const { id, session } = who;
   const prev = session.piEvent;
   if (prev && r.ev.at < prev.at) return res.status(409).json({ error: "an event newer than this one was already taken" });
   const rt = session.runtime || (session.runtime = {});
@@ -1727,6 +1757,19 @@ app.post("/api/hook/pi-event", (req, res) => {
   session.piEvent = nextPiEvent(prev, r.ev);
   monitors.get(id)?.wake?.();
   res.json({ ok: true, state: r.ev.state });
+});
+
+// Pi's control channel (server/pi-control.js): Hadron's extension long-polls
+// here from the Pi it runs in — same claim check as the events — carrying the
+// results of the commands it ran and what it can switch to; the answer is the
+// next commands (held up to PI_CONTROL_HOLD_MS while there are none).
+app.post("/api/hook/pi-control", (req, res) => {
+  const r = validatePiPoll(req.body);
+  if (r.error) return res.status(400).json({ error: r.error });
+  const who = verifyPiClaimant(r.pane, r.pid, "control");
+  if (who.error) return res.status(who.status).json({ error: who.error });
+  piControlMissingSince.delete(who.id);
+  piControl.poll(who.id, r, (body) => { if (!res.writableEnded) res.json(body); }, (fn) => res.on("close", fn));
 });
 
 app.delete("/api/sessions/:id/permanent", (req, res) => {
@@ -2083,7 +2126,17 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
   const s = sessions.get(id);
   if (!s) return res.status(404).json({ error: "session not found" });
   if (s.backend === "cursor") return res.status(409).json({ error: "stop is not supported for cursor agents yet — press Ctrl+C once in the terminal" });
-  if (s.backend === "pi") return res.status(409).json({ error: "stop is not supported for Pi agents yet — press Escape in the terminal" });
+  if (s.backend === "pi") {
+    // Pi stops through its own extension (ctx.abort) — no keystroke that a
+    // dialog could take as its answer. Without the channel: the terminal.
+    if (!piControl.connected(id)) return res.status(409).json({ error: "Hadron's Pi extension is not connected — press Escape in the terminal" });
+    if (s.state !== "working") return res.status(409).json({ error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null });
+    const r = await piControl.command(id, "abort");
+    if (!r.ok) return res.status(r.noAnswer ? 504 : 409).json({ error: r.error });
+    monitors.get(id)?.wake();
+    ackByInput(id);
+    return res.json({ ok: true, via: "pi" });
+  }
   if (s.state !== "working") return res.status(409).json({ error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null });
   const tmuxName = tmuxSessionName(id);
   const shell = paneShellCheck(tmuxName)();
@@ -2110,6 +2163,29 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
+});
+
+// Switch a Pi agent's model or thinking level through Hadron's extension
+// (pi.setModel / pi.setThinkingLevel): {model: {provider, id}} or {thinking:
+// level}. Pi records the switch in its session; the chat view's model/effort
+// follow it from there. 409 without the channel (Pi's own /model works).
+app.post("/api/sessions/:id/pi/setting", async (req, res) => {
+  const { id } = req.params;
+  if (!isValidId(id)) return res.status(400).json({ error: "invalid id" });
+  const s = sessions.get(id);
+  if (!s || s.archived) return res.status(404).json({ error: "session not found" });
+  if (s.backend !== "pi") return res.status(409).json({ error: "agent is not a Pi agent" });
+  const b = req.body || {};
+  let op, args;
+  if (b.model && typeof b.model === "object" && b.thinking === undefined) { op = "model"; args = { provider: b.model.provider, model: b.model.id }; }
+  else if (typeof b.thinking === "string" && b.model === undefined) { op = "thinking"; args = { level: b.thinking }; }
+  else return res.status(400).json({ error: `body is {model: {provider, id}} or {thinking: ${PI_THINKING_LEVELS.join("|")}}` });
+  const bad = validatePiCommand(op, args).error;
+  if (bad) return res.status(400).json({ error: bad });
+  if (!piControl.connected(id)) return res.status(409).json({ error: "Hadron's Pi extension is not connected — switch in Pi's terminal (/model, Shift+Tab)" });
+  const r = await piControl.command(id, op, args);
+  if (!r.ok) return res.status(r.noAnswer ? 504 : 409).json({ error: r.error });
+  res.json({ ok: true, ...(r.value?.level ? { thinking: r.value.level } : {}) });
 });
 
 // Answer the dialog claude is showing (chat view, G4 — the card's buttons).
@@ -2293,9 +2369,17 @@ app.post("/api/sessions/:id/message", async (req, res) => {
   if (shell) {
     return res.status(409).json({ error: `agent is not running — its pane is at a ${shell} prompt (pass force to paste into the shell anyway)`, shell });
   }
+  let viaPi = false;
   try {
     // Serialised with the outbox: two deliveries never interleave paste + Enter.
     await withPaneLock(id, async () => {
+      // --no-enter stages the text in Pi's editor: only a paste can do that.
+      if (!force && enter !== false && piChannelFor(sessions.get(id), text)) {
+        const r = await piControl.command(id, "send", { text });
+        if (r.ok) { viaPi = true; return; }
+        if (r.noAnswer) throw Object.assign(new Error(r.error), { piUncertain: true });
+        if (!r.notDelivered && !r.notConnected) throw Object.assign(new Error(`Pi refused it: ${r.error}`), { piRefused: true });
+      }
       // cursor-agent takes Enter on its approval box as "Run (once)": never
       // paste into anything but its empty composer. force means "paste into a
       // bare shell" only — it never answers a cursor dialog.
@@ -2312,9 +2396,11 @@ app.post("/api/sessions/:id/message", async (req, res) => {
     if (e.shell) return res.status(409).json({ error: `agent exited while the message was in flight — pane is now a ${e.shell} prompt; nothing pasted`, shell: e.shell });
     if (e.cursorHold) return res.status(409).json({ error: e.message });
     if (e.enterHeld) return res.status(409).json({ error: e.message, pasted: true });
+    if (e.piUncertain) return res.status(504).json({ error: e.message, uncertain: true });
+    if (e.piRefused) return res.status(409).json({ error: e.message });
     return res.status(500).json({ error: e.message });
   }
-  res.json({ ok: true, bytes: Buffer.byteLength(text) });
+  res.json({ ok: true, bytes: Buffer.byteLength(text), ...(viaPi ? { via: "pi" } : {}) });
 });
 
 function paneShellCheck(tmuxName) {
@@ -2411,6 +2497,29 @@ async function atClaudePrompt(tmuxName) {
 // verdict is up to a tick behind the screen — puts the entry back to `queued`
 // instead of pasting into the dialog's field. "Send now" and when:"now" skip
 // the check: the operator asked for it, dialog or not.
+// Does this message go to a Pi agent through Hadron's extension? Yes when the
+// channel is connected and the text is a message for the model — Pi's own
+// commands (/tree, /compact) and bash lines (!ls) are typed at its prompt
+// (sendUserMessage would hand them to the model as prose) and go by paste.
+// A Pi whose extension sends events but never polls is the silent-failure
+// case: warned once, flagged for `hadron doctor`, and pasted into as before.
+// Not yet a finding: a Pi that just (re)started posts session_start before its
+// first poll, and after a server restart the extension is in its backoff (up to
+// 10 s) — only events with no poll for PI_CONTROL_MISSING_MS in a row warn.
+const PI_CONTROL_MISSING_MS = 15000;
+const piControlMissingSince = new Map();
+function piChannelFor(s, text) {
+  if (s.backend !== "pi") return false;
+  if (piControl.connected(s.id)) { piControlMissingSince.delete(s.id); return !piTypedOnly(text); }
+  const ev = s.piEvent, now = Date.now();
+  if (!ev || now - ev.at >= 10 * 60 * 1000 || now - piControl.lastPollAt(s.id) <= PI_CONTROL_GAP_MS * 2) { piControlMissingSince.delete(s.id); return false; }
+  if (!piControlMissingSince.has(s.id)) piControlMissingSince.set(s.id, now);
+  if (now - piControlMissingSince.get(s.id) >= PI_CONTROL_MISSING_MS) {
+    warnOnce(`pi-control:${s.id}`, `[outbox] Pi agent ${s.id}: Hadron's Pi extension sends events but its control channel is not connected (an older extension?) — messages go by paste; \`hadron doctor\` has the note`);
+  }
+  return false;
+}
+
 async function deliverOutboxEntry(s, entry, { auto = false } = {}) {
   const tmuxName = tmuxSessionName(s.id);
   delete entry.error;
@@ -2430,6 +2539,33 @@ async function deliverOutboxEntry(s, entry, { auto = false } = {}) {
     const idx = s.outbox.indexOf(entry);
     const cur = currentConversationId(s);
     const behind = auto && idx > 0 && outboxHeldBehind(s, entry, s.outbox.slice(0, idx), (e) => outboxEntryStale(e, cur));
+    // Pi with Hadron's extension connected: the text goes through
+    // pi.sendUserMessage — no keystrokes, so no screen to judge (a draft in
+    // Pi's editor stays the operator's; a dialog cannot take it as its
+    // answer). A dialog still holds an auto entry, like any blocked agent.
+    if (piChannelFor(s, entry.text)) {
+      if (behind || (auto && s.state === "blocked")) {
+        entry.state = "queued";
+        try { await saveAgentLocked(s); } catch (e) { entry.saveError = e; }
+        return entry;
+      }
+      const r = await piControl.command(s.id, "send", { text: entry.text });
+      if (r.ok) {
+        monitors.get(s.id)?.wake();
+        entry.state = "handed"; entry.handedAt = new Date().toISOString();
+        // Steered into a running turn: Pi records it when it takes it.
+        entry.handedWhile = r.value?.as === "steer" ? "working" : "prompt";
+        try { await saveAgentLocked(s); } catch (e) { console.error(`[outbox] ${s.id}: could not save: ${e.message}`); }
+        return entry;
+      }
+      // Never handed to the extension (it went away): the paste below.
+      if (!r.notDelivered && !r.notConnected) {
+        if (r.noAnswer) { entry.state = "uncertain"; entry.error = "Hadron's Pi extension took it but did not answer — the terminal (Primary) shows whether it went"; }
+        else { entry.state = "failed"; entry.error = `Pi refused it: ${r.error}`; }
+        try { await saveAgentLocked(s); } catch (e) { console.error(`[outbox] ${s.id}: could not save: ${e.message}`); }
+        return entry;
+      }
+    }
     const cursor = isScreenBackend(s.backend);
     // cursor-agent (and Pi) is re-read on EVERY path, "Send now" included: Enter on its
     // approval box answers it (runs the command) and the text is lost.
@@ -3185,6 +3321,7 @@ app.delete("/api/sessions/:id", async (req, res) => {
   }
   const force = req.query.force === "true";
   if (force) {
+    piControl.drop(id); piControlMissingSince.delete(id);
     sessions.delete(id);
     stopMonitor(id);
     killTmuxSession(id);
@@ -3192,6 +3329,7 @@ app.delete("/api/sessions/:id", async (req, res) => {
   } else {
     const session = sessions.get(id);
     session.archived = true;
+    piControl.drop(id); piControlMissingSince.delete(id);
     sessions.delete(id);
     stopMonitor(id);
     killTmuxSession(id);

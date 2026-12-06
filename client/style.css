@@ -3089,6 +3089,9 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-ring-hot .chat-ring-fg { stroke: #f85149; }
 .chat-menu { position: absolute; bottom: 30px; z-index: 20; min-width: 200px; padding: 4px; background: var(--bg2); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,0.4); font-size: 13px; }
 .chat-menu[hidden] { display: none; }
+.chat-menu { max-height: 60vh; overflow-y: auto; }
+.chat-menu-dim { color: var(--text3); font-size: 11px; margin-left: 4px; }
+.chat-pick-err { color: var(--red, #f85149); }
 .chat-menu-row { padding: 5px 10px; border-radius: 5px; cursor: pointer; color: var(--text); }
 .chat-menu-row:hover { background: rgba(56,139,253,0.15); }
 .chat-menu-cur::after { content: " ✓"; color: var(--blue); }

@@ -1670,11 +1670,17 @@ function chatComposer(el, m, sessionId, { list }) {
   const pickModel = el.querySelector(".chat-pick-model"), pickEffort = el.querySelector(".chat-pick-effort");
   const permEl = el.querySelector(".chat-perm"), ring = el.querySelector(".chat-ring"), stopBtn = el.querySelector(".chat-stop");
   let menuKind = null, stopping = 0;
+  // Pi: model and thinking level are switched through Hadron's Pi extension
+  // (POST /pi/setting → pi.setModel / pi.setThinkingLevel) — the live values
+  // come back on the sessions poll (piControl), sent by the extension.
+  let piSwitch = null; // { kind, want, at, error? }
+  const piCtl = () => (sess()?.backend === "pi" ? sess()?.piControl || { connected: false } : null);
+  const piModelKey = (o) => (o ? `${o.provider}/${o.id}` : "");
   const pending = (prefix) => [...m.outbox.values()].some((r) => r.text.startsWith(prefix) && r.state !== "failed" && r.state !== "uncertain");
   const barBlock = () => {
     const st = sess()?.state;
+    if (piCtl()) return piCtl().connected ? "" : "Hadron's Pi extension is not connected — switch in Pi's terminal (/model, Shift+Tab)";
     if (!m.conversationId) return "No claude conversation in this agent";
-    if (sess()?.backend === "pi") return "Pi switches model and thinking level in its terminal (/model, Shift+Tab)";
     if (st === "working") return "Claude is working — switch once the turn is over";
     // claude refusing a turn at its empty prompt (the server's SWITCH_BLOCKS) —
     // a model switch is the way out of "Model unavailable", so it is offered.
@@ -1692,12 +1698,38 @@ function chatComposer(el, m, sessionId, { list }) {
     const row = { id: chatRequestId(), text, idleOnly: true, state: "pending", at: new Date().toISOString(), server: false };
     m.outbox.set(row.id, row); post(row); drawBar();
   };
+  const piChoose = async (kind, want) => {
+    closeMenu();
+    piSwitch = { kind, want, at: Date.now() };
+    drawBar();
+    const body = kind === "model" ? { model: want } : { thinking: want };
+    let error = null, settled = want;
+    try {
+      const r = await fetch(api("/pi/setting"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) error = j.error || `HTTP ${r.status}`;
+      else if (kind === "thinking" && typeof j.thinking === "string") settled = j.thinking;
+    } catch { error = "the server did not answer"; }
+    if (piSwitch && piSwitch.want === want) { if (error) piSwitch.error = error; else piSwitch.settled = settled; }
+    drawBar();
+  };
   const openMenu = (kind) => {
     if (menuKind === kind) { closeMenu(); return; }
     const why = barBlock();
     menuKind = kind;
     let rows = "";
-    if (kind === "model") {
+    const pc = piCtl();
+    if (pc) {
+      if (kind === "model") {
+        const cur = piModelKey(pc.model), list = pc.models || [];
+        rows = list.map((o, i) => `<div class="chat-menu-row${piModelKey(o) === cur ? " chat-menu-cur" : ""}" data-provider="${esc(o.provider)}" data-id="${esc(o.id)}" title="${esc(o.provider)}/${esc(o.id)}">${esc(o.name || o.id)} <span class="chat-menu-dim">${esc(o.provider)}</span></div>`).join("")
+          + (pc.connected && !list.length ? `<div class="chat-menu-note">Pi lists no models it has credentials for.</div>` : "")
+          + `<div class="chat-menu-note">Switches Pi's model for this session.</div>`;
+      } else {
+        rows = (pc.levels || []).map((e) => `<div class="chat-menu-row${pc.thinking === e ? " chat-menu-cur" : ""}" data-v="${esc(e)}">${chatCap(e)}</div>`).join("")
+          + `<div class="chat-menu-note">Pi's thinking level for this session (clamped to what the model supports).</div>`;
+      }
+    } else if (kind === "model") {
       const cur = (m.model || "").toLowerCase(), cur1m = /1m/.test(cur);
       rows = CHAT_MODELS.map((o) => `<div class="chat-menu-row${cur.includes(o.family) && cur1m === o.long ? " chat-menu-cur" : ""}" data-v="${esc(o.alias)}">${esc(o.label)}</div>`).join("")
         + `<div class="chat-menu-note">Sends /model — claude also saves it as the default for new sessions.</div>`;
@@ -1711,6 +1743,11 @@ function chatComposer(el, m, sessionId, { list }) {
     menu.hidden = false;
     for (const r of menu.querySelectorAll(".chat-menu-row")) r.addEventListener("click", () => {
       if (barBlock()) return;
+      if (pc) {
+        if (kind === "model" && r.dataset.provider && r.dataset.id) piChoose("model", { provider: r.dataset.provider, id: r.dataset.id });
+        else if (kind !== "model") piChoose("thinking", r.dataset.v);
+        return;
+      }
       choose(kind === "model" ? `/model ${r.dataset.v}` : `/effort ${r.dataset.v}`);
     });
   };
@@ -1728,10 +1765,26 @@ function chatComposer(el, m, sessionId, { list }) {
     const s = sess(), why = barBlock();
     const ph = `Message ${s?.backend === "pi" ? "Pi" : "claude"} — ↵ to send, ⇧↵ for a new line`;
     if (ta.placeholder !== ph) ta.placeholder = ph;
+    const pc = piCtl();
+    if (pc) {
+      // The switch is done once the extension reports the value (its next
+      // poll follows the command at once); 10 s without that → shown as is.
+      if (piSwitch) {
+        const now = Date.now(), live = piSwitch.kind === "model" ? piModelKey(pc.model) === piModelKey(piSwitch.want) : pc.thinking === (piSwitch.settled || piSwitch.want);
+        if ((live && !piSwitch.error) || now - piSwitch.at > (piSwitch.error ? 6000 : 10000)) piSwitch = null;
+      }
+      const sw = piSwitch && !piSwitch.error ? piSwitch.kind : null;
+      const curModel = pc.model && (pc.models || []).find((o) => piModelKey(o) === piModelKey(pc.model));
+      pickModel.textContent = `${sw === "model" ? "switching…" : curModel?.name || pc.model?.id || chatModelLabel(m.model) || "Model"} ▾`;
+      pickEffort.textContent = `${sw === "thinking" ? "switching…" : pc.thinking ? chatCap(pc.thinking) : m.effort ? chatCap(m.effort) : "Thinking"} ▾`;
+      const err = piSwitch?.error ? `Not switched — ${piSwitch.error}` : "";
+      for (const b of [pickModel, pickEffort]) { b.classList.toggle("chat-pick-off", !!why); b.classList.toggle("chat-pick-err", !!err && piSwitch.kind === (b === pickModel ? "model" : "thinking")); b.title = why || (b.classList.contains("chat-pick-err") ? err : b === pickModel ? "Switch Pi's model" : "Switch Pi's thinking level"); }
+    } else {
     const mPend = pending("/model "), ePend = pending("/effort ");
     pickModel.textContent = `${mPend ? "switching…" : chatModelLabel(m.model) || "Model"} ▾`;
     pickEffort.textContent = `${ePend ? "switching…" : m.effort ? chatCap(m.effort) : "Effort"} ▾`;
     for (const b of [pickModel, pickEffort]) { b.classList.toggle("chat-pick-off", !!why); b.title = why || (b === pickModel ? "Switch model (/model)" : "Switch effort (/effort)"); }
+    }
     if (menuKind && !menu.hidden) { const w = menu.querySelector(".chat-menu-why"); if (!!why !== !!w || (w && w.textContent !== why)) { const k = menuKind; menuKind = null; openMenu(k); } }
     const pm = m.permissionMode;
     permEl.textContent = pm ? CHAT_PERM_LABEL[pm] || pm : "";
@@ -1744,7 +1797,8 @@ function chatComposer(el, m, sessionId, { list }) {
       ring.innerHTML = `<svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="${r}" class="chat-ring-bg"/><circle cx="9" cy="9" r="${r}" class="chat-ring-fg" stroke-dasharray="${(len * pct / 100).toFixed(2)} ${len.toFixed(2)}" transform="rotate(-90 9 9)"/></svg>`;
       ring.title = typeof contextLine === "function" ? contextLine(s) : `context ${Math.round(pct)}% used`;
     } else { ring.hidden = true; ring.innerHTML = ""; }
-    const working = s && s.state === "working" && !!m.conversationId && s.backend !== "pi"; // Pi: Escape in its terminal (the route refuses)
+    // Pi stops through Hadron's extension; without it, Escape in its terminal.
+    const working = s && s.state === "working" && (s.backend === "pi" ? !!s.piControl?.connected : !!m.conversationId);
     if (!working) stopping = 0;
     stopBtn.hidden = !working;
     stopBtn.disabled = !!stopping && Date.now() - stopping < 3000;

@@ -745,8 +745,40 @@ npm test
 #                            recorded stands even as null — "off" / a cleared name is never refilled from the head);
 #                            the same file read as claude draws nothing. conversationFor reads a Pi agent's session file
 #                            (piStore().file, looked up once per session id; no file yet = "no transcript yet"); the composer
-#                            names Pi, its model/effort pickers say Pi switches them in its terminal, no ■ (the interrupt route
-#                            refuses Pi). Handoff: not yet)
+#                            names Pi; with Hadron's extension connected its model/effort pickers list Pi's own models and
+#                            thinking levels and ■ stops the turn (test-pi-control), without it they say to switch in Pi's
+#                            terminal and there is no ■. Handoff: not yet)
+#   + test-pi-control.js    (Pi control channel — server/pi-control.js: Hadron's Pi extension long-polls POST /api/hook/pi-control
+#                            {pane, pid, results, info?} (token; claimant checked like a Pi event — verifyPiClaimant, 403 for a pid
+#                            that is not the pane's pi, 400 malformed); the server holds it up to HADRON_PI_CONTROL_HOLD_MS (25 s)
+#                            or answers at once with {commands, needInfo?} (no info yet → asked for it). Commands send (pi.sendUserMessage,
+#                            deliverAs steer — taken by a running turn), abort (ctx.abort), model (pi.setModel — false = no credentials),
+#                            thinking (pi.setThinkingLevel, the level Pi settled on comes back); the result rides the next poll. A
+#                            command never handed out within HADRON_PI_COMMAND_TIMEOUT_MS (8 s) is notDelivered (the caller pastes
+#                            instead), one handed out and unanswered is noAnswer (an outbox entry → `uncertain`, legacy /message 504
+#                            {uncertain}); a result {ok:false, notTaken} (the extension's own guard: Pi compacting or busy without a
+#                            run — a /tree branch summary, isIdle false with no agent_start —, no model, no credentials — Pi's
+#                            prompt() would throw after sendUserMessage returned) is notDelivered → pasted; another
+#                            pid in the pane (Pi restarted): what the old one was HANDED is noAnswer, what it was never handed goes to
+#                            the new pid; a second poll from the same pid answers the first {replaced:true} with no commands (the
+#                            extension waits 5 s before polling again); {final:true} (the extension's flush on session_shutdown, sent
+#                            every time, after its loop ended — results it ran since its last poll) is answered at once, marks the
+#                            channel not connected, and is ignored from another pid;
+#                            at most 20 commands per answer; connected = a poll held or one within 5 s; validators allowlist info
+#                            (≤ 200 models, ids [A-Za-z0-9._:/@+-], names cleaned) and results (≤ 20).
+#                            Live on a private tmux with fixtures/pi/fake-pi.mjs (run as `pi`, loads the REAL extensions/pi/hadron.ts
+#                            over a fake of Pi's API, paints fixtures/pi screens, logs SEND/ABORT/MODEL/THINKING/TYPED): `piControl`
+#                            {connected, models, model, thinking, levels} on the token list only; an outbox entry at the prompt →
+#                            SEND prompt (handedWhile prompt), mid-turn → SEND steer (working), nothing typed; `hadron message` →
+#                            via "pi"; /interrupt → ctx.abort (200 via pi), nothing running → 409; "/tree" / "!ls" (piTypedOnly) are
+#                            pasted, so is `--no-enter` (staged in Pi's editor); a send while the fake compacts ("/compact" →
+#                            session_before_compact) or is busy with no run ("/summarize") is not taken and typed instead; POST /api/sessions/:id/pi/setting {model:{provider,id}} | {thinking} → 200 (the wire follows),
+#                            no credentials / unknown model → 409 with Pi's reason, bad level / both fields → 400, no token → 401; a
+#                            dialog holds an auto entry (202) until it is answered, then it goes through the channel; an extension that
+#                            cannot poll (--noctl) → connected false, messages pasted, /interrupt + /pi/setting 409, yellow doctor
+#                            row "control channel is not connected", warnOnce pi-control:<id> only once a delivery still finds no poll
+#                            15 s after the first that missed it (a Pi just started, or in its backoff after a server restart, is not a
+#                            finding); no token in the log)
 ```
 
 ### Reliability gate
