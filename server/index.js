@@ -1258,17 +1258,19 @@ const CONVERSATION_CACHE_MAX = 8; // conversations held at once (each up to MAX_
 const conversationCaches = new Map(); // agent id → { file, conv, usedAt }
 function conversationFor(s) {
   const sid = s.runtime?.sessionId;
-  // codex's rollouts are not read yet (and a codex id names no claude transcript).
-  if (s.archived || !s.cwd || s.backend === "codex" || typeof sid !== "string" || !UUID_RE.test(sid)) { conversationCaches.delete(s.id); return null; }
-  // A Pi agent's conversation is Pi's own session file (found once per session
-  // id: the lookup reads the session folder), read through the Pi dialect.
-  const pi = s.backend === "pi";
+  if (s.archived || !s.cwd || typeof sid !== "string" || !UUID_RE.test(sid)) { conversationCaches.delete(s.id); return null; }
+  // A Pi agent's conversation is Pi's own session file, a codex agent's its
+  // rollout (each found once per session id: the lookup reads a folder), read
+  // through that backend's dialect.
+  const dialect = s.backend === "pi" ? "pi" : s.backend === "codex" ? "codex" : "claude";
   let c = conversationCaches.get(s.id);
-  const file = !pi ? transcriptPath(s.cwd, sid) : c && c.sid === sid && c.conv.dialect === "pi" ? c.file : piStore().file(s.cwd, sid);
-  // Pi writes the file with its first turn — until then, nothing to read.
-  if (!file) return { conv: createConversation({ dialect: "pi" }), file: null, conversationId: conversationIdFor(sid), readable: false, missing: true };
+  const file = dialect === "claude" ? transcriptPath(s.cwd, sid)
+    : c && c.sid === sid && c.conv.dialect === dialect ? c.file
+    : (dialect === "pi" ? piStore() : codexStore()).file(s.cwd, sid);
+  // Pi and codex write the file with the first turn — until then, nothing to read.
+  if (!file) return { conv: createConversation({ dialect }), file: null, conversationId: conversationIdFor(sid), readable: false, missing: true };
   if (!c || c.file !== file) {
-    c = { file, sid, conv: createConversation({ dialect: pi ? "pi" : "claude" }) };
+    c = { file, sid, conv: createConversation({ dialect }) };
     c.conv.generation = Math.max(Date.now(), (conversationCaches.get(s.id)?.conv.generation ?? 0) + 1);
     conversationCaches.set(s.id, c);
     if (conversationCaches.size > CONVERSATION_CACHE_MAX) { // least recently used goes
@@ -1312,7 +1314,7 @@ app.get("/api/sessions/:id/conversation", (req, res) => {
   if (Number.isNaN(after) || Number.isNaN(before)) return res.status(400).json({ error: "after/before must be non-negative integers" });
   if (limit !== undefined && !(limit >= 1 && limit <= PAGE_MAX)) return res.status(400).json({ error: `limit must be 1-${PAGE_MAX}` });
   const r = conversationFor(s);
-  if (!r) return res.json({ conversationId: null, reason: s.backend === "codex" ? "codex" : "no session", items: [] });
+  if (!r) return res.json({ conversationId: null, reason: "no session", items: [] });
   // No picture to serve: an empty-state answer (no rev, no generation — the client keeps polling the tail).
   if (r.missing) return res.json({ conversationId: r.conversationId, reason: "no transcript yet", items: [] });
   if (!r.readable && r.conv.items.length === 0) return res.json({ conversationId: r.conversationId, reason: "transcript unreadable", items: [] });

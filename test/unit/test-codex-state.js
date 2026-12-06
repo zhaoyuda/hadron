@@ -16,9 +16,10 @@ import { readFileSync, mkdtempSync, writeFileSync, mkdirSync, rmSync, chmodSync,
 import { join, dirname } from "path";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
-import { detectCodexState, codexTitle, codexPasteHold, CODEX_CMD_RE, CODEX_ARGS_RE, codexCmdCandidate, codexIsUp, resolveCodex, codexHome, codexStore, codexRolloutMeta, newestCodexRollout } from "../../server/codex-state.js";
+import { detectCodexState, codexTitle, codexPasteHold, CODEX_CMD_RE, CODEX_ARGS_RE, codexCmdCandidate, codexIsUp, resolveCodex, codexHome, codexStore, codexRolloutMeta, newestCodexRollout, interactiveRollout } from "../../server/codex-state.js";
 import { CursorRuntimeTracker } from "../../server/cursor-resume.js";
 import { decideResume } from "../../server/resume.js";
+import { createConversation, readConversation, backfillBefore, conversationWire } from "../../server/conversation.js";
 
 let passed = 0, failed = 0;
 function ok(cond, msg) {
@@ -146,11 +147,11 @@ const root = join(tmp, "sessions");
 const cwd = join(tmp, "proj"), other = join(tmp, "other");
 mkdirSync(cwd); mkdirSync(other);
 const ID = (n) => `0199aaaa-bbbb-7ccc-8ddd-${String(n).padStart(12, "0")}`;
-function rollout(n, { dir = cwd, source = "cli", when = Date.now(), day = new Date(when) } = {}) {
+function rollout(n, { dir = cwd, source = "cli", originator = "codex-tui", when = Date.now(), day = new Date(when) } = {}) {
   const d = join(root, String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, "0"), String(day.getDate()).padStart(2, "0"));
   mkdirSync(d, { recursive: true });
   const f = join(d, `rollout-2026-12-06T01-02-03-${ID(n)}.jsonl`);
-  writeFileSync(f, JSON.stringify({ timestamp: new Date(when).toISOString(), type: "session_meta", payload: { id: ID(n), cwd: dir, originator: "codex-tui", source, cli_version: "0.174.0" } }) + "\n" + JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "hi" } }) + "\n");
+  writeFileSync(f, JSON.stringify({ timestamp: new Date(when).toISOString(), type: "session_meta", payload: { id: ID(n), cwd: dir, originator, source, cli_version: "0.174.0" } }) + "\n" + JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "hi" } }) + "\n");
   utimesSync(f, when / 1000, when / 1000);
   return f;
 }
@@ -178,6 +179,14 @@ rollout(4, { when: now - 10000, source: { subagent: "x" } }); // a sub-agent thr
   const st = codexStore(root);
   ok(st.dialect === "codex" && st.exists(cwd, ID(1)) && !st.exists(cwd, ID(2)) && st.where() === root && st.file(cwd, ID(5)) !== null, "codexStore: exists / where / file");
   ok(codexRolloutMeta(join(tmp, "proj", "."), ID(1), root) !== null, "the cwd compared by real path");
+  // 0.174: a session opened from the Agent Command Center home screen is source "vscode", originator codex-tui.
+  rollout(8, { when: now - 500, source: "vscode" });
+  ok(newestCodexRollout(cwd, now - 50000, root)?.chatId === ID(8) && codexRolloutMeta(cwd, ID(8), root) !== null, "a TUI session opened from the home screen (source vscode, originator codex-tui) is this agent's");
+  rollout(9, { when: now - 300, source: "vscode", originator: "codex_vscode" });
+  rollout(10, { when: now - 200, source: "exec", originator: "codex_exec" });
+  ok(newestCodexRollout(cwd, now - 50000, root)?.chatId === ID(8) && codexRolloutMeta(cwd, ID(9), root) === null && codexRolloutMeta(cwd, ID(10), root) === null, "an IDE extension's session and a codex exec run never are");
+  ok(interactiveRollout({ source: "cli" }) && !interactiveRollout({ source: { subagent: "x" }, originator: "codex-tui" }) && !interactiveRollout(null), "interactiveRollout: cli, never a sub-agent object");
+  ok(!interactiveRollout({ source: "mcp", originator: "codex-tui" }) && !interactiveRollout({ source: "app_server", originator: "codex-tui" }), "…nor a source it does not name (cli / vscode only)");
 }
 
 console.log("\n── tracker + resume decision (runtime codex) ──");
@@ -200,6 +209,77 @@ console.log("\n── tracker + resume decision (runtime codex) ──");
   ok(decideResume(session.runtime, { now: t, runtimeName: "cursor", generation: "g1" }).resume === false, "a codex checkpoint never resumes as cursor");
   for (let i = 0; i < 3; i++) { tr.observe("bash"); t += 1000; }
   ok(!!session.runtime.cleanExitAt && session.runtime.desiredRuntime === "shell", "codex → shell for 3 polls → clean-exit tombstone");
+}
+
+// ── the chat view over codex's rollout (conversation.js dialect "codex") ──
+// fixtures/codex/rollout-chat.jsonl is synthetic (shapes of codex 0.174's records).
+{
+  console.log("\n[chat: codex rollout → conversation items]");
+  const chatFx = join(here, "fixtures", "codex", "rollout-chat.jsonl");
+  const conv = createConversation({ dialect: "codex" });
+  ok(readConversation(chatFx, conv) === true && conv.complete, "the fixture reads whole");
+  const it = conv.items;
+  const kinds = it.map((x) => x.kind).join(",");
+  ok(kinds === "user,assistant,assistant,assistant,assistant,assistant,assistant,assistant,assistant,assistant,assistant,turn,user,assistant,turn,compact,summary,user,assistant,assistant", `items in file order: ${kinds}`);
+  ok(it[0].text === "把 README 的标题改一下\n[image: /work/demo/shot.png]", "a UserMessage is the prompt (Chinese verbatim, a local image as its path)");
+  ok(!it.some((x) => x.kind === "user" && /environment_context|permissions/.test(x.text || "")), "the injected context and developer messages draw nothing");
+  ok(it[1].blocks[0].type === "thinking" && it[1].blocks[0].text === "**Looking at the README**", "a Reasoning summary is a thinking block, an empty one nothing");
+  ok(it[2].blocks[0].text === "I'll read the README first." && it[10].blocks[0].text === "Done — the title is **Demo project**.", "commentary and final answer are reply text");
+  const b = (i) => it[i].blocks[0];
+  ok(b(3).name === "Bash" && b(3).input.command === "sed -n 1,5p README.md" && b(3).result.text === "# Demo\n" && !b(3).result.isError, "a command is Bash with the shell's -lc argument, its output paired");
+  ok(b(4).result.isError && b(4).result.text === "ls: nope: No such file\nexit 2", "a failed command is ✗ with its exit code");
+  ok(b(5).name === "Edit" && b(5).input.file_path === "/work/demo/README.md" && /^@@ -1,1 \+1,1 @@\n-# Demo\n\+# Demo project/.test(b(5).input.unified_diff) && !("move_path" in b(5).input), "an update is Edit carrying the unified diff");
+  ok(b(6).name === "Write" && b(6).input.content === "notes\n" && b(7).name === "Delete" && b(7).input.file_path === "/work/demo/old.txt", "an add is Write, a delete Delete — one card per file");
+  ok(new Set([b(5).id, b(6).id, b(7).id]).size === 3 && !b(7).result.isError, "… with distinct ids, each with the change's result");
+  ok(b(8).name === "WebSearch" && b(8).input.query === "markdown title syntax" && b(8).result.text === "Basic Syntax", "a web search: the query, the result titles");
+  ok(b(9).name === "Read" && b(9).input.file_path === "/work/demo/shot.png", "an image view is a Read of the image");
+  ok(it[11].durationMs === 9000 && it[14].durationMs === 1200, "task_complete is the turn's duration");
+  ok(it[13].error === true && /usage limit/.test(it[13].blocks[0].text), "a turn that ended in an error shows it as an error reply");
+  ok(it[16].text === "Earlier: renamed the README title.", "a compaction is the boundary + its summary");
+  ok(it[17].text === "<bash-input>rm x</bash-input>", "a prompt shaped like claude's envelopes stays a prompt");
+  ok(b(18).name === "Agent" && /started \/root\/review/.test(b(18).input.description) && b(19).name === "clock.sleep", "a sub-agent is Agent, another extension its kind");
+  ok(conv.model === "gpt-6.1-sol" && conv.effort === "high", "model + effort from the last turn_context");
+  const shape = (c) => JSON.stringify(c.items.map((x) => [x.kind, x.text, x.durationMs, (x.blocks || []).map((k) => [k.type, k.text, k.id, k.name, k.result?.text])]));
+  for (const tail of [900, 2000, 4000]) {
+    const t = createConversation({ dialect: "codex" });
+    do readConversation(chatFx, t, { tailBytes: tail, chunkBytes: 1000 }); while (!t.complete);
+    while (t.headEnd > 0) backfillBefore(chatFx, t, Number.MAX_SAFE_INTEGER, 1000, Date.now() + 5000, { tailBytes: tail, chunkBytes: 1000 });
+    ok(shape(t) === shape(conv) && t.model === conv.model && t.effort === conv.effort, `tail-first (${tail} B) + backfill = the forward read (${t.model}, ${t.effort})`);
+  }
+  const w = conversationWire(conv, { conversationId: "x" });
+  ok(w.items.length === it.length && w.model === "gpt-6.1-sol", "the wire carries the items and the model");
+  // 0.137-0.144: no item_completed, prompt / reply from user_message / agent_message.
+  const legacy = join(tmp, "legacy.jsonl");
+  writeFileSync(legacy, [
+    { timestamp: "2026-10-01T00:00:01Z", type: "event_msg", payload: { type: "user_message", message: "hello", images: [], local_images: [], text_elements: [] } },
+    { timestamp: "2026-10-01T00:00:02Z", type: "response_item", payload: { type: "function_call", name: "exec_command", arguments: "{}", call_id: "x" } },
+    { timestamp: "2026-10-01T00:00:03Z", type: "event_msg", payload: { type: "agent_message", message: "hi there", phase: "final_answer" } },
+    { timestamp: "2026-10-01T00:00:03Z", type: "event_msg", payload: { type: "agent_message", message: "second, same ms", phase: "final_answer" } },
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const lc = createConversation({ dialect: "codex" });
+  readConversation(legacy, lc);
+  ok(lc.items.map((x) => x.kind).join() === "user,assistant,assistant" && lc.items[0].text === "hello" && lc.items[1].blocks[0].text === "hi there" && lc.items[2].blocks[0].text === "second, same ms", "an older rollout: user_message / agent_message as prompt / reply — two replies in one millisecond both drawn");
+  // Edge records: a declined command, an item type not mapped yet, an aborted turn, effort "none".
+  const edge = join(tmp, "edge.jsonl");
+  const ic = (item) => ({ timestamp: "2026-12-06T00:00:01Z", type: "event_msg", payload: { type: "item_completed", turn_id: "t1", item } });
+  writeFileSync(edge, [
+    { timestamp: "2026-12-06T00:00:00Z", type: "turn_context", payload: { model: "gpt-6.1-sol", effort: "high" } },
+    ic({ type: "CommandExecution", id: "c1", command: ["/bin/bash", "-lc", "rm -rf build"], status: "declined", exit_code: null }),
+    ic({ type: "CommandExecution", id: "c2", command: ["/bin/bash", "-lc", "true"], exit_code: 0 }),
+    ic({ type: "McpToolCall", id: "m1", server: "x", tool: "y" }),
+    { timestamp: "2026-12-06T00:00:02Z", type: "event_msg", payload: { type: "turn_aborted", turn_id: "t1", reason: "interrupted" } },
+    { timestamp: "2026-12-06T00:00:03Z", type: "turn_context", payload: { model: "gpt-6.1-sol", effort: "none" } },
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const ec = createConversation({ dialect: "codex" });
+  readConversation(edge, ec);
+  const eb = (i) => ec.items[i]?.blocks?.[0];
+  ok(eb(0).name === "Bash" && eb(0).result.isError && eb(1).result && !eb(1).result.isError, "a declined command is ✗; one with no status and exit 0 is ✓");
+  ok(eb(2).name === "McpToolCall" && eb(2).result, "an item type not mapped yet is a card named by its type");
+  ok(eb(3).type === "text" && eb(3).text === "Aborted", "an aborted turn says so");
+  ok(ec.effort === null && ec.piSet.has("effort"), "effort none reads as no effort (and stands)");
+  const claudeConv = createConversation();
+  readConversation(chatFx, claudeConv);
+  ok(claudeConv.items.length === 0, "the same file read as claude draws nothing (the dialect decides)");
 }
 
 rmSync(tmp, { recursive: true, force: true });

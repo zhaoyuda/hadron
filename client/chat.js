@@ -319,7 +319,9 @@ function renderChatView(el, s) {
   const drawEmpty = () => {
     const empty = list.querySelector(".chat-empty");
     if (m.items.size) { if (empty) empty.remove(); return; }
-    const text = m.reason === "codex" ? "The chat view does not read codex sessions yet — ⌨ Primary shows codex; messages sent from here are typed into it." : m.reason === "no session" ? "No conversation yet — this agent is not running claude, or claude has not written its first turn." : m.reason === "no transcript yet" ? "No conversation yet — waiting for claude's first turn." : m.reason === "transcript unreadable" ? "The transcript could not be read — retrying." : m.reason === "token" ? "Sign-in needed — the server rejected the token." : m.offline ? "Could not reach the server." : "Nothing in this conversation yet.";
+    const be = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId)?.backend;
+    const prog = { pi: "Pi", codex: "codex", cursor: "cursor-agent" }[be] || "claude";
+    const text = m.reason === "no session" ? (be === "codex" ? "No conversation yet — codex's session is found after its first turn." : `No conversation yet — this agent is not running ${prog}, or ${prog} has not written its first turn.`) : m.reason === "no transcript yet" ? `No conversation yet — waiting for ${prog}'s first turn.` : m.reason === "transcript unreadable" ? "The transcript could not be read — retrying." : m.reason === "token" ? "Sign-in needed — the server rejected the token." : m.offline ? "Could not reach the server." : "Nothing in this conversation yet.";
     if (empty) empty.textContent = text; else list.insertAdjacentHTML("beforeend", `<div class="chat-empty">${esc(text)}</div>`);
   };
 
@@ -631,7 +633,7 @@ function chatFold(m, list) {
 const CHAT_TOOL_KIND = {
   Bash: "cmd", BashOutput: "cmd", KillShell: "cmd", Read: "read", NotebookRead: "read",
   Grep: "search", Glob: "search", LS: "search", WebSearch: "web", WebFetch: "web",
-  Edit: "edit", MultiEdit: "edit", Write: "edit", NotebookEdit: "edit", Agent: "agent", Task: "agent",
+  Edit: "edit", MultiEdit: "edit", Write: "edit", NotebookEdit: "edit", Delete: "edit", Agent: "agent", Task: "agent",
 };
 const CHAT_KIND_WORDS = {
   cmd: (n) => `ran ${n === 1 ? "a command" : `${n} commands`}`,
@@ -643,6 +645,13 @@ const CHAT_KIND_WORDS = {
   other: (n) => `used ${n === 1 ? "a tool" : `${n} tools`}`,
 };
 function chatLineCount(t) { return typeof t === "string" && t ? t.split("\n").length : 0; }
+// codex's FileChange diff: hunks only (no ---/+++ file headers), so every
+// line starting + or − is a changed line.
+function chatDiffCount(d) {
+  let add = 0, del = 0;
+  for (const l of String(d || "").split("\n")) { if (l[0] === "+") add++; else if (l[0] === "-") del++; }
+  return { add, del };
+}
 function chatGroupSummary(tools, sess) {
   const counts = new Map(), edited = new Set();
   let add = 0, del = 0, failed = 0;
@@ -650,7 +659,8 @@ function chatGroupSummary(tools, sess) {
     const k = CHAT_TOOL_KIND[b.name] || "other", i = b.input || {};
     if (k === "edit") {
       edited.add(i.file_path || i.notebook_path || b.id);
-      if (b.name === "Edit") { add += chatLineCount(i.new_string); del += chatLineCount(i.old_string); }
+      if (b.name === "Edit" && typeof i.unified_diff === "string") { const c = chatDiffCount(i.unified_diff); add += c.add; del += c.del; }
+      else if (b.name === "Edit") { add += chatLineCount(i.new_string); del += chatLineCount(i.old_string); }
       else if (b.name === "Write") add += chatLineCount(i.content);
       else if (b.name === "MultiEdit" && Array.isArray(i.edits)) for (const e of i.edits) { add += chatLineCount(e && e.new_string); del += chatLineCount(e && e.old_string); }
     } else counts.set(k, (counts.get(k) || 0) + 1);
@@ -948,7 +958,7 @@ function chatMarkdown(text) {
   try { return typeof mdRender === "function" ? mdRender(text) : esc(text); } catch { return esc(text); }
 }
 
-const CHAT_PATH_TOOLS = new Set(["Edit", "Write", "Read", "MultiEdit", "NotebookEdit"]);
+const CHAT_PATH_TOOLS = new Set(["Edit", "Write", "Read", "MultiEdit", "NotebookEdit", "Delete"]);
 function chatRelPath(p, sess) {
   if (typeof p !== "string") return "";
   const cwd = sess && sess.cwd ? sess.cwd.replace(/\/+$/, "") + "/" : null;
@@ -982,7 +992,13 @@ function chatToolHtml(m, b, it, sess) {
   if (b.result) { status = b.result.isError ? "✗" : "✓"; cls = b.result.isError ? "err" : "ok"; }
   else { status = ""; cls = "pending"; } // glyph from CSS: "…" while the pane works (.chat-working), "–" otherwise
   let body = "";
-  if (b.name === "Edit" && b.input && typeof b.input.old_string === "string") {
+  if (b.name === "Edit" && b.input && typeof b.input.unified_diff === "string") {
+    const cls = (l) => (l[0] === "+" ? "ci-l-add" : l[0] === "-" ? "ci-l-del" : l.startsWith("@@") ? "ci-dim" : "");
+    if (b.input.move_path) body += `<div class="ci-dim">moved to ${esc(b.input.move_path)}</div>`;
+    body += `<pre class="ci-diff">${b.input.unified_diff.replace(/\n$/, "").split("\n").map((l) => (cls(l) ? `<span class="${cls(l)}">${esc(l)}</span>` : esc(l))).join("\n")}</pre>`;
+  } else if (b.name === "Delete") {
+    body += `<div class="ci-dim">file deleted</div>`;
+  } else if (b.name === "Edit" && b.input && typeof b.input.old_string === "string") {
     body += `<pre class="ci-diff">${String(b.input.old_string).split("\n").map((l) => `<span class="ci-l-del">− ${esc(l)}</span>`).join("\n")}\n${String(b.input.new_string || "").split("\n").map((l) => `<span class="ci-l-add">+ ${esc(l)}</span>`).join("\n")}</pre>`;
   } else if (b.name === "Write" && b.input && typeof b.input.content === "string") {
     body += `<pre class="ci-pre">${esc(b.input.content)}</pre>`;
@@ -1262,6 +1278,10 @@ function chatComposer(el, m, sessionId, { list }) {
   const deviceId = chatDeviceId();
   const api = (path) => `/api/sessions/${encodeURIComponent(sessionId)}${path}`;
   const sess = () => (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
+  const prog = () => ({ pi: "Pi", codex: "codex", cursor: "cursor-agent" }[sess()?.backend] || "claude");
+  // A row whose arrival the conversation cannot show: no transcript, or a codex
+  // slash command / `!cmd` (codex records neither as a prompt).
+  const terminalOnly = (row) => m.readable === false || !m.conversationId || (sess()?.backend === "codex" && /^[/!]/.test(row.text));
 
   // ── draft ──
   let local = chatLocalDraft(sessionId); // { text, revision, conversationId, synced, at }
@@ -1452,7 +1472,7 @@ function chatComposer(el, m, sessionId, { list }) {
       case "pending": case "sending": return "Sending…";
       case "queued": return row.stale ? "Written for an earlier conversation — held" : row.idleOnly ? (row.text.startsWith("!") ? "Runs once claude is at its prompt" : /^\/(model|effort)\b/.test(row.text) ? "Switches once claude is at its prompt" : row.text.startsWith("/") ? "Runs once claude is at its prompt" : "Sends once claude is at its prompt") : "Send after this turn";
       case "handed":
-        if (m.readable === false || !m.conversationId) return "Handed to the terminal"; // no transcript to see it recorded in
+        if (terminalOnly(row)) return "Handed to the terminal"; // no transcript to see it recorded in
         // Pasted while claude was working: claude takes it with its next step and
         // records it as a prompt then (staging 2026-11-08: the bubble came at the
         // end of a 25-s tool call), so the wait is as long as the turn — the
@@ -1460,12 +1480,12 @@ function chatComposer(el, m, sessionId, { list }) {
         let late = Date.now() - Date.parse(row.handedAt || row.at || 0) > CHAT_HANDED_WARN_MS;
         if (row.handedWhile === "working") {
           if (!m.handedIdleAt) m.handedIdleAt = new Map();
-          if (sess()?.state === "working") { m.handedIdleAt.delete(row.id); return "Delivered mid-turn · claude reads it with its next step"; }
+          if (sess()?.state === "working") { m.handedIdleAt.delete(row.id); return `Delivered mid-turn · ${prog()} reads it with its next step`; }
           if (!m.handedIdleAt.has(row.id)) m.handedIdleAt.set(row.id, Date.now());
           late = Date.now() - m.handedIdleAt.get(row.id) > CHAT_HANDED_WARN_MS;
-          return late ? "Delivered mid-turn, not in the conversation — Primary shows what claude did with it" : "Delivered mid-turn · waiting for claude…";
+          return late ? `Delivered mid-turn, not in the conversation — Primary shows what ${prog()} did with it` : `Delivered mid-turn · waiting for ${prog()}…`;
         }
-        return late ? "Handed to claude, not in the conversation yet" : "Sent · waiting for claude…";
+        return late ? `Handed to ${prog()}, not in the conversation yet` : `Sent · waiting for ${prog()}…`;
       case "failed": return `Not delivered — ${row.error || "refused"}`;
       case "uncertain": return `Not sure this was sent — ${row.error || "the server did not answer"}`;
       default: return row.state;
@@ -1657,11 +1677,11 @@ function chatComposer(el, m, sessionId, { list }) {
     // paste that got lost stays as a row that never goes, which is the truth;
     // the label says so once the turn is over.
     for (const row of m.outbox.values()) if (row.state === "handed" && chatObserved(m, row)) remove(row, true);
-    // No conversation to see it in (codex, a cursor agent without a transcript):
-    // the paste reached the terminal, which is all there is to know — the row
+    // No conversation to see it in (terminalOnly: no transcript yet, or a codex
+    // slash command): the paste reached the terminal, which is all there is to know — the row
     // says so for a few seconds and goes.
-    if (m.readable === false || !m.conversationId) {
-      for (const row of m.outbox.values()) if (row.state === "handed" && Date.now() - Date.parse(row.handedAt || row.at || 0) > CHAT_HANDED_TERMINAL_MS) remove(row, true);
+    for (const row of m.outbox.values()) {
+      if (terminalOnly(row) && row.state === "handed" && Date.now() - Date.parse(row.handedAt || row.at || 0) > CHAT_HANDED_TERMINAL_MS) remove(row, true);
     }
     drawOutbox(); drawBar();
     if (local && !local.synced && !inflight && !timer && !conflict && Date.now() - lastTry > CHAT_DRAFT_RETRY_MS) sync();
@@ -1687,6 +1707,8 @@ function chatComposer(el, m, sessionId, { list }) {
   const barBlock = () => {
     const st = sess()?.state;
     if (piCtl()) return piCtl().connected ? "" : "Hadron's Pi extension is not connected — switch in Pi's terminal (/model, Shift+Tab)";
+    // codex's model and reasoning effort come from its rollout; switching is codex's own /model in its terminal.
+    if (sess()?.backend === "codex") return "Switch codex's model and reasoning effort in its terminal (/model)";
     if (!m.conversationId) return "No claude conversation in this agent";
     if (st === "working") return "Claude is working — switch once the turn is over";
     // claude refusing a turn at its empty prompt (the server's SWITCH_BLOCKS) —
@@ -1736,6 +1758,8 @@ function chatComposer(el, m, sessionId, { list }) {
         rows = (pc.levels || []).map((e) => `<div class="chat-menu-row${pc.thinking === e ? " chat-menu-cur" : ""}" data-v="${esc(e)}">${chatCap(e)}</div>`).join("")
           + `<div class="chat-menu-note">Pi's thinking level for this session (clamped to what the model supports).</div>`;
       }
+    } else if (sess()?.backend === "codex") {
+      rows = ""; // the reason line says where to switch
     } else if (kind === "model") {
       const cur = (m.model || "").toLowerCase(), cur1m = /1m/.test(cur);
       rows = CHAT_MODELS.map((o) => `<div class="chat-menu-row${cur.includes(o.family) && cur1m === o.long ? " chat-menu-cur" : ""}" data-v="${esc(o.alias)}">${esc(o.label)}</div>`).join("")

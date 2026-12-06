@@ -173,9 +173,18 @@ export function resolveCodex(env = process.env) {
 
 // ── Rollout store ───────────────────────────────────────────────────────────
 // A rollout is written from the first turn on; its first line is session_meta
-// {id, cwd, originator, source, …}. Only an interactive session counts
-// (source "cli"): `codex exec` runs (reviews another agent starts in the same
-// folder), IDE sessions and sub-agent threads are never this agent's.
+// {id, cwd, originator, source, …}. Only an interactive session counts: the
+// TUI's (originator "codex-tui", source a string — "cli" when started from the
+// command line, "vscode" when opened from 0.174's Agent Command Center home
+// screen), or source "cli" from a writer without an originator. `codex exec`
+// runs (source "exec", originator "codex_exec" — reviews another agent starts
+// in the same folder) and sub-agent threads (source {subagent: …}) are never
+// this agent's, nor is any other source (allowlisted, not open-ended).
+export function interactiveRollout(p) {
+  if (!p || typeof p.source !== "string") return false;
+  if (p.source === "cli") return true;
+  return p.originator === "codex-tui" && p.source === "vscode";
+}
 const ROLLOUT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ROLLOUT_NAME_RE = /^rollout-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/;
 const HEAD_BYTES = 256 << 10;
@@ -215,7 +224,7 @@ function rolloutFiles(root) {
 // id or cwd, not an interactive session).
 // session_meta never changes once written, so what it says is cached per file
 // (a torn first line is not cached — asked again next time).
-const headCache = new Map();   // file → {id, cwd, source} | false
+const headCache = new Map();   // file → {id, cwd, source, originator} | false
 const HEAD_CACHE_MAX = 4096;
 function sessionMeta(file) {
   if (headCache.has(file)) return headCache.get(file);
@@ -226,7 +235,7 @@ function sessionMeta(file) {
   let rec = null;
   try { rec = JSON.parse(nl >= 0 ? head.slice(0, nl) : head); } catch {}
   const p = rec?.type === "session_meta" ? rec.payload : null;
-  const v = p && typeof p.id === "string" ? { id: p.id, cwd: typeof p.cwd === "string" ? p.cwd : null, source: p.source } : false;
+  const v = p && typeof p.id === "string" ? { id: p.id, cwd: typeof p.cwd === "string" ? p.cwd : null, source: p.source, originator: p.originator } : false;
   if (headCache.size >= HEAD_CACHE_MAX) headCache.delete(headCache.keys().next().value);
   headCache.set(file, v);
   return v;
@@ -236,7 +245,7 @@ function rolloutMeta(file, cwd, id) {
   let st;
   try { st = statSync(file); if (!st.isFile()) return null; } catch { return null; }
   const p = sessionMeta(file);
-  if (!p || p.id !== id || p.source !== "cli") return null;
+  if (!p || p.id !== id || !interactiveRollout(p)) return null;
   if (!p.cwd || !samePath(p.cwd, cwd)) return null;
   return { file, hasConversation: true, updatedAtMs: st.mtimeMs };
 }

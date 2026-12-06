@@ -815,14 +815,30 @@ npm test
 #                            only into an empty box (mid-turn included — codex takes it into the turn), never a dialog / draft /
 #                            unknown. Identity: pane command codex, or node/bun running @openai/codex/bin/codex.js found under the
 #                            pane (cursorProc, codexIsUp). Rollouts (<CODEX_HOME|~/.codex>/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl,
-#                            first line session_meta {id, cwd, source}): only source "cli" of the agent's cwd (real path) counts —
-#                            a `codex exec` review or a sub-agent thread in the same folder never does; every day dir is walked
+#                            first line session_meta {id, cwd, source, originator}): only an interactive session of the agent's cwd (real path)
+#                            counts — interactiveRollout: source "cli", or originator "codex-tui" with source "vscode" (a session
+#                            opened from codex's home screen; any other source is not allowlisted) — a `codex exec` review or a sub-agent thread
+#                            in the same folder never does; every day dir is walked
 #                            (a resumed session appends to the file under its START date), session_meta cached per file; codexStore → CursorRuntimeTracker runtime "codex": no id at launch, the
 #                            folder's newest cli rollout after a working turn → correlated, decideResume(codex) resumes it as
 #                            `<launcher argv> resume <id>`, never as cursor; 3 shell polls → clean-exit tombstone. Server side
 #                            outside the suite: /interrupt on a codex agent sends Escape under the pane lock only when a fresh read
-#                            is working with "esc to interrupt" (409 otherwise); when:idle → 400; the chat view answers
-#                            reason "codex" (not read yet — the Chat tab says so; a handed composer row goes after 4 s); handoff to/from codex is not offered)
+#                            is working with "esc to interrupt" (409 otherwise); when:idle → 400; handoff to/from codex is not offered.
+#                            Chat view (fixtures/codex/rollout-chat.jsonl, synthetic): conversation.js dialect "codex" (codexRecords) reads
+#                            the rollout's event_msg records — item_completed (0.153+) UserMessage → prompt (a local image as "[image:
+#                            path]"), AgentMessage → reply text, Reasoning summary → thinking (empty: nothing), CommandExecution → Bash
+#                            (the -lc argument; output, "exit N"; ✗ for any status but completed — declined, interrupted — or a non-zero exit), FileChange → one card per file (update = Edit
+#                            carrying the hunk-only unified_diff (+ move_path), add = Write, delete = Delete), web.search → WebSearch
+#                            (result titles), ImageView → Read, SubAgentActivity → Agent, any other extension its kind, an item type not mapped yet a card named by its type (never nothing); legacy
+#                            user_message / agent_message (0.137-0.144, never in one rollout with item_completed); task_complete → the
+#                            turn's duration (+ its error as an error reply), turn_aborted → "Aborted"; records without an id are keyed
+#                            timestamp + text hash (two replies in one millisecond both drawn); compacted → boundary + summary; turn_context → model /
+#                            effort ("none" = no effort; piSet: the tail's value stands over the head's); response_item (injected context) draws nothing;
+#                            tail-first + backfill = the forward read; the server reads a codex agent's rollout by its session id
+#                            (codexStore().file, looked up once per id; none yet = "no transcript yet"). Client: the Edit card colours
+#                            the diff, Delete says "file deleted", the bar shows codex's model/effort with the pickers off ("switch in
+#                            its terminal"), no claude /model rows; a codex `/cmd` or `!cmd` row goes after 4 s like a row with no transcript
+#                            (terminalOnly — codex records neither as a prompt), handed rows name the agent's program — M38)
 ```
 
 ### Reliability gate
@@ -1134,6 +1150,13 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            a backfill re-pairing — whichever update lands first (m.hidden: line id → hiding record, clientDup); an older copy
 #                            of the record (page crossing a poll) changes nothing; a ▷ Run row "!cmd" is seen (chatObserved) once claude
 #                            records the bash input as command "!" with that command, never by another command)
+#   + test/e2e/m38-codex-chat.js (codex chat view: a synthetic rollout (originator codex-tui, source "vscode") seeded under a
+#                            relocated CODEX_HOME for a codex agent with a manual session id → GET /conversation reads it (no session
+#                            id on the wire), the Chat tab paints the Chinese prompt, the replies and the usage-limit error turn;
+#                            Verbose: the Edit card's diff coloured + / −, Write, Delete "file deleted", a failed command ✗ + exit 2;
+#                            the bar shows "gpt-6.1-sol" / "High", pickers off with "switch … in its terminal", the menu has no
+#                            rows, the composer says "Message codex"; a codex agent whose rollout is not there yet says "waiting
+#                            for codex's first turn")
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

@@ -507,12 +507,143 @@ export function piRecords(conv, rec) {
   }
 }
 
+// codex's rollout (<CODEX_HOME>/sessions/…/rollout-*.jsonl, codex CLI 0.153+)
+// as the claude-shaped records the engine reads. The conversation is the
+// stream of event_msg `item_completed` items — what codex's own TUI draws —
+// not the response_item history (that one also carries the injected
+// instructions, environment and plugin context as user/developer messages):
+// UserMessage → a prompt (text blocks, a local image as its path), AgentMessage
+// → reply text (commentary and final answer alike), Reasoning → thinking (the
+// summary codex recorded; usually none), CommandExecution → Bash + its output
+// (exit code ≠ 0 or status failed → ✗), FileChange → Write / Edit (with the
+// unified diff) / Delete per file, Extension web.search → WebSearch, ImageView
+// → Read of the image, SubAgentActivity → Agent. task_complete is the turn's
+// duration (its error a red line), turn_context the model + effort, a
+// `compacted` record the boundary + its summary. 0.137-0.144 wrote no
+// item_completed: their user_message / agent_message events are read as
+// prompt / reply, their tool calls are not drawn.
+const CODEX_EFFORT_RE = /^(none|minimal|low|medium|high|xhigh)$/;
+// A key for records codex gives no id (legacy prompts/replies, compactions):
+// the timestamp plus a short hash of the text — two in one millisecond differ.
+const cxKey = (kind, ts, text) => `cx:${kind}:${str(ts)}:${createHash("sha1").update(String(text)).digest("hex").slice(0, 10)}`;
+const fileUrlPath = (p) => (typeof p === "string" ? p.replace(/^file:\/\//, "") : "");
+function codexCommand(cmd) {
+  if (typeof cmd === "string") return cmd;
+  if (!Array.isArray(cmd)) return "";
+  const a = cmd.map(String);
+  // ["/bin/bash", "-lc", "ls -a"] → "ls -a"
+  if (a.length === 3 && /(^|\/)(ba|z|da)?sh$/.test(a[0]) && /^-l?c$/.test(a[1])) return a[2];
+  return a.join(" ");
+}
+export function codexRecords(conv, rec) {
+  if (!rec || typeof rec !== "object") return [];
+  const p = rec.payload;
+  if (!p || typeof p !== "object") return [];
+  const ts = rec.timestamp;
+  if (rec.type === "turn_context") {
+    if (typeof p.model === "string" && p.model) { conv.model = p.model.slice(0, 100); conv.piSet.add("model"); }
+    if (typeof p.effort === "string" && CODEX_EFFORT_RE.test(p.effort)) { conv.effort = p.effort === "none" ? null : p.effort; conv.piSet.add("effort"); }
+    return [];
+  }
+  if (rec.type === "compacted") {
+    const key = cxKey("compact", ts, str(p.message));
+    return [
+      { uuid: key, timestamp: ts, type: "system", subtype: "compact_boundary", compactMetadata: {} },
+      ...(str(p.message) ? [{ uuid: `${key}:summary`, timestamp: ts, type: "user", isCompactSummary: true, message: { content: str(p.message) } }] : []),
+    ];
+  }
+  if (rec.type !== "event_msg") return [];
+  switch (p.type) {
+    case "task_complete": {
+      const turn = str(p.turn_id);
+      const out = [{ uuid: turn ? `cx:turn:${turn}` : undefined, timestamp: ts, type: "system", subtype: "turn_duration", durationMs: Number.isFinite(p.duration_ms) ? p.duration_ms : null }];
+      const em = p.error && typeof p.error === "object" ? str(p.error.message) : typeof p.error === "string" ? p.error : "";
+      if (em) out.unshift({ uuid: turn ? `cx:err:${turn}` : undefined, timestamp: ts, type: "assistant", isApiErrorMessage: true, message: { id: turn ? `cx:err:${turn}` : undefined, content: [{ type: "text", text: em }] } });
+      return out;
+    }
+    case "turn_aborted": { // Esc mid-turn: the turn ends without a task_complete
+      const turn = str(p.turn_id), key = turn ? `cx:abort:${turn}` : cxKey("abort", ts, str(p.reason));
+      return [{ uuid: key, timestamp: ts, type: "assistant", message: { id: key, content: [{ type: "text", text: "Aborted" }] } }];
+    }
+    case "user_message": // 0.137-0.144 (they wrote no item_completed — the two never meet in one rollout)
+      return typeof p.message === "string" && p.message ? [{ uuid: cxKey("u", ts, p.message), timestamp: ts, type: "user", plain: true, message: { content: p.message } }] : [];
+    case "agent_message": {
+      const key = typeof p.message === "string" && p.message ? cxKey("a", ts, p.message) : "";
+      return key ? [{ uuid: key, timestamp: ts, type: "assistant", message: { id: key, content: [{ type: "text", text: p.message }] } }] : [];
+    }
+    case "item_completed": break;
+    default: return [];
+  }
+  const it = p.item;
+  if (!it || typeof it !== "object") return [];
+  const id = str(it.id);
+  if (!id) return [];
+  const base = { uuid: id, timestamp: ts };
+  const tool = (name, input) => ({ ...base, type: "assistant", message: { id, content: [{ type: "tool_use", id, name, input }] } });
+  const result = (text, isError) => ({ uuid: `${id}:out`, timestamp: ts, type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: text, is_error: isError }] } });
+  switch (it.type) {
+    case "UserMessage": {
+      const parts = [];
+      for (const b of Array.isArray(it.content) ? it.content : []) {
+        if (b && b.type === "text" && typeof b.text === "string") parts.push(b.text);
+        else if (b && b.type === "local_image") parts.push(`[image: ${str(b.path)}]`);
+      }
+      return parts.length ? [{ ...base, type: "user", plain: true, message: { content: parts.join("\n") } }] : [];
+    }
+    case "AgentMessage": {
+      const text = (Array.isArray(it.content) ? it.content : []).filter((b) => b && typeof b.text === "string").map((b) => b.text).join("\n");
+      return text ? [{ ...base, type: "assistant", message: { id, content: [{ type: "text", text }] } }] : [];
+    }
+    case "Reasoning": {
+      const text = (Array.isArray(it.summary_text) ? it.summary_text : []).map((t) => (typeof t === "string" ? t : str(t && t.text))).filter(Boolean).join("\n\n");
+      return text ? [{ ...base, type: "assistant", message: { id, content: [{ type: "thinking", thinking: text }] } }] : [];
+    }
+    case "CommandExecution": {
+      const code = Number.isInteger(it.exit_code) ? it.exit_code : null;
+      // Anything but "completed" (failed, declined at the approval, interrupted) is ✗.
+      const failed = (typeof it.status === "string" && it.status !== "completed") || (code !== null && code !== 0);
+      const out = str(it.aggregated_output) || [str(it.stdout), str(it.stderr)].filter(Boolean).join("\n");
+      return [tool("Bash", { command: codexCommand(it.command) }), result(code !== null && code !== 0 ? `${out}${out && !out.endsWith("\n") ? "\n" : ""}exit ${code}` : out, failed)];
+    }
+    case "FileChange": {
+      const ch = it.changes && typeof it.changes === "object" ? Object.entries(it.changes) : [];
+      const failed = it.status !== "completed";
+      const outText = [str(it.stdout), str(it.stderr)].filter(Boolean).join("\n");
+      const recs = [];
+      ch.forEach(([path, c], i) => {
+        if (!c || typeof c !== "object") return;
+        const cid = i ? `${id}:${i}` : id;
+        const input = c.type === "add" ? { file_path: path, content: str(c.content) }
+          : c.type === "delete" ? { file_path: path }
+          : { file_path: path, unified_diff: str(c.unified_diff), ...(typeof c.move_path === "string" && c.move_path ? { move_path: c.move_path } : {}) };
+        const name = c.type === "add" ? "Write" : c.type === "delete" ? "Delete" : "Edit";
+        recs.push({ uuid: cid, timestamp: ts, type: "assistant", message: { id: cid, content: [{ type: "tool_use", id: cid, name, input }] } });
+        recs.push({ uuid: `${cid}:out`, timestamp: ts, type: "user", message: { content: [{ type: "tool_result", tool_use_id: cid, content: outText, is_error: failed }] } });
+      });
+      return recs;
+    }
+    case "Extension": {
+      if (it.kind === "web.search") {
+        const titles = (Array.isArray(it.results) ? it.results : []).map((r) => str(r && r.title)).filter(Boolean);
+        const q = str(it.query) || str(it.action && (it.action.url || it.action.query));
+        return [tool("WebSearch", { query: q }), result(titles.join("\n"), false)];
+      }
+      return [tool(str(it.kind).slice(0, 60) || "extension", {}), result("", false)];
+    }
+    case "ImageView": return [tool("Read", { file_path: fileUrlPath(it.path) }), result("(image)", false)];
+    case "SubAgentActivity": return [tool("Agent", { description: `${str(it.kind)} ${str(it.agent_path)}`.trim() }), result("", false)];
+    // An item type not mapped yet is a card named by its type — never nothing.
+    default: return [tool(str(it.type).slice(0, 60) || "item", {}), result("", false)];
+  }
+}
+
 export function ingestText(conv, text) {
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let rec;
     try { rec = JSON.parse(line); } catch { continue; }
     if (conv.dialect === "pi") { for (const r of piRecords(conv, rec)) ingestRecord(conv, r); }
+    else if (conv.dialect === "codex") { for (const r of codexRecords(conv, rec)) ingestRecord(conv, r); }
     else ingestRecord(conv, rec);
   }
 }
