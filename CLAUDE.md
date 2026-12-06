@@ -799,6 +799,30 @@ npm test
 #                            row "control channel is not connected", warnOnce pi-control:<id> only once a delivery still finds no poll
 #                            15 s after the first that missed it (a Pi just started, or in its backoff after a server restart, is not a
 #                            finding); no token in the log)
+#   + test-codex-state.js   (codex backend — server/codex-state.js, OpenAI's codex CLI TUI 0.174 as a fourth screen-read backend
+#                            (SCREEN_BACKENDS codex; launcher kind "codex", builtin `codex` = resolveCodex(): HADRON_CODEX never
+#                            falls back, else absolute PATH entries, ~/.local/bin, ~/.npm-global/bin, /opt/homebrew/bin,
+#                            /usr/local/bin). Screen (fixtures/codex = real captures, folder rewritten to /work/demo; codex draws on
+#                            the alternate screen, so that is no signal): the composer is the lowest ──── rule pair near the bottom
+#                            with a "› " row under the upper rule, a draft of any height (the two placeholders are empty, a draft or a typed unsent prompt
+#                            is text), footer model from the row under it; "• Working (Ns • esc to interrupt)" within 24 rows above
+#                            the box (queued "↳" previews between) → working (status = that row); "Press enter to confirm or esc to cancel" as the last row over
+#                            numbered options (one marked ›, keys "(y)/(p)/(esc)" read off the labels) → blocked "Needs input"
+#                            codexDialog approval, "enter continue · esc back" → trust; a box far above the last drawn row / a
+#                            shell screen / blank → unknown (held). Title (codexTitle): "[ ! ] Action Required" (either blink frame)
+#                            → approval — blocked over the box at rest or an unreadable screen (screenUnknown), never over a screen
+#                            that reads working; a braille spinner first → working over the box at rest only. codexPasteHold:
+#                            only into an empty box (mid-turn included — codex takes it into the turn), never a dialog / draft /
+#                            unknown. Identity: pane command codex, or node/bun running @openai/codex/bin/codex.js found under the
+#                            pane (cursorProc, codexIsUp). Rollouts (<CODEX_HOME|~/.codex>/sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl,
+#                            first line session_meta {id, cwd, source}): only source "cli" of the agent's cwd (real path) counts —
+#                            a `codex exec` review or a sub-agent thread in the same folder never does; every day dir is walked
+#                            (a resumed session appends to the file under its START date), session_meta cached per file; codexStore → CursorRuntimeTracker runtime "codex": no id at launch, the
+#                            folder's newest cli rollout after a working turn → correlated, decideResume(codex) resumes it as
+#                            `<launcher argv> resume <id>`, never as cursor; 3 shell polls → clean-exit tombstone. Server side
+#                            outside the suite: /interrupt on a codex agent sends Escape under the pane lock only when a fresh read
+#                            is working with "esc to interrupt" (409 otherwise); when:idle → 400; the chat view answers
+#                            reason "codex" (not read yet — the Chat tab says so; a handed composer row goes after 4 s); handoff to/from codex is not offered)
 ```
 
 ### Reliability gate

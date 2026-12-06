@@ -319,7 +319,7 @@ function renderChatView(el, s) {
   const drawEmpty = () => {
     const empty = list.querySelector(".chat-empty");
     if (m.items.size) { if (empty) empty.remove(); return; }
-    const text = m.reason === "no session" ? "No conversation yet — this agent is not running claude, or claude has not written its first turn." : m.reason === "no transcript yet" ? "No conversation yet — waiting for claude's first turn." : m.reason === "transcript unreadable" ? "The transcript could not be read — retrying." : m.reason === "token" ? "Sign-in needed — the server rejected the token." : m.offline ? "Could not reach the server." : "Nothing in this conversation yet.";
+    const text = m.reason === "codex" ? "The chat view does not read codex sessions yet — ⌨ Primary shows codex; messages sent from here are typed into it." : m.reason === "no session" ? "No conversation yet — this agent is not running claude, or claude has not written its first turn." : m.reason === "no transcript yet" ? "No conversation yet — waiting for claude's first turn." : m.reason === "transcript unreadable" ? "The transcript could not be read — retrying." : m.reason === "token" ? "Sign-in needed — the server rejected the token." : m.offline ? "Could not reach the server." : "Nothing in this conversation yet.";
     if (empty) empty.textContent = text; else list.insertAdjacentHTML("beforeend", `<div class="chat-empty">${esc(text)}</div>`);
   };
 
@@ -1050,6 +1050,7 @@ function chatDecorateCode(root) {
 // records the turn (the user bubble appears) — or say honestly that it has
 // not. An uncertain send (no answer from the server) is never resent on its own.
 const CHAT_DRAFT_DEBOUNCE_MS = 500, CHAT_DRAFT_MAX_WAIT_MS = 3000, CHAT_DRAFT_RETRY_MS = 5000;
+const CHAT_HANDED_TERMINAL_MS = 4000; // handed with no conversation to watch → the row goes after this
 const CHAT_HANDED_WARN_MS = 20000; // handed, no user turn seen for this long → "Handed to claude, not in the conversation yet"
 const CHAT_OUTBOX_GONE_MS = 10000; // a row removed here is ignored on the (3-s old) sessions list for this long
 let chatActiveComposer = null;
@@ -1614,7 +1615,7 @@ function chatComposer(el, m, sessionId, { list }) {
     // A slash command (/rc, /compact …) pasted mid-turn would be queued by
     // claude as prompt TEXT: it waits for the prompt, like the bar's /model.
     const s = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
-    const command = CHAT_SLASH_RE.test(text) && !(s && (s.backend === "cursor" || s.backend === "pi"));
+    const command = CHAT_SLASH_RE.test(text) && !(s && ["cursor", "pi", "codex"].includes(s.backend));
     const row = { id: chatRequestId(), text, state: "pending", at: new Date().toISOString(), server: false, ...(command ? { idleOnly: true } : {}) };
     m.outbox.set(row.id, row);
     post(row);
@@ -1656,6 +1657,12 @@ function chatComposer(el, m, sessionId, { list }) {
     // paste that got lost stays as a row that never goes, which is the truth;
     // the label says so once the turn is over.
     for (const row of m.outbox.values()) if (row.state === "handed" && chatObserved(m, row)) remove(row, true);
+    // No conversation to see it in (codex, a cursor agent without a transcript):
+    // the paste reached the terminal, which is all there is to know — the row
+    // says so for a few seconds and goes.
+    if (m.readable === false || !m.conversationId) {
+      for (const row of m.outbox.values()) if (row.state === "handed" && Date.now() - Date.parse(row.handedAt || row.at || 0) > CHAT_HANDED_TERMINAL_MS) remove(row, true);
+    }
     drawOutbox(); drawBar();
     if (local && !local.synced && !inflight && !timer && !conflict && Date.now() - lastTry > CHAT_DRAFT_RETRY_MS) sync();
   };
@@ -1763,7 +1770,7 @@ function chatComposer(el, m, sessionId, { list }) {
   const drawBar = () => {
     if (!el.isConnected) return;
     const s = sess(), why = barBlock();
-    const ph = `Message ${s?.backend === "pi" ? "Pi" : "claude"} — ↵ to send, ⇧↵ for a new line`;
+    const ph = `Message ${{ pi: "Pi", codex: "codex", cursor: "cursor-agent" }[s?.backend] || "claude"} — ↵ to send, ⇧↵ for a new line`;
     if (ta.placeholder !== ph) ta.placeholder = ph;
     const pc = piCtl();
     if (pc) {
@@ -1798,7 +1805,8 @@ function chatComposer(el, m, sessionId, { list }) {
       ring.title = typeof contextLine === "function" ? contextLine(s) : `context ${Math.round(pct)}% used`;
     } else { ring.hidden = true; ring.innerHTML = ""; }
     // Pi stops through Hadron's extension; without it, Escape in its terminal.
-    const working = s && s.state === "working" && (s.backend === "pi" ? !!s.piControl?.connected : !!m.conversationId);
+    // codex: Escape, sent by the server only while its screen says "esc to interrupt".
+    const working = s && s.state === "working" && (s.backend === "pi" ? !!s.piControl?.connected : s.backend === "codex" || !!m.conversationId);
     if (!working) stopping = 0;
     stopBtn.hidden = !working;
     stopBtn.disabled = !!stopping && Date.now() - stopping < 3000;

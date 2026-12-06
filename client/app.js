@@ -2219,6 +2219,7 @@ function showAddPopover(e, group) {
         <button type="button" data-backend="claude" role="radio">Claude</button>
         <button type="button" data-backend="cursor" role="radio">Cursor</button>
         <button type="button" data-backend="pi" role="radio">Pi</button>
+        <button type="button" data-backend="codex" role="radio">Codex</button>
       </div>
       <div class="add-pop-hint">Enter to create · Esc to cancel</div>
     `;
@@ -2234,7 +2235,7 @@ function showAddPopover(e, group) {
     // (the CLI launched for them; the record carries the backend — its own
     // screen reader). The choice is remembered per browser.
     let backend = "claude";
-    try { const b = localStorage.getItem("hadron-new-agent-backend"); if (b === "cursor" || b === "pi") backend = b; } catch {}
+    try { const b = localStorage.getItem("hadron-new-agent-backend"); if (b === "cursor" || b === "pi" || b === "codex") backend = b; } catch {}
     const paintBackend = () => pop.querySelectorAll("[data-backend]").forEach((b) => {
       b.classList.toggle("on", b.dataset.backend === backend);
       b.setAttribute("aria-checked", String(b.dataset.backend === backend));
@@ -2388,7 +2389,7 @@ async function createAgent(name, group, backend = "claude") {
     const res = await fetch("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(backend === "cursor" || backend === "pi" ? { name, group, launchCommand: backend, autostart: true } : { name, group }),
+      body: JSON.stringify(["cursor", "pi", "codex"].includes(backend) ? { name, group, launchCommand: backend, autostart: true } : { name, group }),
     });
     if (!res.ok) {
       const err = await res.json();
@@ -2549,7 +2550,7 @@ const togglePark = (sessionId) => toggleFlag(sessionId, "parked");
 // CLI and parks this one. Offered for claude and cursor agents only (not Pi yet); refused
 // mid-turn (the reason is on the item).
 function handoffMenuItem(s) {
-  const to = s.backend === "pi" ? null : s.backend === "cursor" ? "claude" : ["shell", "codex"].includes(s.launchCommand) ? null : "cursor";
+  const to = s.backend === "pi" || s.backend === "codex" ? null : s.backend === "cursor" ? "claude" : ["shell", "codex"].includes(s.launchCommand) ? null : "cursor";
   if (!to) return "";
   const label = to === "cursor" ? "Continue in Cursor" : "Continue in Claude";
   const busy = s.state === "working";

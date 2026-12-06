@@ -24,6 +24,7 @@ import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, 
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
 import { parseDialog } from "./dialog.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
+import { detectCodexState, codexPasteHold, codexIsUp, codexStore, resolveCodex } from "./codex-state.js";
 import { detectPiState, piPasteHold, resolvePi, piStore, piIsUp, PI_LAUNCH_FLAGS, PI_EXTENSION, verifyPiClaim, validatePiEvent, nextPiEvent, piSessionSwitch } from "./pi.js";
 import { createPiControl, validatePiPoll, validatePiCommand, piTypedOnly, PI_THINKING_LEVELS, PI_CONTROL_GAP_MS } from "./pi-control.js";
 import { createTmuxHealth, sendNtfy, readNtfyTopic } from "./tmux-health.js";
@@ -386,11 +387,15 @@ const CURSOR_AGENT_PATH = resolveCursorAgent();
 // cursor: `backend: "pi"` on the record, launched and resumed with a
 // Hadron-chosen --session-id.
 const PI_PATH = resolvePi();
+// `kind: "codex"` is OpenAI's codex CLI (codex-state.js) — screen-read too:
+// `backend: "codex"`. codex takes no session id at launch: its rollout is found
+// in the folder once it records a turn, and resumed with `codex resume <id>`.
+const CODEX_PATH = resolveCodex();
 const BUILTIN_LAUNCHERS = {
   claude: { argv: ["claude"], kind: "claude" },
   cursor: { argv: [CURSOR_AGENT_PATH || "cursor-agent"], kind: "cursor" },
   pi: { argv: [PI_PATH || "pi"], kind: "pi" },
-  codex: { argv: ["codex"] },
+  codex: { argv: [CODEX_PATH || "codex"], kind: "codex" },
   shell: null,
 };
 
@@ -402,7 +407,7 @@ function getLaunchers() {
       if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/.test(name)) continue;
       if (!def || !Array.isArray(def.argv) || def.argv.length === 0) continue;
       if (!def.argv.every((a) => typeof a === "string" && a.length > 0)) continue;
-      table[name] = { argv: def.argv, kind: ["claude", "cursor", "pi"].includes(def.kind) ? def.kind : undefined };
+      table[name] = { argv: def.argv, kind: ["claude", "cursor", "pi", "codex"].includes(def.kind) ? def.kind : undefined };
     }
   } catch {}
   return table;
@@ -517,7 +522,7 @@ async function cursorAutostartTask(id, tmuxName, task, backend = "cursor") {
     });
     if (sent) { monitors.get(id)?.wake(); return; }
   }
-  warnOnce(`cursor-autostart:${id}`, `[autostart] ${id}: ${backend === "pi" ? "Pi" : "cursor-agent"} ${booted ? "never showed an empty input box" : "did not start"} within ${Math.round(CURSOR_AUTOSTART_WAIT_MS / 1000)} s — the task was not typed; send it from the chat or the terminal`);
+  warnOnce(`cursor-autostart:${id}`, `[autostart] ${id}: ${backend === "pi" ? "Pi" : backend === "codex" ? "codex" : "cursor-agent"} ${booted ? "never showed an empty input box" : "did not start"} within ${Math.round(CURSOR_AUTOSTART_WAIT_MS / 1000)} s — the task was not typed; send it from the chat or the terminal`);
 }
 
 // Stamp Hadron's own port + token onto a freshly created tmux session so the
@@ -765,7 +770,7 @@ const DOCTOR_SIM_GENERATION = `doctor-sim-reboot-${randomUUID()}`;
 // anything else collapses to the literal "invalid" (which also keeps such a
 // checkpoint out of the "green" verdict — "invalid" is below every resume policy).
 const CONFIDENCE_VALUES = new Set(["authoritative", "correlated", "ambiguous", "manual", "registry", "hook"]);
-const RUNTIME_VALUES = new Set(["claude", "cursor", "pi", "shell"]);
+const RUNTIME_VALUES = new Set(["claude", "cursor", "pi", "codex", "shell"]);
 const RESTORE_STATES = new Set(["started", "ready", "failed"]);
 const allowlist = (set) => (v) => (v == null || v === "" ? null : set.has(v) ? v : "invalid");
 const safeConfidence = allowlist(CONFIDENCE_VALUES);
@@ -819,6 +824,7 @@ function resolveClaudeInPath(pathStr) {
 // cannot see it — the pane runs node with no cursor-agent / pi under it, or the
 // program shows a screen the reader does not know (state held meanwhile).
 function screenBackendNames(session) {
+  if (session.backend === "codex") return { label: "codex agent", program: "codex", runtime: "codex", chat: "session", path: CODEX_PATH, builtin: "codex", resume: "`codex resume` would find nothing" };
   return session.backend === "pi"
     ? { label: "Pi agent", program: "pi", runtime: "pi", chat: "session", path: PI_PATH, builtin: "pi", resume: "`pi --session-id` would start an empty session" }
     : { label: "cursor agent", program: "cursor-agent", runtime: "cursor", chat: "chat", path: CURSOR_AGENT_PATH, builtin: "cursor", resume: null };
@@ -863,7 +869,7 @@ function classifyCursorHealth(session, now) {
   const store = screenStoreFor(session);
   if (session.cwd && UUID_RE.test(String(rt.sessionId)) && !store.meta(session.cwd, rt.sessionId)) {
     const pinned = PINNED_CONFIDENCE.has(rt.confidence);
-    if (pinned && !rt.transcriptSeen) return { level: "yellow", message: `${n.label} — ${n.chat} id known (${safeConfidence(rt.confidence)}), not resumable yet — ${n.program} has not created the ${n.chat} under ${store.where(session.cwd)} (${session.backend === "pi" ? "nothing sent yet, or the pane sets PI_CODING_AGENT_DIR differently?" : "folder trust or sign-in pending?"})` };
+    if (pinned && !rt.transcriptSeen) return { level: "yellow", message: `${n.label} — ${n.chat} id known (${safeConfidence(rt.confidence)}), not resumable yet — ${n.program} has not created the ${n.chat} under ${store.where(session.cwd)} (${session.backend === "pi" ? "nothing sent yet, or the pane sets PI_CODING_AGENT_DIR differently?" : session.backend === "codex" ? "nothing sent yet, or the pane sets CODEX_HOME differently?" : "folder trust or sign-in pending?"})` };
     return { level: "red", message: `${n.label} — checkpoint ${n.chat} missing under ${store.where(session.cwd)} — ${n.resume || `\`cursor-agent --resume\` ${store.dialect === "grok" ? "would refuse it" : "would start an empty chat"}`}` };
   }
   return { level: "green", message: `${n.label} — resumes as ${safeConfidence(rt.confidence) || "ambiguous"}` };
@@ -1252,7 +1258,8 @@ const CONVERSATION_CACHE_MAX = 8; // conversations held at once (each up to MAX_
 const conversationCaches = new Map(); // agent id → { file, conv, usedAt }
 function conversationFor(s) {
   const sid = s.runtime?.sessionId;
-  if (s.archived || !s.cwd || typeof sid !== "string" || !UUID_RE.test(sid)) { conversationCaches.delete(s.id); return null; }
+  // codex's rollouts are not read yet (and a codex id names no claude transcript).
+  if (s.archived || !s.cwd || s.backend === "codex" || typeof sid !== "string" || !UUID_RE.test(sid)) { conversationCaches.delete(s.id); return null; }
   // A Pi agent's conversation is Pi's own session file (found once per session
   // id: the lookup reads the session folder), read through the Pi dialect.
   const pi = s.backend === "pi";
@@ -1305,7 +1312,7 @@ app.get("/api/sessions/:id/conversation", (req, res) => {
   if (Number.isNaN(after) || Number.isNaN(before)) return res.status(400).json({ error: "after/before must be non-negative integers" });
   if (limit !== undefined && !(limit >= 1 && limit <= PAGE_MAX)) return res.status(400).json({ error: `limit must be 1-${PAGE_MAX}` });
   const r = conversationFor(s);
-  if (!r) return res.json({ conversationId: null, reason: "no session", items: [] });
+  if (!r) return res.json({ conversationId: null, reason: s.backend === "codex" ? "codex" : "no session", items: [] });
   // No picture to serve: an empty-state answer (no rev, no generation — the client keeps polling the tail).
   if (r.missing) return res.json({ conversationId: r.conversationId, reason: "no transcript yet", items: [] });
   if (!r.readable && r.conv.items.length === 0) return res.json({ conversationId: r.conversationId, reason: "transcript unreadable", items: [] });
@@ -1591,7 +1598,7 @@ app.post("/api/sessions/:id/adopt", (req, res) => {
   const session = sessions.get(id);
   if (!session || session.archived) return res.status(404).json({ error: "agent not found" });
   // A cursor agent's chat id is Hadron's own (--resume at launch); adopt verifies claude transcripts.
-  if (isScreenBackend(session.backend)) return res.status(409).json({ error: `adopt takes a claude session id — a ${session.backend === "pi" ? "Pi agent's session" : "cursor agent's chat"} is the one Hadron launched it with` });
+  if (isScreenBackend(session.backend)) return res.status(409).json({ error: `adopt takes a claude session id — ${session.backend === "codex" ? "a codex agent's session is taken from its folder" : `a ${session.backend === "pi" ? "Pi agent's session" : "cursor agent's chat"} is the one Hadron launched it with`}` });
   const body = req.body || {};
   const v = verifyAdoption(session, body.sessionId, { force: body.force === true });
   if (!v.ok) return res.status(v.status).json({ error: v.error });
@@ -2128,6 +2135,7 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
   const s = sessions.get(id);
   if (!s) return res.status(404).json({ error: "session not found" });
   if (s.backend === "cursor") return res.status(409).json({ error: "stop is not supported for cursor agents yet — press Ctrl+C once in the terminal" });
+  if (s.backend === "codex") return interruptCodex(s, res);
   if (s.backend === "pi") {
     // Pi stops through its own extension (ctx.abort) — no keystroke that a
     // dialog could take as its answer. Without the channel: the terminal.
@@ -2166,6 +2174,34 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+// codex's ■: one Escape, which codex takes as "interrupt" while its status row
+// says "esc to interrupt". Judged on a fresh read under the pane lock — an
+// approval already up would take the Escape as its cancel — so only a screen
+// that reads working gets it; anything else is a 409 carrying the state.
+async function interruptCodex(s, res) {
+  const id = s.id;
+  const tmuxName = tmuxSessionName(id);
+  try {
+    const refused = await withPaneLock(id, async () => {
+      const sh = paneShellCheck(tmuxName)();
+      if (sh) return { status: 409, body: { error: `the pane is a ${sh} prompt — nothing to stop`, shell: sh } };
+      let snap;
+      try { ({ snap } = await readCursorPane(tmuxName, "codex")); }
+      catch (e) { return { status: 503, body: { error: `the pane could not be read (${e.message}) — nothing sent` } }; }
+      if (snap.state === "blocked") return { status: 409, body: { error: "codex is asking something — answer or cancel it instead", state: "blocked" } };
+      if (snap.state !== "working" || !/esc to interrupt/i.test(snap.status || "")) return { status: 409, body: { error: `nothing to stop — codex is ${snap.state === "working" ? "busy without a stoppable turn" : snap.state || "at its prompt"}`, state: s.state || null } };
+      await tmuxAsync(["send-keys", "-t", tmuxName, "Escape"]);
+      return null;
+    });
+    if (refused) return res.status(refused.status).json(refused.body);
+    monitors.get(id)?.wake();
+    ackByInput(id);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+}
 
 // Switch a Pi agent's model or thinking level through Hadron's extension
 // (pi.setModel / pi.setThinkingLevel): {model: {provider, id}} or {thinking:
@@ -2318,7 +2354,7 @@ app.post("/api/sessions/:id/message", async (req, res) => {
     const v = validateOutboxEntry({ text, requestId, deviceId, idleOnly: when === "idle" });
     if (v.error) return res.status(400).json({ error: v.error });
     const s = sessions.get(id);
-    if (when === "idle" && isScreenBackend(s.backend)) return res.status(400).json({ error: `model and effort switches are claude-only — ${s.backend === "pi" ? "Pi agents" : "cursor agents"} take /model in their terminal` });
+    if (when === "idle" && isScreenBackend(s.backend)) return res.status(400).json({ error: `model and effort switches are claude-only — ${s.backend === "pi" ? "Pi agents" : s.backend === "codex" ? "codex agents" : "cursor agents"} take /model in their terminal` });
     // The live list is mutated in place (entries are shared with in-flight
     // deliveries) — it was validated at boot; only new entries are added here.
     if (!Array.isArray(s.outbox)) s.outbox = [];
@@ -2668,7 +2704,7 @@ app.post("/api/sessions/:id/outbox/:entryId/send", async (req, res) => {
   if (outboxEntryStale(entry, currentConversationId(s))) return res.status(409).json({ error: "this message was written for an earlier conversation — take it back into the composer first", entry: { ...entry, stale: true } });
   entry.state = "sending";
   const done = await withPaneLock(id, () => deliverOutboxEntry(s, entry));
-  if (done.state === "queued") { delete done.saveError; return res.status(202).json({ ok: true, queued: true, entry: done, error: s.backend === "cursor" ? "cursor-agent's screen is not its empty input box (an approval, a draft, or a screen Hadron cannot read) — it is still queued" : s.backend === "pi" ? "Pi's screen is not its empty input box (a dialog, a draft, or a screen Hadron cannot read) — it is still queued" : "a model/effort switch goes only at claude's prompt — it is still queued" }); }
+  if (done.state === "queued") { delete done.saveError; return res.status(202).json({ ok: true, queued: true, entry: done, error: s.backend === "cursor" ? "cursor-agent's screen is not its empty input box (an approval, a draft, or a screen Hadron cannot read) — it is still queued" : s.backend === "pi" ? "Pi's screen is not its empty input box (a dialog, a draft, or a screen Hadron cannot read) — it is still queued" : s.backend === "codex" ? "codex's screen is not its empty input box (an approval, a draft, or a screen Hadron cannot read) — it is still queued" : "a model/effort switch goes only at claude's prompt — it is still queued" }); }
   if (done.state !== "handed") return res.status(409).json({ error: done.error, entry: done });
   res.json({ ok: true, entry: done });
 });
@@ -2707,7 +2743,7 @@ async function readCursorPane(tmuxName, backend = "cursor") {
     tmuxAsync(["display-message", "-p", "-t", tmuxName, "#{pane_title}"], { timeout: 2000 }).then((t) => t.replace(/\n$/, ""), () => undefined),
   ]);
   const lines = out.split("\n");
-  return { lines, snap: detectCursorState(lines, { title }) };
+  return { lines, snap: (backend === "codex" ? detectCodexState : detectCursorState)(lines, { title }) };
 }
 // cursor-agent: the screen right before Enter. An approval box that came up
 // between the paste and the Enter would take the Enter as "Run (once)".
@@ -2718,7 +2754,7 @@ async function cursorEnterHold(tmuxName, backend = "cursor") {
   return snap.state === "blocked" || snap.state === "unknown" ? screenPasteHold(snap, backend) : null;
 }
 // The paste guard of a screen-read backend (null = safe to paste).
-const screenPasteHold = (snap, backend) => (backend === "pi" ? piPasteHold(snap) : cursorPasteHold(snap));
+const screenPasteHold = (snap, backend) => (backend === "pi" ? piPasteHold(snap) : backend === "codex" ? codexPasteHold(snap) : cursorPasteHold(snap));
 
 async function deliverToPane(tmuxName, text, enter = true, guard = null, beforeEnter = null) {
   const dir = mkdtempSync(join(tmpdir(), "hadron-msg-"));
@@ -2788,7 +2824,7 @@ function annotationAgent(req, res) {
 async function dispatchReviewTrigger(id) {
   // /hadron-review is a claude skill, and an Enter typed blind into cursor-agent
   // could answer its approval box: the comments stay saved, nothing is typed.
-  if (isScreenBackend(sessions.get(id)?.backend)) throw new Error(`${sessions.get(id).backend === "pi" ? "Pi" : "cursor"} agents have no /hadron-review — the comments are saved; tell the agent to read them`);
+  if (isScreenBackend(sessions.get(id)?.backend)) throw new Error(`${{ pi: "Pi", codex: "codex" }[sessions.get(id).backend] || "cursor"} agents have no /hadron-review — the comments are saved; tell the agent to read them`);
   const tmuxName = tmuxSessionName(id);
   await tmuxAsync(["send-keys", "-t", tmuxName, "-l", "--", "/hadron-review"]);
   await tmuxAsync(["send-keys", "-t", tmuxName, "Enter"]);
@@ -4019,7 +4055,12 @@ function piLauncherArgv(session) {
   const own = getLaunchers()[session.launchCommand];
   return own?.kind === "pi" ? own.argv : getLaunchers().pi.argv;
 }
-const screenStoreFor = (session) => (session.backend === "pi" ? piStore() : cursorStoreFor(session));
+const screenStoreFor = (session) => (session.backend === "pi" ? piStore() : session.backend === "codex" ? codexStore() : cursorStoreFor(session));
+// A codex agent's launcher argv (its own codex-kind launcher, else the builtin).
+function codexLauncherArgv(session) {
+  const own = getLaunchers()[session.launchCommand];
+  return own?.kind === "codex" ? own.argv : getLaunchers().codex.argv;
+}
 
 // Another agent at work in this cwd? Any backend: a claude agent can run
 // `cursor-agent -p` from its Bash tool and write a chat into the same folder.
@@ -4034,19 +4075,20 @@ function isCursorCwdShared(sessionId) {
 // boot had to create, its resume through the agent's own cursor launcher.
 function startCursorTracking(sessionId, session, detector, created) {
   const pi = session.backend === "pi";
+  const codex = session.backend === "codex";
   const store = screenStoreFor(session);
-  const runtime = pi ? "pi" : "cursor";
-  const isUp = pi ? piIsUp : cursorIsUp;
-  const tracker = new CursorRuntimeTracker(session, { save: saveRuntimeCheckpoint, cwdShared: () => isCursorCwdShared(sessionId), chatMeta: store.meta, newestChat: store.newest, where: store.where, runtime, isUp, label: pi ? "Pi agent" : "cursor agent" });
+  const runtime = pi ? "pi" : codex ? "codex" : "cursor";
+  const isUp = pi ? piIsUp : codex ? codexIsUp : cursorIsUp;
+  const tracker = new CursorRuntimeTracker(session, { save: saveRuntimeCheckpoint, cwdShared: () => isCursorCwdShared(sessionId), chatMeta: store.meta, newestChat: store.newest, where: store.where, runtime, isUp, label: pi ? "Pi agent" : codex ? "codex agent" : "cursor agent" });
   runtimeTrackers.set(sessionId, tracker);
   detector.onCmd = (cmd) => tracker.observe(cmd);
   console.log(`Monitor started for session: ${sessionId} (${runtime})`);
   if (!created) return;
-  const argv = pi ? piLauncherArgv(session) : cursorLauncherArgv(session);
+  const argv = pi ? piLauncherArgv(session) : codex ? codexLauncherArgv(session) : cursorLauncherArgv(session);
   // Grok Build resumes inline like it was launched (launchLine); Pi resumes
   // with the flags it was launched with (--session-id opens the cwd's session).
   const launchArgv = pi ? [...argv, ...PI_LAUNCH_FLAGS, "-e", PI_EXTENSION] : store.dialect === "grok" ? [...argv, "--no-alt-screen"] : argv;
-  const cursor = { fileExists: store.exists, isUp: (cmd) => isUp(cmd, session), where: store.where, runtime, ...(pi ? { program: "Pi", resumeFlag: "--session-id" } : {}) };
+  const cursor = { fileExists: store.exists, isUp: (cmd) => isUp(cmd, session), where: store.where, runtime, ...(pi ? { program: "Pi", resumeFlag: "--session-id" } : codex ? { program: "codex", resumeFlag: "resume" } : {}) };
   // Held for the whole resume — and only when one will happen (a new agent's
   // autostart checks the same lock): a pending handoff delivery
   // (resumeHandoffDeliveries) sees the fresh pane's shell too and would type a

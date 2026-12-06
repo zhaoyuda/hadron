@@ -12,6 +12,7 @@ import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
 import { detectCursorState, grokTitleHold, grokHoldApplies, CURSOR_CMD_RE, CURSOR_ARGS_RE, cursorCmdCandidate, cursorUnderPid, psTable } from "./cursor-state.js";
 import { detectPiState, PI_CMD_RE, PI_ARGS_RE, piCmdCandidate, reconcilePiEvent } from "./pi.js";
+import { detectCodexState, CODEX_CMD_RE, CODEX_ARGS_RE, codexCmdCandidate } from "./codex-state.js";
 
 // Backends whose state is read from their own screen (not claude's): how the
 // agent process is recognised and what it is called in log lines. The pane
@@ -19,6 +20,7 @@ import { detectPiState, PI_CMD_RE, PI_ARGS_RE, piCmdCandidate, reconcilePiEvent 
 const SCREEN_BACKENDS = {
   cursor: { cmdRe: CURSOR_CMD_RE, argsRe: CURSOR_ARGS_RE, candidate: cursorCmdCandidate, label: "cursor agent", program: "cursor-agent" },
   pi: { cmdRe: PI_CMD_RE, argsRe: PI_ARGS_RE, candidate: piCmdCandidate, label: "Pi agent", program: "pi" },
+  codex: { cmdRe: CODEX_CMD_RE, argsRe: CODEX_ARGS_RE, candidate: codexCmdCandidate, label: "codex agent", program: "codex" },
 };
 export const PI_MISMATCH_POLLS = 10;
 export const isScreenBackend = (b) => Object.hasOwn(SCREEN_BACKENDS, String(b));
@@ -199,7 +201,7 @@ function unregisterDetector(d) {
 }
 export const livePollerCount = () => liveDetectors.size;
 function titlesWanted() {
-  for (const d of liveDetectors) if (d.session?.backend === "cursor") return true;
+  for (const d of liveDetectors) if (d.session?.backend === "cursor" || d.session?.backend === "codex") return true;
   return false;
 }
 
@@ -962,7 +964,7 @@ export function ackByTurn(session, persist) {
 
 // Which agent program the pane itself runs: the pane's process or one of its
 // direct children (what the operator typed at the pane's shell) — "claude",
-// "cursor" (cursor-agent, Grok Build), "pi", or null (none of them, or two
+// "cursor" (cursor-agent, Grok Build), "pi", "codex", or null (none of them, or two
 // different ones). Never deeper: a cursor-agent that claude's Bash tool runs
 // is claude's grandchild and says nothing about the pane. Pure (unit-tested).
 export const CLAUDE_ARGS_RE = /^(?:\S*\/)?claude(?:\.exe)?(?:\s|$)|^(?:\S*\/)?(?:node|bun)(?:\s+-\S+)*\s+\S*@anthropic-ai\/claude-code\/cli\.js(?:\s|$)/;
@@ -976,6 +978,7 @@ export function paneProgram(psOut, panePid) {
   for (const a of rows) {
     if (CURSOR_ARGS_RE.test(a)) found.add("cursor");
     else if (PI_ARGS_RE.test(a)) found.add("pi");
+    else if (CODEX_ARGS_RE.test(a)) found.add("codex");
     else if (CLAUDE_ARGS_RE.test(a)) found.add("claude");
   }
   return found.size === 1 ? [...found][0] : null;
@@ -1136,10 +1139,11 @@ export class StateDetector {
       this.lastCmd = cmd;
       this.wake();
     }
-    // So is a title change (read for cursor agents only): Grok's "Action
-    // required" can come up over a screen the quiet backoff is not capturing.
-    // The spinner frame is left out: it turns every tick while a dialog waits.
-    const titleKey = title === undefined || this.session.backend !== "cursor" ? undefined : title.replace(/[\u2801-\u28ff]/g, "");
+    // So is a title change (read for cursor and codex agents only): Grok's
+    // "Action required" / codex's "[ ! ] Action Required" can come up over a
+    // screen the quiet backoff is not capturing. The spinner frame and codex's
+    // blink ("[ ! ]" ↔ "[ . ]") are left out: they turn every tick while a dialog waits.
+    const titleKey = title === undefined || (this.session.backend !== "cursor" && this.session.backend !== "codex") ? undefined : title.replace(/[\u2801-\u28ff]/g, "").replace(/^\[\s*\.\s*\]/, "[ ! ]");
     if (titleKey !== undefined && titleKey !== this.lastTitle) {
       if (this.lastTitle !== undefined) this.wake();
       this.lastTitle = titleKey;
@@ -1169,11 +1173,12 @@ export class StateDetector {
     // agent the last reading stands — the meter is still on screen behind it
     // and the badge must not flip between sources every capture.
     const isPi = this.session.backend === "pi";
-    const isCursor = isPi || this.session.backend === "cursor";   // a screen-read backend
+    const isCodex = this.session.backend === "codex";
+    const isCursor = isPi || isCodex || this.session.backend === "cursor";   // a screen-read backend
     const agentUp = isCursor ? await this._cursorProcess(cmd) : AGENT_PROCESS_RE.test(cmd);
     if (this.disposed) return;
-    let snapNow = isPi ? detectPiState(rawLines, { altScreen }) : isCursor ? detectCursorState(rawLines, { altScreen, title: agentUp ? title : undefined }) : detectState(rawLines, { altScreen });
-    if (isCursor && !isPi && agentUp && title !== undefined) {
+    let snapNow = isPi ? detectPiState(rawLines, { altScreen }) : isCodex ? detectCodexState(rawLines, { title: agentUp ? title : undefined }) : isCursor ? detectCursorState(rawLines, { altScreen, title: agentUp ? title : undefined }) : detectState(rawLines, { altScreen });
+    if (isCursor && !isPi && !isCodex && agentUp && title !== undefined) {
       // A blinking "Action required" over a dialog the screen reader cannot
       // parse: the off frame is still that approval (cursor-state.js grokTitleHold).
       const h = grokTitleHold(this.grokTitleMemo, title, Date.now());
@@ -1215,7 +1220,7 @@ export class StateDetector {
   async _followBackend(cmd) {
     const c = String(cmd || "").trim();
     const cur = this.session.backend || "claude";
-    const expected = cur === "cursor" ? CURSOR_CMD_RE.test(c) : cur === "pi" ? PI_CMD_RE.test(c) : /^(claude(\.exe)?|\d+\.\d+\.\d+)$/i.test(c);
+    const expected = isScreenBackend(cur) ? SCREEN_BACKENDS[cur].cmdRe.test(c) : /^(claude(\.exe)?|\d+\.\d+\.\d+)$/i.test(c);
     if (!c || isShellCmd(c) || expected || !this.onBackendSeen) { this._follow = null; return; }
     if (!this._follow || this._follow.cmd !== c) {
       let prog;
