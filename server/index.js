@@ -1240,10 +1240,15 @@ const conversationCaches = new Map(); // agent id → { file, conv, usedAt }
 function conversationFor(s) {
   const sid = s.runtime?.sessionId;
   if (s.archived || !s.cwd || typeof sid !== "string" || !UUID_RE.test(sid)) { conversationCaches.delete(s.id); return null; }
-  const file = transcriptPath(s.cwd, sid);
+  // A Pi agent's conversation is Pi's own session file (found once per session
+  // id: the lookup reads the session folder), read through the Pi dialect.
+  const pi = s.backend === "pi";
   let c = conversationCaches.get(s.id);
+  const file = !pi ? transcriptPath(s.cwd, sid) : c && c.sid === sid && c.conv.dialect === "pi" ? c.file : piStore().file(s.cwd, sid);
+  // Pi writes the file with its first turn — until then, nothing to read.
+  if (!file) return { conv: createConversation({ dialect: "pi" }), file: null, conversationId: conversationIdFor(sid), readable: false, missing: true };
   if (!c || c.file !== file) {
-    c = { file, conv: createConversation() };
+    c = { file, sid, conv: createConversation({ dialect: pi ? "pi" : "claude" }) };
     c.conv.generation = Math.max(Date.now(), (conversationCaches.get(s.id)?.conv.generation ?? 0) + 1);
     conversationCaches.set(s.id, c);
     if (conversationCaches.size > CONVERSATION_CACHE_MAX) { // least recently used goes

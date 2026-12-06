@@ -345,7 +345,15 @@ try {
 } finally {
   await killServer();
   tmuxSafe(["kill-server"]);
-  rmSync(T, { recursive: true, force: true, maxRetries: 5 });
+  // The fixture's processes may still be writing into T for a moment after their
+  // tmux server is gone (ENOTEMPTY): retry for a while, then leave it with a note —
+  // a temp folder left behind is no test failure.
+  for (let i = 0, end = Date.now() + 5000; ; i++) {
+    try { rmSync(T, { recursive: true, force: true, maxRetries: 5 }); break; } catch (e) {
+      if (Date.now() > end) { console.warn(`  (could not remove ${T}: ${e.code})`); break; }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
 }
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

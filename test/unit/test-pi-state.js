@@ -16,6 +16,7 @@ import { tmpdir } from "os";
 import { fileURLToPath } from "url";
 import { detectPiState, piPasteHold, PI_CMD_RE, PI_ARGS_RE, piCmdCandidate, resolvePi, piCwdSlug, piSessionRoot, piSessionMeta, newestPiSession, validatePiEvent, reconcilePiEvent, piIdentity, PI_EVENT_SETTLE_MS, PI_EVENT_FILL_MS, PI_EXTENSION, verifyPiClaim, nextPiEvent, piSessionSwitch } from "../../server/pi.js";
 import { verifyHookClaim } from "../../server/checkpoint.js";
+import { createConversation, readConversation, backfillBefore, conversationWire } from "../../server/conversation.js";
 import { existsSync } from "fs";
 
 let passed = 0, failed = 0;
@@ -198,6 +199,61 @@ console.log("\n── event claims (verifyHookClaim, includeSelf) ──");
   ok(piIdentity(process.pid).alive && piIdentity(process.pid).claude === false, "this node process is alive, not pi");
   ok(piIdentity(2 ** 22 + 12345).alive === false, "a pid that does not exist → not alive");
   ok(existsSync(PI_EXTENSION) && /hadron\.ts$/.test(PI_EXTENSION), "the extension ships with the checkout");
+}
+
+// ── the chat view over Pi's session file (conversation.js dialect "pi") ──
+{
+  console.log("\n[chat: Pi session file → conversation items]");
+  const chatFx = join(here, "fixtures", "pi", "session-chat.jsonl");
+  const conv = createConversation({ dialect: "pi" });
+  ok(readConversation(chatFx, conv) === true && conv.complete, "the fixture reads whole");
+  const it = conv.items;
+  const kinds = it.map((x) => x.kind).join(",");
+  ok(kinds === "user,assistant,user,assistant,assistant,user,assistant,user,assistant,assistant,command,output,meta,compact,summary,assistant,command,output,user", `items in file order: ${kinds}`);
+  ok(it[0].text === "Reply with the single word PONG." && it[1].blocks[0].text === "PONG", "a prompt and its reply (text blocks)");
+  const call = it[3].blocks[0];
+  ok(call.type === "tool_use" && call.name === "bash" && call.input.command === "sleep 3 && touch made.txt", "a toolCall is a tool_use with its arguments as input");
+  ok(call.result && call.result.text === "(no output)" && call.result.isError === false, "… the toolResult message is paired onto it");
+  ok(it[7].text === "改一下 README 的标题", "a string user content (Chinese) is a prompt verbatim");
+  const ed = it[8];
+  ok(ed.blocks.map((b) => b.type).join() === "thinking,text,tool_use" && ed.blocks[2].input.path === "README.md", "thinking + text + toolCall in one message, in order");
+  ok(ed.blocks[2].result.isError === true && /Could not find/.test(ed.blocks[2].result.text), "… a failed tool result is an error result");
+  ok(ed.usage && ed.usage.cacheRead === 30000 && ed.usage.cacheCreate === 500 && ed.usage.input === 10, "usage mapped (input / cacheWrite / cacheRead)");
+  ok(it[9].error === true && it[9].blocks[0].text === "429 rate limited", "an error reply shows its errorMessage, marked error");
+  ok(it[10].name === "!" && it[10].args === "ls" && it[11].text.trim() === "README.md", "a bash run at Pi's prompt is ! + its output");
+  ok(it[12].text === "Injected note" && !it.some((x) => x.text === "Hidden note"), "a displayed custom message is a meta line, a hidden one nothing");
+  ok(it[13].preTokens === 50000 && it[14].text === "Earlier: changed the README title.", "a compaction is the boundary + its summary");
+  ok(it[15].blocks.length === 1 && it[15].blocks[0].text === "Aborted" && !it[15].error, "an aborted reply with nothing in it says Aborted (not an error)");
+  ok(it[16].args === "ls nope" && it[17].text === "ls: nope: No such file\nexit 2", "a failed ! command shows its exit code");
+  ok(it[18].kind === "user" && it[18].text === "<bash-input>rm x</bash-input>", "a Pi prompt that looks like claude's envelope stays a prompt");
+  ok(!it.some((x) => x.kind === "system"), "the system message (prompt + tools), usage, custom state and labels draw nothing");
+  ok(conv.model === "claude-sonnet-4-5", "the model_change pick stands over a later reply's physical model");
+  ok(conv.effort === null, "thinking level off at the end → no effort shown");
+  ok(conv.title === null, "session_info with an empty name clears the title");
+  const mid = createConversation({ dialect: "pi" });
+  const lines = readFileSync(chatFx, "utf-8").split("\n");
+  const part = join(mkdtempSync(join(tmpdir(), "pichat-")), "s.jsonl");
+  writeFileSync(part, lines.slice(0, 18).join("\n") + "\n");
+  readConversation(part, mid);
+  ok(mid.effort === "high", "thinking level high mid-session → effort high (Pi's own level)");
+  const named = createConversation({ dialect: "pi" });
+  writeFileSync(part, lines.slice(0, 25).join("\n") + "\n");
+  readConversation(part, named);
+  ok(named.title === "README work", "session_info name is the title");
+  // Tail-first read + backfill: the same picture as a forward read.
+  const shape = (c) => JSON.stringify(c.items.map((x) => [x.kind, x.text, x.name, x.args, (x.blocks || []).map((b) => [b.type, b.text, b.id, b.result?.text])]));
+  for (const tail of [600, 1500, 3000]) {
+    const t = createConversation({ dialect: "pi" });
+    do readConversation(chatFx, t, { tailBytes: tail, chunkBytes: 700 }); while (!t.complete);
+    while (t.headEnd > 0) backfillBefore(chatFx, t, Number.MAX_SAFE_INTEGER, 1000, Date.now() + 5000, { tailBytes: tail, chunkBytes: 700 });
+    ok(shape(t) === shape(conv), `tail-first (${tail} B) + backfill = the forward read`);
+    ok(t.model === conv.model && t.effort === conv.effort && t.title === conv.title, `… and the same model / effort / title (${t.model}, ${t.effort}, ${t.title})`);
+  }
+  const w = conversationWire(conv, { conversationId: "x" });
+  ok(w.items.length === it.length && w.model === "claude-sonnet-4-5", "the wire carries the items and the model");
+  const claudeConv = createConversation();
+  readConversation(chatFx, claudeConv);
+  ok(claudeConv.items.length === 0, "the same file read as claude draws nothing (the dialect decides)");
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

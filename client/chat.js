@@ -1674,6 +1674,7 @@ function chatComposer(el, m, sessionId, { list }) {
   const barBlock = () => {
     const st = sess()?.state;
     if (!m.conversationId) return "No claude conversation in this agent";
+    if (sess()?.backend === "pi") return "Pi switches model and thinking level in its terminal (/model, Shift+Tab)";
     if (st === "working") return "Claude is working — switch once the turn is over";
     // claude refusing a turn at its empty prompt (the server's SWITCH_BLOCKS) —
     // a model switch is the way out of "Model unavailable", so it is offered.
@@ -1725,6 +1726,8 @@ function chatComposer(el, m, sessionId, { list }) {
   const drawBar = () => {
     if (!el.isConnected) return;
     const s = sess(), why = barBlock();
+    const ph = `Message ${s?.backend === "pi" ? "Pi" : "claude"} — ↵ to send, ⇧↵ for a new line`;
+    if (ta.placeholder !== ph) ta.placeholder = ph;
     const mPend = pending("/model "), ePend = pending("/effort ");
     pickModel.textContent = `${mPend ? "switching…" : chatModelLabel(m.model) || "Model"} ▾`;
     pickEffort.textContent = `${ePend ? "switching…" : m.effort ? chatCap(m.effort) : "Effort"} ▾`;
@@ -1741,7 +1744,7 @@ function chatComposer(el, m, sessionId, { list }) {
       ring.innerHTML = `<svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="${r}" class="chat-ring-bg"/><circle cx="9" cy="9" r="${r}" class="chat-ring-fg" stroke-dasharray="${(len * pct / 100).toFixed(2)} ${len.toFixed(2)}" transform="rotate(-90 9 9)"/></svg>`;
       ring.title = typeof contextLine === "function" ? contextLine(s) : `context ${Math.round(pct)}% used`;
     } else { ring.hidden = true; ring.innerHTML = ""; }
-    const working = s && s.state === "working" && !!m.conversationId;
+    const working = s && s.state === "working" && !!m.conversationId && s.backend !== "pi"; // Pi: Escape in its terminal (the route refuses)
     if (!working) stopping = 0;
     stopBtn.hidden = !working;
     stopBtn.disabled = !!stopping && Date.now() - stopping < 3000;

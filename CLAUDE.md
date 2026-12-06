@@ -732,7 +732,21 @@ npm test
 #                            wherever it reads; the event fills an unknown screen (not the alternate screen); a disagreement
 #                            for PI_MISMATCH_POLLS (event older than 3 s) → warnOnce + yellow doctor row; a turn the detector
 #                            saw start (Pi at rest or launched in the pane) with no event → "no events from Hadron's Pi
-#                            extension" warnOnce + yellow doctor row (silent-failure rule). Handoff, chat reader: not yet)
+#                            extension" warnOnce + yellow doctor row (silent-failure rule). Chat view (fixtures/pi/session-chat.jsonl:
+#                            a real session, id/cwd rewritten, + synthetic records): conversation.js dialect "pi" (piRecords)
+#                            turns Pi's session records into the claude-shaped ones the engine reads — toolCall → tool_use with
+#                            its arguments, the toolResult message paired onto it (isError → ✗), thinking/text kept, an error
+#                            reply shows its errorMessage marked error, an aborted one "Aborted", a bash run at Pi's prompt is "!" + output
+#                            (+ "exit N" / "(cancelled)"), a Pi prompt shaped like claude's envelopes stays a prompt, a displayed
+#                            custom message a meta line (hidden: nothing), compaction = boundary + summary; system messages,
+#                            usage, custom state, labels draw nothing; model = the model_change pick (a reply's physical model only
+#                            until one is recorded), effort = Pi's own thinking level (off = none), title from session_info (""
+#                            clears it); tail-first + backfill = the forward read, settings included (piSet: a setting the tail
+#                            recorded stands even as null — "off" / a cleared name is never refilled from the head);
+#                            the same file read as claude draws nothing. conversationFor reads a Pi agent's session file
+#                            (piStore().file, looked up once per session id; no file yet = "no transcript yet"); the composer
+#                            names Pi, its model/effort pickers say Pi switches them in its terminal, no ■ (the interrupt route
+#                            refuses Pi). Handoff: not yet)
 ```
 
 ### Reliability gate

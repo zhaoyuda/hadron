@@ -188,11 +188,13 @@ function noteSetting(conv, raw) {
   if (em && EFFORT_RE.test(em[1].toLowerCase())) conv.effort = em[1].toLowerCase();
 }
 
-export function createConversation({ maxItems = MAX_ITEMS } = {}) {
+export function createConversation({ maxItems = MAX_ITEMS, dialect = "claude" } = {}) {
   return {
-    items: [], ord: 0, rev: 0, maxItems,
+    items: [], ord: 0, rev: 0, maxItems, dialect,
     byMsgId: new Map(), toolUse: new Map(), seen: new Map(), noticeSeen: [], queuedPrompt: [],
     title: null, mode: null, permissionMode: null, model: null, effort: null, lastAt: null,
+    // Pi: the settings this read has seen a record for ("off" / an empty name set them to null).
+    piSet: new Set(),
     evicted: 0, skipped: 0, orphanResults: 0, truncated: false,
     offset: 0, ino: undefined, wideAt: undefined, complete: false,
     generation: 0,
@@ -265,7 +267,8 @@ function ingestUser(conv, rec) {
   const id = str(rec.uuid) || `u${conv.ord + 1}`;
   if (rec.isCompactSummary) { push(conv, { id, kind: "summary", at, ...clipText(text, TEXT_MAX) }); return; }
   if (rec.isMeta) { push(conv, { id, kind: "meta", at, ...clipText(text, TEXT_MAX) }); return; }
-  const env = ENVELOPE_RE.exec(text);
+  // A Pi prompt is the person's text: claude's envelopes mean nothing in it.
+  const env = !rec.plain && ENVELOPE_RE.exec(text);
   if (env) {
     const args = ARGS_RE.exec(text);
     push(conv, { id, kind: "command", at, name: env[1].trim().slice(0, 200), args: args ? args[1].trim().slice(0, 2000) : "" });
@@ -289,16 +292,16 @@ function ingestUser(conv, rec) {
   // The queue line drawn as a notice was this person's prompt: the bubble is the copy shown.
   const [misread, mev] = wTake(conv, "noticeSeen", text.trim());
   if (misread?.item) { misread.item.dup = true; touch(conv, misread.item); }
-  const bin = BASH_IN_RE.exec(text);
+  const bin = !rec.plain && BASH_IN_RE.exec(text);
   if (bin) { push(conv, { id, kind: "command", at, name: "!", args: bin[1].trim().slice(0, 2000) }); return; }
-  const bout = BASH_OUT_RE.exec(text);
+  const bout = !rec.plain && BASH_OUT_RE.exec(text);
   if (bout && (bout[1] !== undefined || bout[2] !== undefined)) {
     // A command that printed nothing (`!cd x`) draws no empty output line.
     const o = [bout[1], bout[2]].filter((x) => x && x.trim()).join("\n");
     if (o) push(conv, { id, kind: "output", at, ...clipText(o, TEXT_MAX) });
     return;
   }
-  const out = STDOUT_RE.exec(text);
+  const out = !rec.plain && STDOUT_RE.exec(text);
   if (out) { noteSetting(conv, out[1]); push(conv, { id, kind: "output", at, ...clipText(out[1], TEXT_MAX) }); return; }
   if (!text.trim() && !images) return;
   // A prompt typed mid-turn was drawn as claude's queue line first; once it is a
@@ -426,12 +429,91 @@ export function ingestRecord(conv, rec) {
   }
 }
 
+// Pi's session file (pi-coding-agent, session format v3: docs/session-format.md)
+// as the claude-shaped records the engine reads: a toolCall block is a tool_use,
+// a toolResult message a user record carrying a tool_result, a bash run at Pi's
+// prompt (`!cmd`) the <bash-input>/<bash-stdout> pair, a compaction the boundary
+// + its summary. Settings records (model, thinking level, name) set the
+// conversation's fields directly and draw nothing. Records are taken in file
+// order: a branch made with /tree shows both paths, one after the other.
+// System messages (the prompt and tool loadout) and extension state draw nothing.
+const PI_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const piLevel = (conv, v) => { if (typeof v === "string" && PI_LEVELS.has(v)) { conv.effort = v === "off" ? null : v; conv.piSet.add("effort"); } };
+export function piRecords(conv, rec) {
+  if (!rec || typeof rec !== "object") return [];
+  const id = str(rec.id);
+  const base = { uuid: id || undefined, timestamp: rec.timestamp };
+  switch (rec.type) {
+    case "model_change":
+      // The model the person picked (it may be a virtual one); the replies name
+      // whichever model answered and never move it once a pick is recorded.
+      if (typeof rec.modelId === "string" && rec.modelId) { conv.model = rec.modelId.slice(0, 100); conv.piSet.add("model"); }
+      return [];
+    case "thinking_level_change":
+      piLevel(conv, rec.thinkingLevel);
+      return [];
+    case "session_info":
+      if (typeof rec.name === "string") { conv.title = rec.name.slice(0, 200) || null; conv.piSet.add("title"); }
+      return [];
+    case "compaction":
+      return [
+        { ...base, type: "system", subtype: "compact_boundary", compactMetadata: { preTokens: rec.tokensBefore } },
+        { uuid: id ? `${id}:summary` : undefined, timestamp: rec.timestamp, type: "user", isCompactSummary: true, message: { content: str(rec.summary) } },
+      ];
+    case "branch_summary":
+      return [{ ...base, type: "user", isCompactSummary: true, message: { content: str(rec.summary) } }];
+    case "custom_message":
+      return rec.display === true ? [{ ...base, type: "user", isMeta: true, message: { content: rec.content } }] : [];
+    case "message": break;
+    default: return []; // session header, usage, custom, label, context_edit, unknown
+  }
+  const m = rec.message;
+  if (!m || typeof m !== "object") return [];
+  switch (m.role) {
+    case "user": return [{ ...base, type: "user", plain: true, message: { content: m.content } }];
+    case "assistant": {
+      const content = [];
+      for (const b of Array.isArray(m.content) ? m.content : []) {
+        if (b && b.type === "toolCall") content.push({ type: "tool_use", id: b.id, name: b.name, input: b.arguments });
+        else content.push(b);
+      }
+      const failed = m.stopReason === "error";
+      const em = typeof m.errorMessage === "string" ? m.errorMessage : "";
+      if (failed && em) content.push({ type: "text", text: em });
+      else if (m.stopReason === "aborted") content.push({ type: "text", text: em || "Aborted" });
+      const u = m.usage && typeof m.usage === "object" ? m.usage : {};
+      // Pi's own thinking level is the effort shown ("off" = none); a reply
+      // that recorded none leaves the last one standing.
+      piLevel(conv, m.thinkingLevel);
+      return [{
+        ...base, type: "assistant", ...(failed ? { isApiErrorMessage: true } : {}),
+        message: { id: id || undefined, model: conv.piSet.has("model") ? undefined : m.model, content, stop_reason: m.stopReason,
+          usage: { input_tokens: u.input, cache_creation_input_tokens: u.cacheWrite, cache_read_input_tokens: u.cacheRead, output_tokens: u.output } },
+      }];
+    }
+    case "toolResult":
+      return [{ ...base, type: "user", message: { content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: m.content, is_error: m.isError === true }] } }];
+    case "bashExecution": {
+      const out = str(m.output);
+      const notes = [m.cancelled === true ? "(cancelled)" : "", Number.isInteger(m.exitCode) && m.exitCode !== 0 ? `exit ${m.exitCode}` : "", m.truncated === true ? "(output truncated)" : ""].filter(Boolean).join(" · ");
+      return [
+        { ...base, type: "user", message: { content: `<bash-input>${str(m.command)}</bash-input>` } },
+        { uuid: id ? `${id}:out` : undefined, timestamp: rec.timestamp, type: "user", message: { content: `<bash-stdout>${out}</bash-stdout><bash-stderr>${notes}</bash-stderr>` } },
+      ];
+    }
+    case "custom":
+      return m.display === true ? [{ ...base, type: "user", isMeta: true, message: { content: m.content } }] : [];
+    default: return []; // system (prompt + tools), branchSummary/compactionSummary (built from entries), unknown
+  }
+}
+
 export function ingestText(conv, text) {
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let rec;
     try { rec = JSON.parse(line); } catch { continue; }
-    ingestRecord(conv, rec);
+    if (conv.dialect === "pi") { for (const r of piRecords(conv, rec)) ingestRecord(conv, r); }
+    else ingestRecord(conv, rec);
   }
 }
 
@@ -454,7 +536,7 @@ function readRange(file, start, end) {
 // counting: a client holding `after=<old rev>` still gets every new item, and
 // `generation` on the wire tells it the old items are gone (drop and re-page).
 function reset(conv) {
-  const fresh = createConversation({ maxItems: conv.maxItems });
+  const fresh = createConversation({ maxItems: conv.maxItems, dialect: conv.dialect });
   const { rev, ord, generation } = conv;
   for (const k of Object.keys(fresh)) conv[k] = fresh[k];
   conv.rev = rev; conv.ord = ord; conv.generation = generation + 1;
@@ -569,7 +651,7 @@ export function backfillConversation(file, conv, { chunkBytes = CHUNK_BYTES, max
       headEnd = recStart;
     }
     if (start >= end) { conv.headEnd = headEnd; if (!headEnd) finishHead(conv); return 0; }
-    const tmp = createConversation({ maxItems: Infinity });
+    const tmp = createConversation({ maxItems: Infinity, dialect: conv.dialect });
     tmp.headEnd = headEnd; // its own boundary orphans are held too
     tmp.stashAll = true;   // …and in the last chunk: its call may be held in conv (read below)
     // Fallback ids (`q<ord>` for records without a uuid) must not repeat across
@@ -624,7 +706,12 @@ export function backfillConversation(file, conv, { chunkBytes = CHUNK_BYTES, max
     conv.orphanResults += tmp.orphanResults;
     conv.skipped += tmp.skipped;
     // The tail's settings are later and win; the head fills what it never set.
-    for (const k of ["title", "mode", "permissionMode", "model", "effort"]) if (!conv[k] && tmp[k]) conv[k] = tmp[k];
+    // A Pi setting the tail recorded stands even when it is null ("off", a cleared
+    // name); one only the head recorded is taken over a value the tail merely implied.
+    for (const k of ["title", "mode", "permissionMode", "model", "effort"]) {
+      if (conv.piSet.has(k)) continue;
+      if (tmp.piSet.has(k)) { conv[k] = tmp[k]; conv.piSet.add(k); } else if (!conv[k] && tmp[k]) conv[k] = tmp[k];
+    }
     const room = conv.maxItems - conv.items.length;
     let full = false;
     if (add.length > room) { add = add.slice(add.length - room); full = true; }
