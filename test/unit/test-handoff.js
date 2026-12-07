@@ -28,7 +28,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
-import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, HANDOFF_TEXT_MAX } from "../../server/handoff.js";
+import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, HANDOFF_TEXT_MAX } from "../../server/handoff.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -85,6 +85,10 @@ console.log("\n2. exchanges, slug, peer ids");
   ok(cursorProjectSlug("/home/u/work/my_proj.v2") === "home-u-work-my-proj-v2", "cursor slug: / . _ → -, leading - dropped");
   ok(peerIdFor("alpha", "cursor") === "alpha-cursor" && peerIdFor("alpha-cursor", "claude") === "alpha", "alpha ↔ alpha-cursor");
   ok(peerIdFor("beta", "claude") === "beta-claude", "a cursor agent with no -cursor suffix → <id>-claude");
+  ok(peerIdFor("alpha", "codex") === "alpha-codex" && peerIdFor("alpha-codex", "claude") === "alpha", "alpha ↔ alpha-codex");
+  ok(peerIdFor("alpha-cursor", "codex") === "alpha-codex" && peerIdFor("alpha-codex", "cursor") === "alpha-cursor", "cursor ↔ codex peers share the base id");
+  ok(peerIdFor("beta-claude", "codex") === "beta-codex" && peerIdFor("beta-claude", "cursor") === "beta-cursor" && peerIdFor("alpha-claude", "claude") === "alpha-claude-claude", "a -claude peer hands to its family's codex/cursor peer");
+  ok(handoffFamily("alpha-codex") === "alpha" && handoffFamily("beta-claude") === "beta" && handoffFamily("alpha") === "alpha" && handoffFamily("al-cursor-x") === "al-cursor-x", "handoffFamily strips one backend suffix");
 
   const home = join(T, "purehome");
   const dir = join(home, ".cursor", "projects", cursorProjectSlug("/w/p"), "agent-transcripts");
@@ -189,9 +193,47 @@ done
 `);
 chmodSync(GFIXTURE, 0o755);
 const GLOG = join(T, "grok-input.log");
+// codex CLI: a process named codex painting codex's composer (captures narrowed
+// to an 80-column pane). No session id at launch; on Enter it paints a turn for
+// 2 s and writes an interactive rollout (session_meta source "cli", this cwd)
+// under CODEX_HOME — what the folder lookup finds after its first turn.
+const narrow = (f) => readFileSync(new URL(`./fixtures/codex/${f}`, import.meta.url), "utf-8").replace(/\n+$/, "").split("\n").filter((l, i, a) => l.trim() || i > a.length - 22).map((l) => l.replace(/─{30,}/g, "─".repeat(78)).slice(0, 78)).join("\n") + "\n";
+writeFileSync(join(CUR, "codex-idle.txt"), narrow("idle-fresh.txt"));
+writeFileSync(join(CUR, "codex-working.txt"), narrow("working.txt"));
+const XFIXTURE = join(FIX, "codex-fix");
+writeFileSync(XFIXTURE, `#!/usr/bin/env bash
+if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a codex bash "$0" "$@"; fi
+LOG="$1"; D="$2"; shift 2
+[ "$1" = "resume" ] && printf 'RESUME %s\\n' "$2" >> "$LOG"
+paint() { printf '\\e[2J\\e[H'; cat "$D/$1.txt"; }
+R=""
+stty -echo; printf '\\e[?2004h'
+paint codex-idle
+P=0  # inside a bracketed paste its newlines are text; the Enter after the paste's end is the submit
+while IFS= read -r line; do
+  case "$line" in *$'\\e[200~'*) P=1;; esac
+  E=0; case "$line" in *$'\\e[201~'*) P=0; E=1;; esac
+  [ -n "$line" ] && printf '%s\\n' "$line" >> "$LOG"
+  if [ $P = 1 ] || { [ -n "$line" ] && [ $E = 0 ]; }; then continue; fi
+  printf '<ENTER>\\n' >> "$LOG"
+  paint codex-working; sleep 2
+  if [ -z "$R" ]; then
+    ID=$(cat /proc/sys/kernel/random/uuid); DIR="\${CODEX_HOME:-$HOME/.codex}/sessions/$(date -u +%Y/%m/%d)"; mkdir -p "$DIR"
+    R="$DIR/rollout-$(date -u +%Y-%m-%dT%H-%M-%S)-$ID.jsonl"; TS=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+    { printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"%s","cwd":"%s","originator":"codex_cli_rs","source":"cli"}}\\n' "$TS" "$ID" "$PWD"
+      printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"write d()"}]}}}\\n' "$TS"
+      printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c1","command":["/bin/bash","-lc","cargo test"],"status":"completed","exit_code":0,"aggregated_output":"ok"}}}\\n' "$TS"
+      printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"m1","content":[{"type":"Text","text":"d() written, codex says green"}]}}}\\n' "$TS"
+    } > "$R"
+  fi
+  paint codex-idle; printf 'TURN DONE\\n' >> "$LOG"
+done
+`);
+chmodSync(XFIXTURE, 0o755);
+const XLOG = join(T, "codex-input.log");
 writeFileSync(join(WS, ".hadron", "config.json"), JSON.stringify({
   name: "handoff", groups: ["Workers"],
-  launchers: { "cc-fix": { argv: [FIXTURE, LOG], kind: "claude" }, "cur-fix": { argv: [CFIXTURE, CLOG, CUR], kind: "cursor" }, "grok-fix": { argv: [GFIXTURE, GLOG, CUR], kind: "cursor" } },
+  launchers: { "cc-fix": { argv: [FIXTURE, LOG], kind: "claude" }, "cur-fix": { argv: [CFIXTURE, CLOG, CUR], kind: "cursor" }, "grok-fix": { argv: [GFIXTURE, GLOG, CUR], kind: "cursor" }, "cx-fix": { argv: [XFIXTURE, XLOG, CUR], kind: "codex" } },
   launchCommand: "cc-fix",
 }, null, 2));
 const git = (...a) => execFileSync("git", ["-C", PROJ, ...a], { stdio: "ignore", env: { ...process.env, HOME, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
@@ -221,7 +263,7 @@ const handoff = (id, body) => api("POST", `/api/sessions/${id}/handoff`, body);
 async function startServer(bootId) {
   const env = {
     ...process.env, PORT: String(PORT), HOME, SHELL: "/bin/bash", PATH: `${FIX}:${process.env.PATH}`,
-    HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: bootId, HADRON_CURSOR_AGENT: "/nonexistent/cursor-agent", HADRON_HANDOFF_WAIT_MS: "20000",
+    HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: bootId, HADRON_CURSOR_AGENT: "/nonexistent/cursor-agent", HADRON_CODEX: "/nonexistent/codex", CODEX_HOME: join(HOME, ".codex"), HADRON_HANDOFF_WAIT_MS: "20000",
     HADRON_RESUME_READY_POLLS: "8",
     INVOCATION_ID: "", XPC_SERVICE_NAME: "",
   };
@@ -248,7 +290,8 @@ async function live() {
   console.log("\n3. refusals");
   const noTok = await api("POST", `/api/sessions/${id}/handoff`, { to: "cursor", launchCommand: "cur-fix" }, { "Content-Type": "application/json", Origin: BASE });
   ok(noTok.status === 401, `no token → 401 (${noTok.status})`);
-  ok((await handoff(id, { to: "codex" })).status === 400, "to: codex → 400");
+  ok((await handoff(id, { to: "gemini" })).status === 400, "to: gemini → 400");
+  ok((await handoff(id, { to: "codex", launchCommand: "cur-fix" })).status === 400, "codex with a cursor launcher → 400");
   ok((await handoff(id, { to: "claude" })).status === 400, "claude → claude → 400");
   ok((await handoff("nobody", { to: "cursor" })).status === 404, "unknown agent → 404");
   ok((await handoff(id, { to: "cursor", launchCommand: "cc-fix" })).status === 400, "a launcher of the wrong kind → 400");
@@ -393,9 +436,41 @@ async function live() {
     ok(read(GLOG).slice(GLEN).includes("INLINE") && !read(GLOG).includes("NO SESSION"), "…inline, and the session was there to open");
   }
 
+  console.log("\n6d. claude → codex → claude");
+  {
+    // delta is linked to its cursor peer: a handoff to codex makes a codex peer of its own.
+    const did = (await listed("delta")) ? "delta" : (await api("GET", "/api/sessions")).json.find((s) => s.name === "delta")?.id;
+    ok(await until(async () => ["idle", "done"].includes((await listed(did))?.state), 15000), "the claude source delta, idle");
+    const xh = await handoff(did, { to: "codex" });
+    const xp = xh.json?.peer?.id;
+    ok(xh.status === 200 && xp === `${did}-codex` && xh.json.created === true, `no launcher named, codex not installed → the workspace's codex launcher; a new peer ${did}-codex beside the cursor one (${xh.status} ${xh.json?.error || xp})`);
+    const xpeer = onDisk(xp);
+    ok(xpeer.backend === "codex" && xpeer.launchCommand === "cx-fix" && xpeer.handoff?.peer === did && onDisk(did).handoff?.peer === xp && onDisk(did).parked === true, "peer: codex backend, linked both ways, source parked");
+    ok(await until(() => paneCmd(xp) === "codex", 15000), "codex runs in the peer's pane");
+    ok(await until(() => read(XLOG).includes("# Handoff from Claude Code"), 20000) && await until(() => read(XLOG).includes("<ENTER>"), 5000), "the handoff reached codex's composer and was submitted");
+    const xe = (await api("GET", `/api/sessions/${xp}/outbox`)).json?.outbox?.find((e) => /^handoff-/.test(e.id));
+    ok(xe && !xe.idleOnly, "…as an ordinary outbox entry (codex takes input mid-turn)");
+    ok(await until(() => read(XLOG).includes("TURN DONE"), 10000) && await until(async () => ["idle", "done"].includes((await listed(xp))?.state), 10000), "codex at rest after its turn");
+    // alpha and delta-cursor work in the same folder: codex's session is never taken
+    // from a shared folder — the way back finds its rollout by time instead.
+    ok(!onDisk(xp).runtime?.sessionId, "in a folder shared with other agents codex's session stays unpinned");
+    const xb = await handoff(xp, { to: "claude" });
+    const xback = xb.status === 200 ? read(join(WS, xb.json.file)) : "";
+    ok(xb.json?.peer?.id === did && xback.includes("# Handoff from Codex (codex CLI)") && xback.includes("**User:**\nwrite d()") && xback.includes("**Codex:**\nd() written, codex says green") && !xback.includes("cargo test"), `the way back carries the rollout's exchanges, tools left out (${xb.status} ${xb.json?.error || ""})`);
+    ok(onDisk(xp).parked === true && !onDisk(did).parked, "codex peer parked, claude source back");
+    // delta's cursor peer → codex: the codex peer delta made is its family's, taken (not a 409).
+    const dc = `${did}-cursor`;
+    ok(await until(async () => ["idle", "done"].includes((await listed(dc))?.state), 10000), "delta's cursor peer, idle");
+    const XLEN = read(XLOG).length;
+    const cx = await handoff(dc, { to: "codex" });
+    ok(cx.status === 200 && cx.json.peer?.id === xp && cx.json.created === false, `cursor → codex reuses ${xp}, linked to another of its family (${cx.status} ${cx.json?.error || cx.json?.peer?.id})`);
+    ok(onDisk(xp).handoff?.peer === dc && !onDisk(xp).parked && onDisk(dc).parked === true, "…now linked to the cursor agent, unparked; the cursor agent parked");
+    ok(await until(() => read(XLOG).slice(XLEN).includes("# Handoff from Cursor"), 20000), "…and codex gets the cursor agent's handoff");
+  }
+
   console.log("\n7. no leaks");
   ok(!serverLog.includes(TOKEN), "server log carries no token");
-  ok(/\[handoff\] .* → .*\(claude → cursor\)/.test(serverLog), "the handoff is logged by agent id");
+  ok(/\[handoff\] .* → .*\(claude → cursor\)/.test(serverLog) && /\(codex → claude\)/.test(serverLog), "the handoffs are logged by agent id");
 }
 
 try {

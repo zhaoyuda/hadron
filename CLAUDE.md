@@ -724,12 +724,28 @@ npm test
 #                            HADRON_HANDOFF_WAIT_MS → handoff.error + warnOnce; a second handoff reuses the linked peer;
 #                            the way back unparks the source, carries the cursor transcript's exchanges and reaches the
 #                            running claude; an archived peer is revived. UI: context menu "Continue in Cursor" /
-#                            "Continue in Claude" (disabled mid-turn); CLI `hadron handoff [agent] --to cursor|claude`;
+#                            "Continue in Codex" / "Continue in Claude" — every other backend of the three (disabled
+#                            mid-turn); CLI `hadron handoff [agent] --to claude|cursor|codex`; peers share the base id
+#                            (alpha ↔ alpha-cursor ↔ alpha-codex); the linked peer is reused only when it runs the target
+#                            backend, else a peer of that backend is made; an agent holding the peer id is taken only when
+#                            it links back to the source or to another of its family in the same folder whose link points
+#                            back into the family (familyLinked — alpha-codex made from alpha takes alpha-cursor's handoff),
+#                            an unrelated one → 409; a live peer now running another program (backend-follow moved it,
+#                            say to Pi) → 409, never pasted into; beta-claude hands to beta-codex (peerIdFor strips -claude
+#                            on the way to cursor/codex); the menu reads the wire's `handoffFrom` (the server's backendOf:
+#                            null for shell, Pi and other launcher kinds);
 #                            6c: a Grok-shaped fixture (a script named agent-host painting the box composer, writing the
 #                            Grok session store, answering `export`) — launched --no-alt-screen --session-id <Hadron's id>,
 #                            takes the handoff, doctor green with no claude-transcript note (cursor agents never read a
 #                            claude transcript), the way back carries `grok export`'s exchanges, a reboot relaunches
-#                            --resume <the same session>)
+#                            --resume <the same session>; 6d: claude → codex — a script named codex painting codex's
+#                            composer (fixtures/codex narrowed to 80 columns, bracketed paste, a turn writes a cli rollout
+#                            under CODEX_HOME): no launcher named and no codex installed → the workspace's codex-kind
+#                            launcher, a peer <id>-codex beside the cursor one, the handoff an ordinary (not idle-only)
+#                            outbox entry; the way back carries the rollout's exchanges (tools left out) — the rollout
+#                            the checkpoint names (that one or nothing), else the newest interactive rollout of the folder
+#                            since the handoff in / autostart (none without a start time — codex has no id before a turn in
+#                            a folder of its own), never while another codex agent, parked included, works in that folder); delta-cursor → codex reuses delta-codex)
 #   + test-pi-state.js      (Pi backend — server/pi.js, @earendil-works/pi-coding-agent 1.8 launched `pi --tui-mode regular
 #                            -e <checkout>/extensions/pi/hadron.ts --session-id <Hadron's uuid>` (the same --session-id opens it
 #                            again on resume; Pi reuses the cursor machinery: CursorRuntimeTracker runtime "pi", performResume,
@@ -823,7 +839,7 @@ npm test
 #                            folder's newest cli rollout after a working turn → correlated, decideResume(codex) resumes it as
 #                            `<launcher argv> resume <id>`, never as cursor; 3 shell polls → clean-exit tombstone. Server side
 #                            outside the suite: /interrupt on a codex agent sends Escape under the pane lock only when a fresh read
-#                            is working with "esc to interrupt" (409 otherwise); when:idle → 400; handoff to/from codex is not offered.
+#                            is working with "esc to interrupt" (409 otherwise); when:idle → 400; handoff to/from codex: test-handoff 6d.
 #                            Chat view (fixtures/codex/rollout-chat.jsonl, synthetic): conversation.js dialect "codex" (codexRecords) reads
 #                            the rollout's event_msg records — item_completed (0.153+) UserMessage → prompt (a local image as "[image:
 #                            path]"), AgentMessage → reply text, Reasoning summary → thinking (empty: nothing), CommandExecution → Bash

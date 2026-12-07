@@ -33,7 +33,7 @@ import { gitChanges, gitDiffFile } from "./changes.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { readQuota } from "./quota.js";
 import { CursorRuntimeTracker, cursorIsUp, cursorStore, cursorTranscriptFor } from "./cursor-resume.js";
-import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, exchangesFromGrokExport, grokExport } from "./handoff.js";
+import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, exchangesFromGrokExport, grokExport } from "./handoff.js";
 import { validateCheckpoint, safeCheckpoint, verifyHookClaim, applyHookClaim } from "./checkpoint.js";
 import { createConversation, readConversation, backfillBefore, conversationWire, conversationIdFor, validateDraftPatch, safeDraft, draftEmpty, PAGE_MAX, PAGE_DEFAULT, MAX_LINE } from "./conversation.js";
 import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX } from "./outbox.js";
@@ -1529,6 +1529,9 @@ function resolvedSession(s, { authenticated = false } = {}) {
     // A Pi agent's control channel: whether Hadron can send/stop/switch through
     // its extension, and what it can switch to. Token-bearing readers only.
     ...(authenticated && s.backend === "pi" ? { piControl: piControlWire(s.id) } : {}),
+    // Which CLI a handoff would leave from (the launcher's kind for a claude
+    // agent; null = no handoff — shell, Pi, another kind): the context menu.
+    handoffFrom: backendOf(s),
     ...(dr ? { draft: { revision: dr.revision, deviceId: dr.deviceId, updatedAt: dr.updatedAt, conversationId: dr.conversationId, chars: dr.text.length, attachments: dr.attachments.length, ...(dr.stale ? { stale: true } : {}) } } : {}),
     // `files` (what the session edited — file paths, not conversation, but
     // still the agent's private business): token-bearing readers only. A path
@@ -3117,7 +3120,7 @@ app.delete("/api/sessions/:id/artifacts", async (req, res) => {
 });
 
 // ── Handoff between backends (C3) ──────────────────────────────────────────
-// POST /api/sessions/:id/handoff {to: "cursor"|"claude", launchCommand?}:
+// POST /api/sessions/:id/handoff {to: "cursor"|"codex"|"claude", launchCommand?}:
 // "Continue in Cursor" when claude hits its usage limit, "Continue in Claude"
 // on the way back. The handoff is written mechanically (server/handoff.js) —
 // the source agent spends nothing on it — saved under .hadron/handoff/, and
@@ -3127,8 +3130,10 @@ app.delete("/api/sessions/:id/artifacts", async (req, res) => {
 const HANDOFF_WAIT_MS = Number(process.env.HADRON_HANDOFF_WAIT_MS) || 120000;
 const handoffLocks = new Set();      // ids inside the route
 const handoffPending = new Set();    // peers whose waiter is still running
+const HANDOFF_BACKENDS = ["claude", "cursor", "codex"];
+const HANDOFF_PROGRAM = { claude: "claude", cursor: "cursor-agent", codex: "codex" };
 function backendOf(s) {
-  if (s.backend === "cursor") return "cursor";
+  if (s.backend === "cursor" || s.backend === "codex") return s.backend;
   return getLaunchers()[s.launchCommand || "claude"]?.kind === "claude" ? "claude" : null;
 }
 function handoffLauncher(to, asked) {
@@ -3142,6 +3147,11 @@ function handoffLauncher(to, asked) {
     const own = Object.keys(launchers).find((n) => n !== "cursor" && launchers[n]?.kind === "cursor");
     return own ? { name: own } : { error: "cursor-agent is not installed on this machine (`hadron doctor` has the row)", status: 409 };
   }
+  if (to === "codex") {
+    if (CODEX_PATH) return { name: "codex" };
+    const own = Object.keys(launchers).find((n) => n !== "codex" && launchers[n]?.kind === "codex");
+    return own ? { name: own } : { error: "codex is not installed on this machine (`hadron doctor` has the row)", status: 409 };
+  }
   const def = getDefaultLaunchCommand();
   return { name: launchers[def]?.kind === "claude" ? def : "claude" };
 }
@@ -3152,15 +3162,27 @@ function handoffFailed(p, msg) {
   saveAgentLocked(p).catch(() => {});
   warnOnce(`handoff:${p.id}:${msg.slice(0, 40)}`, `[handoff] ${p.id}: ${msg}`);
 }
+// A holder of the peer id linked to another agent of this one's family
+// (alpha-codex made from alpha takes alpha-cursor's handoff) — only in the same
+// folder, and only when that agent links back into the family.
+function familyLinked(holder, id, cwd) {
+  const other = holder.handoff?.peer;
+  if (!other || !isValidId(other) || handoffFamily(other) !== handoffFamily(id)) return false;
+  if (realCwd(holder.cwd) !== cwd) return false;
+  const o = sessions.get(other) || loadAgent(other);
+  const back = o?.handoff?.peer;
+  return !!back && (back === holder.id || back === id || handoffFamily(back) === handoffFamily(id));
+}
+function realCwd(p) { try { return realpathSync(p); } catch { return null; } }
 app.post("/api/sessions/:id/handoff", async (req, res) => {
   if (!tokenPresent(req)) return res.status(401).json({ error: "invalid or missing token" });
   const { id } = req.params;
   const s = sessions.get(id);
   if (!isValidId(id) || !s || s.archived) return res.status(404).json({ error: "agent not found" });
   const { to, launchCommand } = req.body || {};
-  if (to !== "cursor" && to !== "claude") return res.status(400).json({ error: "to must be \"cursor\" or \"claude\"" });
+  if (!HANDOFF_BACKENDS.includes(to)) return res.status(400).json({ error: "to must be \"claude\", \"cursor\" or \"codex\"" });
   const from = backendOf(s);
-  if (!from) return res.status(409).json({ error: "only a claude or cursor agent can hand off" });
+  if (!from) return res.status(409).json({ error: "only a claude, cursor or codex agent can hand off" });
   if (from === to) return res.status(400).json({ error: `this agent already runs ${to}` });
   if (s.state === "working") return res.status(409).json({ error: "the agent is in the middle of a turn — let it finish or stop it first" });
   const launcher = handoffLauncher(to, launchCommand);
@@ -3168,13 +3190,21 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   if (Array.isArray(s.outbox) && s.outbox.some((e) => e.state === "sending")) return res.status(409).json({ error: "a message is being delivered to this agent right now — try again in a moment" });
   const cwdOk = validateCwd(s.cwd);
   if (cwdOk.error) return res.status(409).json({ error: `this agent's folder cannot be used: ${cwdOk.error}` });
-  // The peer: the agent the last handoff linked, else <id>-cursor / its base id.
+  // The peer: the agent the last handoff linked when it runs `to` (a claude agent
+  // that went to cursor and now goes to codex gets a codex peer of its own),
+  // else <base>-cursor / <base>-codex / the base id.
   // An agent already holding that id (live or closed) is taken only when its
-  // record links back to this one — never an unrelated agent of the same name.
-  const peerId = s.handoff?.peer && isValidId(s.handoff.peer) ? s.handoff.peer : peerIdFor(id, to);
+  // record links back to this one or to another of its family (alpha-codex made
+  // from alpha takes a handoff from alpha-cursor) — never an unrelated agent of
+  // the same name.
+  const linked = s.handoff?.peer && isValidId(s.handoff.peer) ? (sessions.get(s.handoff.peer) || loadAgent(s.handoff.peer)) : null;
+  const peerId = linked && backendOf(linked) === to ? s.handoff.peer : peerIdFor(id, to);
   if (!isValidId(peerId) || peerId === id) return res.status(409).json({ error: "this agent's id is too long to name a linked agent" });
   const holder = sessions.get(peerId) || loadAgent(peerId);
-  if (holder && holder.handoff?.peer !== id) return res.status(409).json({ error: `an agent named ${peerId} already exists and is not linked to this one — close or rename it first` });
+  if (holder && holder.handoff?.peer !== id && !familyLinked(holder, id, cwdOk.cwd)) return res.status(409).json({ error: `an agent named ${peerId} already exists and is not linked to this one — close or rename it first` });
+  // A live peer that moved to another CLI since (backend-follow) is not the
+  // target any more — a handoff for cursor must never be pasted into Pi.
+  if (holder && !holder.archived && sessions.has(peerId) && backendOf(holder) !== to) return res.status(409).json({ error: `${peerId} now runs ${holder.backend || "another program"}, not ${HANDOFF_PROGRAM[to]} — close it or hand off from it first` });
   if (holder && !holder.archived && sessions.has(peerId) && holder.state === "working") return res.status(409).json({ error: `${peerId} is in the middle of a turn — let it finish first` });
   if (handoffLocks.has(id) || handoffLocks.has(peerId) || handoffPending.has(peerId)) return res.status(409).json({ error: "a handoff for this agent is already in progress" });
   handoffLocks.add(id); handoffLocks.add(peerId);
@@ -3189,6 +3219,8 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
     let exchanges = [];
     if (from === "claude") {
       try { exchanges = exchangesFromItems(conversationFor(s)?.conv.items || []); } catch {}
+    } else if (from === "codex") {
+      try { exchanges = exchangesFromItems(codexHandoffItems(s, cwdOk.cwd)); } catch {}
     } else if (cursorStoreFor(s).dialect === "grok") {
       // Grok Build: the session the checkpoint names, else the newest one in
       // this folder with a turn in the agent's lifetime, through `grok export`.
@@ -3289,8 +3321,8 @@ function handoffDeliver(peerId, launchName, text) {
           } catch (e) { console.error(`[handoff] ${peerId}: launch failed: ${e.message}`); }
           finally { launchLocks.delete(peerId); }
         }
-      } else if (monitors.get(peerId)?.verdictSeen && (p.backend !== "cursor" || p.cursorProc === true)) {
-        const v = validateOutboxEntry({ text, requestId: `handoff-${Date.now().toString(36)}`, idleOnly: p.backend !== "cursor" });
+      } else if (monitors.get(peerId)?.verdictSeen && (!p.backend || p.cursorProc === true)) {
+        const v = validateOutboxEntry({ text, requestId: `handoff-${Date.now().toString(36)}`, idleOnly: !p.backend });
         if (v.error) return handoffFailed(p, `handoff not queued: ${v.error}`);
         if (!Array.isArray(p.outbox)) p.outbox = [];
         if (!outboxMakeRoom(p.outbox)) return handoffFailed(p, "handoff not queued: the outbox is full");
@@ -3305,8 +3337,33 @@ function handoffDeliver(peerId, launchName, text) {
       await new Promise((r) => setTimeout(r, 1000));
     }
     const p = sessions.get(peerId);
-    if (p && !p.archived) handoffFailed(p, `the ${p.backend === "cursor" ? "cursor-agent" : "claude"} process did not come up within ${Math.round(HANDOFF_WAIT_MS / 1000)} s — the handoff was not sent; it is saved in ${p.handoff?.file || ".hadron/handoff/"}`);
+    if (p && !p.archived) handoffFailed(p, `the ${HANDOFF_PROGRAM[p.backend || "claude"] || p.backend} process did not come up within ${Math.round(HANDOFF_WAIT_MS / 1000)} s — the handoff was not sent; it is saved in ${p.handoff?.file || ".hadron/handoff/"}`);
   })().catch((e) => console.error(`[handoff] ${peerId}: ${e.message}`)).finally(() => handoffPending.delete(peerId));
+}
+// A codex agent's conversation for the handoff: the rollout its checkpoint
+// names, else (codex has no id until a turn is seen in a folder of its own) the
+// newest interactive rollout of its folder written in its own lifetime — only
+// while no other codex agent works in that folder (its rollout would be newer).
+function codexHandoffItems(s, cwd) {
+  // A session id on the record names the conversation: that one or nothing.
+  if (s.runtime?.sessionId) return conversationFor(s)?.conv.items || [];
+  // No id yet (codex correlates after a turn, never in a shared folder): the
+  // folder's newest interactive rollout since this agent began — only when no
+  // other codex agent (parked ones too: their pane still runs) works there,
+  // and never without a start time (an old session or a hand-run codex).
+  if ([...sessions.values()].some((o) => o.id !== s.id && !o.archived && o.backend === "codex" && realCwd(o.cwd) === cwd)) return [];
+  const since = Date.parse(s.handoff?.dir === "in" && s.handoff.at ? s.handoff.at : s.autostartedAt || "") || 0;
+  if (!since) return [];
+  const store = codexStore();
+  const n = store.newest(cwd, since - 60_000);
+  const file = n && store.file(cwd, n.chatId);
+  if (!file) return [];
+  const conv = createConversation({ dialect: "codex" });
+  for (let i = 0; i < 64 && !conv.complete; i++) {
+    const before = conv.offset, gen = conv.generation;
+    if (!readConversation(file, conv) || (conv.offset === before && conv.generation === gen)) break;
+  }
+  return conv.items;
 }
 // After a restart: deliveries whose waiter was still running go on, the text
 // read back from the saved handoff file.
@@ -3316,7 +3373,7 @@ function resumeHandoffDeliveries() {
     let text = null;
     try { if (typeof p.handoff.file === "string" && p.handoff.file.startsWith(join(WORKSPACE, ".hadron", "handoff") + "/")) text = readFileSync(p.handoff.file, "utf-8").replace(/\n$/, ""); } catch {}
     if (!text) { handoffFailed(p, `the handoff file is gone — the handoff was not sent`); continue; }
-    handoffDeliver(p.id, p.launchCommand || (p.backend === "cursor" ? "cursor" : "claude"), text);
+    handoffDeliver(p.id, p.launchCommand || p.backend || "claude", text);
   }
 }
 

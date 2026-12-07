@@ -2545,18 +2545,21 @@ async function toggleFlag(sessionId, key) {
 }
 const togglePark = (sessionId) => toggleFlag(sessionId, "parked");
 
-// "Continue in Cursor" / "Continue in Claude" (server: POST …/handoff): the
-// server writes the handoff, starts (or revives) the linked agent on the other
-// CLI and parks this one. Offered for claude and cursor agents only (not Pi yet); refused
-// mid-turn (the reason is on the item).
+// "Continue in Cursor" / "Continue in Codex" / "Continue in Claude" (server:
+// POST …/handoff): the server writes the handoff, starts (or revives) the
+// linked agent on the other CLI and parks this one. Offered for claude, cursor
+// and codex agents (not Pi yet); refused mid-turn (the reason is on the item).
+const HANDOFF_LABEL = { claude: "Claude", cursor: "Cursor", codex: "Codex" };
+const HANDOFF_PROGRAM = { claude: "claude", cursor: "cursor-agent", codex: "codex" };
 function handoffMenuItem(s) {
-  const to = s.backend === "pi" || s.backend === "codex" ? null : s.backend === "cursor" ? "claude" : ["shell", "codex"].includes(s.launchCommand) ? null : "cursor";
-  if (!to) return "";
-  const label = to === "cursor" ? "Continue in Cursor" : "Continue in Claude";
+  const from = s.handoffFrom; // the server's verdict: null for shell, Pi, other launcher kinds
+  if (!from || !HANDOFF_LABEL[from]) return "";
   const busy = s.state === "working";
-  const title = busy ? "It is in the middle of a turn — let it finish or stop it first"
-    : `Hand the work to ${to === "cursor" ? "cursor-agent" : "claude"} in the same folder: a handoff from the checkpoint, last exchanges and git changes goes in as the linked agent's first message, and this one is parked`;
-  return `<div class="cm-item${busy ? " disabled" : ""}" data-action="${busy ? "" : "handoff"}" data-to="${to}" data-sid="${s.id}" title="${esc(title)}">${label}</div>`;
+  return Object.keys(HANDOFF_LABEL).filter((to) => to !== from).map((to) => {
+    const title = busy ? "It is in the middle of a turn — let it finish or stop it first"
+      : `Hand the work to ${HANDOFF_PROGRAM[to]} in the same folder: a handoff from the checkpoint, last exchanges and git changes goes in as the linked agent's first message, and this one is parked`;
+    return `<div class="cm-item${busy ? " disabled" : ""}" data-action="${busy ? "" : "handoff"}" data-to="${to}" data-sid="${s.id}" title="${esc(title)}">Continue in ${HANDOFF_LABEL[to]}</div>`;
+  }).join("");
 }
 async function handOff(sessionId, to) {
   const s = sessions.find((x) => x.id === sessionId);
@@ -2567,7 +2570,7 @@ async function handOff(sessionId, to) {
     });
     const out = await res.json().catch(() => ({}));
     if (!res.ok) { showCenterMessage(`Handoff not done — ${out.error || `HTTP ${res.status}`}`, "error"); return; }
-    showCenterMessage(`${s.name} handed off to ${out.peer.name} — the handoff goes in once ${to === "cursor" ? "cursor-agent" : "claude"} is at its prompt`, "info");
+    showCenterMessage(`${s.name} handed off to ${out.peer.name} — the handoff goes in once ${HANDOFF_PROGRAM[to] || to} is at its prompt`, "info");
     await fetchSessions();
     switchSession(out.peer.id);
   } catch (e) {

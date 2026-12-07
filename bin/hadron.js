@@ -558,13 +558,13 @@ async function main() {
       break;
     }
     case "handoff": {
-      // hadron handoff [name|id] --to cursor|claude [--launch <launcher>]
+      // hadron handoff [name|id] --to claude|cursor|codex [--launch <launcher>]
       const to = flags.to;
-      if (to !== "cursor" && to !== "claude") die("usage: hadron handoff [name|id] --to cursor|claude [--launch <launcher>]");
+      if (!["claude", "cursor", "codex"].includes(to)) die("usage: hadron handoff [name|id] --to claude|cursor|codex [--launch <launcher>]");
       const agent = await resolveTargetOrSelf(positional[0]);
       const out = await api("POST", `/api/sessions/${agent.id}/handoff`, { to, ...(typeof flags.launch === "string" ? { launchCommand: flags.launch } : {}) });
       console.log(`handed ${agent.name} off to ${out.peer.name} (${out.peer.id}, ${to})${out.created ? " — new agent" : ""}; ${agent.name} is parked`);
-      console.log(`handoff: ${out.file}${out.moved ? ` (${out.moved} queued message${out.moved > 1 ? "s" : ""} moved into it)` : ""} — it goes in as ${out.peer.name}'s first message once ${to === "cursor" ? "cursor-agent" : "claude"} is at its prompt`);
+      console.log(`handoff: ${out.file}${out.moved ? ` (${out.moved} queued message${out.moved > 1 ? "s" : ""} moved into it)` : ""} — it goes in as ${out.peer.name}'s first message once ${{ cursor: "cursor-agent" }[to] || to} is at its prompt`);
       break;
     }
     case "close": {
@@ -1232,9 +1232,9 @@ Commands:
   hadron park [name|id]                    fold an agent into its group's stale row (nothing is killed
                                            or archived; it comes back when it next needs you) (no arg = self)
   hadron unpark [name|id]                  unfold (no arg = self)
-  hadron handoff [name|id] --to cursor|claude [--launch L]
-                                           continue this agent's work on the other CLI (claude out of budget →
-                                           cursor-agent, and back): a handoff written from its checkpoint, last
+  hadron handoff [name|id] --to claude|cursor|codex [--launch L]
+                                           continue this agent's work on another CLI (claude out of budget →
+                                           cursor-agent or codex, and back): a handoff written from its checkpoint, last
                                            exchanges and git changes goes to a linked agent in the same cwd as
                                            its first message; the source is parked (no arg = self)
   hadron close [name|id ...]               archive agent(s): tmux dies, JSON kept (no arg = self;

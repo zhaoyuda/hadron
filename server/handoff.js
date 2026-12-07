@@ -132,10 +132,11 @@ export function grokExport(bin, id, cwd, exec = execFile) {
   });
 }
 
-const BACKEND_NAME = { claude: "Claude Code", cursor: "Cursor (cursor-agent)" };
+const BACKEND_NAME = { claude: "Claude Code", cursor: "Cursor (cursor-agent)", codex: "Codex (codex CLI)" };
+const SPEAKER = { claude: "Claude", cursor: "Cursor", codex: "Codex" };
 
 /**
- * The handoff prompt. `from`/`to` are "claude" | "cursor"; `source` is the
+ * The handoff prompt. `from`/`to` are "claude" | "cursor" | "codex"; `source` is the
  * agent record handing off; `changes` is gitChanges()'s result (or null);
  * `queued` the texts of messages that were waiting in its outbox.
  */
@@ -175,7 +176,7 @@ export function handoffText({ source, from, to, reason, exchanges = [], changes 
       L.push("**User:**");
       L.push(clip(x.user, EXCHANGE_TEXT_MAX));
       L.push("");
-      L.push(`**${from === "cursor" ? "Cursor" : "Claude"}:**`);
+      L.push(`**${SPEAKER[from] || from}:**`);
       L.push(x.reply ? clip(x.reply, EXCHANGE_TEXT_MAX) : "(no text reply — it was working with tools)");
     }
   }
@@ -192,9 +193,15 @@ export function handoffText({ source, from, to, reason, exchanges = [], changes 
   return out;
 }
 
-// The peer's id: <id>-cursor for a claude agent handing off; the way back
-// goes to the agent recorded on the handoff link.
+// The peer's id: <base>-cursor / <base>-codex for a handoff to those, the base
+// id for a handoff to claude (or <id>-claude when the agent has no suffix). The
+// way back normally goes to the agent recorded on the handoff link instead.
+// The family of linked agents a handoff moves between: alpha, alpha-cursor,
+// alpha-codex (and beta-claude for a cursor agent named beta) share "alpha".
+export const handoffFamily = (id) => String(id).replace(/-(?:cursor|codex|claude)$/, "");
 export function peerIdFor(id, to) {
-  const base = id.replace(/-cursor$/, "");
-  return to === "cursor" ? `${base}-cursor` : base === id ? `${id}-claude` : base;
+  // -claude is stripped too on the way to cursor/codex: beta-claude (the claude
+  // peer of cursor agent beta) hands to beta-codex, the family's one codex peer.
+  const base = id.replace(to === "claude" ? /-(?:cursor|codex)$/ : /-(?:cursor|codex|claude)$/, "");
+  return to === "claude" ? (base === id ? `${id}-claude` : base) : `${base}-${to}`;
 }
