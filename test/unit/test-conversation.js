@@ -28,7 +28,7 @@
  * Run: node test/unit/test-conversation.js
  */
 import "./hadron-home.js";
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { mkdtempSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, rmSync, renameSync } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
@@ -717,7 +717,7 @@ async function waitForServer() {
 async function main() {
   seed();
   server = spawn("node", [join(REPO, "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", CLAUDE_CONFIG_DIR: CONFIG },
+    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", CLAUDE_CONFIG_DIR: CONFIG, TMUX: "", HADRON_TMUX_SOCKET: join(WS, "tmux.sock") }, // private tmux (170 sessions left on the shared server before)
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
@@ -814,6 +814,7 @@ async function main() {
 
 main().catch((e) => { console.error(e); failed++; }).finally(async () => {
   if (server) { const gone = new Promise((r) => server.once("exit", r)); server.kill("SIGTERM"); await Promise.race([gone, sleep(3000)]); }
+  try { spawnSync("tmux", ["-S", join(WS, "tmux.sock"), "kill-server"], { env: { ...process.env, TMUX: "" } }); } catch {}
   rmSync(WS, { recursive: true, force: true }); rmSync(CONFIG, { recursive: true, force: true }); rmSync(DIR, { recursive: true, force: true });
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

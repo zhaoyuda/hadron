@@ -20,7 +20,7 @@
  * Run: node test/unit/test-changes.js
  */
 import "./hadron-home.js"; // private HADRON_HOME before any server spawns
-import { spawn, execFileSync } from "child_process";
+import { spawn, execFileSync, spawnSync } from "child_process";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, renameSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
@@ -107,7 +107,7 @@ console.log("[parsers]");
 async function main() {
   seedRepo(); seedAgents();
   server = spawn("node", [join(REPO, "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", CLAUDE_CONFIG_DIR: CONFIG },
+    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", CLAUDE_CONFIG_DIR: CONFIG, TMUX: "", HADRON_TMUX_SOCKET: join(WS, "tmux.sock") }, // private tmux: the agents' sessions never land on the shared server (416 left there before)
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
@@ -185,6 +185,7 @@ async function main() {
 
 main().catch((e) => { console.error(e); failed++; }).finally(() => {
   try { server?.kill("SIGKILL"); } catch {}
+  try { spawnSync("tmux", ["-S", join(WS, "tmux.sock"), "kill-server"], { env: { ...process.env, TMUX: "" } }); } catch {}
   try { rmSync(WS, { recursive: true, force: true }); rmSync(CONFIG, { recursive: true, force: true }); } catch {}
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
