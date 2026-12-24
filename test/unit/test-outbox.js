@@ -18,7 +18,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
-import { quotaResetAt, trackUsageLimit, usageReady, usageWire, usageLimitBlock, usageDueAt, markUsageTry, USAGE_GRACE_MS, USAGE_RETRY_MS } from "../../server/outbox.js";
+import { quotaResetAt, trackUsageLimit, usageReady, usageWire, usageLimitBlock, usageDueAt, markUsageTry, usageStopReason, USAGE_GRACE_MS, USAGE_RETRY_MS } from "../../server/outbox.js";
 import { detectState, usageWindowHead } from "../../server/state-detector.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -58,13 +58,14 @@ for (const [to, from] of [["model.txt", "blocked-model-issue.txt"], ["ratelim.tx
   writeFileSync(join(T, to), readFileSync(new URL(`./fixtures/state-detector/${from}`, import.meta.url), "utf-8").split("\n").filter((l) => l.trim()).slice(-14).join("\n") + "\n");
 }
 // The subscription window's usage limit at claude's empty prompt (the goal-paused
-// fixture's head with claude's "usage limit reached" wording — test-state-eval's
-// string), the same with a draft in the box, and the same screen with a login
-// error in its place.
+// fixture's head with claude's "usage limit reached · send a message after it
+// resets …" wording — test-state-eval's string, the variant claude does not get
+// past by itself), the same with a draft in the box, and the same screen with a
+// login error in its place.
 {
   const gp = readFileSync(new URL("./fixtures/state-detector/blocked-goal-paused-rate-limited.txt", import.meta.url), "utf-8").split("\n").filter((l) => l.trim()).slice(-14).join("\n") + "\n";
-  writeFileSync(join(T, "window.txt"), gp.replace("the request was rate limited", "usage limit reached"));
-  writeFileSync(join(T, "windowdraft.txt"), gp.replace("the request was rate limited", "usage limit reached").replace(/^❯[ \u00a0]$/m, "❯ half-typed thought"));
+  writeFileSync(join(T, "window.txt"), gp.replace("the request was rate limited · send a message to retry", "usage limit reached · send a message after it resets to continue automatic retries"));
+  writeFileSync(join(T, "windowdraft.txt"), gp.replace("the request was rate limited · send a message to retry", "usage limit reached · send a message after it resets to continue automatic retries").replace(/^❯[ \u00a0]$/m, "❯ half-typed thought"));
   writeFileSync(join(T, "login.txt"), gp.replace(/^.*Goal paused.*$/m, "● Please run /login · API Error: 401"));
   // claude's "You've hit your session limit · resets …" screen (test-state-eval fixture).
   writeFileSync(join(T, "session.txt"), readFileSync(new URL("./fixtures/state-detector/blocked-session-limit.txt", import.meta.url), "utf-8").split("\n").filter((l) => l.trim()).slice(-14).join("\n") + "\n");
@@ -245,8 +246,24 @@ function pureUsage() {
   ok(quotaResetAt(both, now) === now + 9000 * 1000, "a head naming no window (goal paused), two windows used up → the LATER reset");
   ok(quotaResetAt(both, now, { window: "five_hour" }) === now + 600 * 1000, "a session / 5-hour head → the five_hour window's reset, not the weekly one");
   ok(quotaResetAt(q(full("seven_day", now / 1000 + 9000)), now, { window: "five_hour" }) === null, "…and only five_hour: a used-up weekly window alone is no reset for a session head");
-  ok(quotaResetAt(both, now, { since: now + 5 * 60000 }) === null && quotaResetAt(both, now, { since: now + 30000 }) === now + 9000 * 1000 && quotaResetAt({ windows: both.windows }, now, { since: now }) === null,
-    "a receipt written before the block began (beyond the 60-s slack), or without `at`, gives no reset");
+  // The receipt's own `at` is no test: the sink rewrites an unchanged picture
+  // only every 5 min, and a restart during the block moves usageSince.
+  {
+    const early = { at: new Date(now - 3 * 60000).toISOString(), windows: [full("five_hour", now / 1000 + 600)] };
+    ok(quotaResetAt(early, now, { window: "five_hour", since: now }) === now + 600 * 1000, "a receipt written 3 min before the block, its window at the limit with a reset to come → that reset");
+    const later = now + 20 * 60000; // Hadron restarted 20 min into the block: usageSince = the restart
+    const longer = { at: early.at, windows: [full("five_hour", now / 1000 + 3600)] };
+    ok(quotaResetAt(longer, later, { window: "five_hour", since: later }) === now + 3600 * 1000, "a restart during the block (usageSince = the restart) → the same receipt arms again");
+    const gone = { at: new Date(now - 4 * 3600000).toISOString(), windows: [full("five_hour", now / 1000 - 60)] };
+    ok(quotaResetAt(gone, now, { since: now }) === null, "a receipt whose window reset before the block began → nothing");
+    ok(quotaResetAt(q(full("five_hour", now / 1000 + 600)), now, { since: now + 600 * 1000 }) === null, "a reset not after the block's start is not this block's reset");
+    const t = { state: "blocked", blockReason: "Usage limit", usageWindow: "five_hour", usageSince: now };
+    trackUsageLimit(t, early, now + 1000, { armed: true });
+    ok(t.usageResetAt === now + 600 * 1000, "trackUsageLimit arms from a receipt written before the block");
+    const r = { state: "blocked", blockReason: "Usage limit", usageWindow: "five_hour" };
+    trackUsageLimit(r, longer, later, { armed: true });
+    ok(r.usageSince === later && r.usageResetAt === now + 3600 * 1000, "…and after a restart (a fresh session picture) from the same receipt");
+  }
   const s = { state: "blocked", blockReason: "Usage limit", usageWindow: "five_hour" };
   ok(usageLimitBlock(s) && !usageLimitBlock({ ...s, backend: "cursor" }) && !usageLimitBlock({ ...s, dialog: { key: "x" } }) && !usageLimitBlock({ ...s, blockReason: "Model unavailable" }),
     "usageLimitBlock: claude only, no dialog, Usage limit only");
@@ -268,6 +285,12 @@ function pureUsage() {
   ok(usageDueAt(s, "e2") === null && !usageReady(s, second, "e2"), "…never for the next entry (the first one gone from the head of the queue)");
   s.outbox = [{ id: "e1", state: "queued" }];
   ok(usageWire(s, first + 10).retry === true && usageWire(s, first + 10).sendAt === new Date(second).toISOString(), "…the wire says it is the retry");
+  // A stale entry (written for an earlier conversation) ahead of it is not the
+  // head — the dispatcher skips it, and so does the wire.
+  s.outbox = [{ id: "old", state: "queued", conversationId: "conv-a" }, { id: "e1", state: "queued", conversationId: "conv-b" }];
+  ok(usageWire(s, first + 10, "conv-b").retry === true && !usageWire(s, first + 10, "conv-b").gaveUp && usageDueAt(s, undefined, "conv-b") === second && usageStopReason(s, undefined, "conv-b") === null,
+    "a stale queued entry ahead of the one the attempt was for → still the retry, not \"no longer first\"");
+  s.outbox = [{ id: "e1", state: "queued" }];
   trackUsageLimit(s, q(full("five_hour", (now + 60000) / 1000)), first + 10, { armed: true });
   ok(usageDueAt(s, "e1") === second, "the same reset read again changes nothing");
   markUsageTry(s, "e1", false, second);
@@ -303,25 +326,29 @@ function pureUsage() {
   for (const [name, kind] of [
     ["blocked-session-limit", "five_hour"],            // "You've hit your session limit · resets …"
     ["blocked-5hour-limit", "five_hour"],              // "You've hit your 5-hour limit · resets …"
-    ["blocked-goal-paused-usage-limit", "any"],        // "Goal paused · usage limit reached · …"
+    ["blocked-goal-paused-usage-limit-send", "any"],   // "Goal paused · usage limit reached · send a message after it resets …"
   ]) {
     const v = detectState(usageFix(name));
     ok(v.state === "blocked" && v.blockReason === "Usage limit" && v.usageWindow === kind, `arms    ${name} → usageWindow ${kind} (${v.state} ${v.blockReason} ${v.usageWindow})`);
     ok(usageWindowHead(usageFix(name).find((l) => /hit your|Goal paused/.test(l))) === kind, `…usageWindowHead on its line → ${kind}`);
   }
-  // Block, never arm: a model's own limit, credits, spend caps, budgets, rate limits, retry banners.
-  for (const name of ["blocked-fable-limit", "blocked-usage-limit-bare", "blocked-out-of-credits", "blocked-org-out-of-credits", "blocked-org-credit-cap",
+  // Block, never arm: a model's own limit, credits, spend caps, budgets, rate limits, retry banners,
+  // and the goal notice that says claude continues by itself at the reset.
+  for (const name of ["blocked-goal-paused-usage-limit", "blocked-fable-limit", "blocked-usage-limit-bare", "blocked-out-of-credits", "blocked-org-out-of-credits", "blocked-org-credit-cap",
     "blocked-shared-budget", "blocked-goal-paused-rate-limited", "blocked-goal-paused-wrapped-45", "blocked-retry-banner-dot-in-message", "blocked-retry-banner-truncated-head"]) {
     const v = detectState(usageFix(name));
     ok(v.state === "blocked" && v.blockReason === "Usage limit" && !v.usageWindow, `no arm  ${name} (blocked Usage limit, usageWindow ${v.usageWindow})`);
   }
   // A reply quoting the line, and the line above a later prompt: not blocked at all.
-  for (const name of ["idle-session-limit-quoted", "idle-session-limit-answered"]) {
+  // Nor the words without claude's bullet: a reply's continuation line, a lone reply line, a draft in the box.
+  for (const name of ["idle-session-limit-quoted", "idle-session-limit-answered", "idle-session-limit-continuation", "idle-usage-limit-reply-line", "idle-session-limit-draft"]) {
     const v = detectState(usageFix(name));
     ok(v.state !== "blocked" && !v.usageWindow, `no block ${name} (${v.state})`);
   }
   // Heads with no evidence of claude printing them never arm (and model limits never do).
-  for (const line of ["● Session limit reached · resets 5pm", "● Weekly limit reached · resets Fri 5pm", "● Opus limit reached", "● You've hit your Opus limit · resets 1am (UTC). /model to switch models.", "✻ Session limit reached · Retrying in 3s (5pm) · attempt 3/10"])
+  for (const line of ["● Session limit reached · resets 5pm", "● Weekly limit reached · resets Fri 5pm", "● Opus limit reached", "● You've hit your Opus limit · resets 1am (UTC). /model to switch models.", "✻ Session limit reached · Retrying in 3s (5pm) · attempt 3/10",
+    "∴ Goal paused · usage limit reached · continues automatically when it resets", "∴ Goal paused · usage limit reached", "● Usage limit reached · set to continue automatically 5pm",
+    "  You've hit your session limit · resets 4pm"])
     ok(usageWindowHead(line) === null, `no arm  ${line.slice(0, 70)}`);
 }
 
@@ -651,6 +678,9 @@ async function main() {
   ok(typed().filter((l) => l === "u-first").length === 1 && !typed().includes("u-second"), "…exactly once, the next entry waits (claude is back on the limit)");
   ok(await until(async () => (await listed(g_uid))?.usageLimit?.gaveUp === true, 3000), "…the wire says Hadron gave up on this reset");
   ok(/met the limit again/.test((await listed(g_uid)).usageLimit?.stopReason || ""), `…and why (${(await listed(g_uid)).usageLimit?.stopReason})`);
+  g_doc = (await api("GET", "/api/doctor")).json?.agents?.find((x) => x.id === g_uid);
+  ok(g_doc && /nothing more is sent after the usage-limit reset — .*met the limit again.*queued messages go when claude is back at its prompt/.test(g_doc.finding?.message) && g_doc.finding?.level !== "green",
+    `…doctor has the gave-up note (${g_doc?.finding?.level})`);
   const g_u3 = rid();
   a = await msg(g_uid, { text: "u-third", requestId: g_u3, when: "auto" });
   await sleep(6000);

@@ -12,7 +12,7 @@
  *     of resetsAt; "Fri HH:MM" when the reset is not today), "Send now" still
  *     offered; the row after it says it follows the first; retry → "Still on the
  *     limit · trying once more at …", gaveUp → "Not sent after the limit reset —
- *     <stopReason>; send it yourself", holdReason → "Limit reset · waiting for claude's prompt — <why>";
+ *     <stopReason>. Still queued: it goes when claude is back at its prompt, or use Send now / Edit / ×", holdReason → "Limit reset · waiting for claude's prompt — <why>";
  *     resetsAt null → "Waiting for the usage limit — reset time unknown"
  *   - the live line offers one "Continue in …" button per handoffTo entry, a
  *     click POSTs /handoff {to}, every button is disabled while the request is
@@ -124,7 +124,7 @@ try {
   r.ok(await until(async () => (await row.textContent()).includes(`Still on the limit · trying once more at ${when(new Date(+resetsAt + 15 * 60000))}`)),
     `retry → the row says the one more attempt (${await row.textContent()})`);
   usage = { resetsAt: resetsAt.toISOString(), sendAt: null, gaveUp: true, stopReason: "the message sent after the reset met the limit again — nothing more is sent for this reset" };
-  r.ok(await until(async () => (await row.textContent()).includes("Not sent after the limit reset — the message sent after the reset met the limit again — nothing more is sent for this reset; send it yourself")), `gaveUp → the row says so, with the server's reason (${await row.textContent()})`);
+  r.ok(await until(async () => (await row.textContent()).includes("Not sent after the limit reset — the message sent after the reset met the limit again — nothing more is sent for this reset. Still queued: it goes when claude is back at its prompt, or use Send now / Edit / ×")), `gaveUp → the row says so, with the server's reason (${await row.textContent()})`);
   usage = { resetsAt: resetsAt.toISOString(), sendAt: usage.sendAt, holdReason: "a dialog is on screen" };
   r.ok(await until(async () => (await row.textContent()).includes("Limit reset · waiting for claude's prompt — a dialog is on screen")), `holdReason → the row says why it waits (${await row.textContent()})`);
 

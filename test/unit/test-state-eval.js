@@ -220,19 +220,28 @@ const EXPECTED = {
   // box). Wording from claude's own isApiErrorMessage records: "You've hit your session
   // limit · resets <time> (UTC)" (2.1.170-2.1.304), "…your 5-hour limit · …" (2.1.323),
   // "…your Fable limit · resets <date>, <time> (UTC). /model to switch models."
-  // (2.1.323-2.1.333); "You've hit your usage limit" and the /goal "usage limit reached ·
-  // continues automatically when it resets" are strings of the 2.1.357 bundle. Everything
+  // (2.1.323-2.1.333); "You've hit your usage limit" and the two /goal "usage limit
+  // reached · continues automatically when it resets" / "· send a message after it
+  // resets to continue automatic retries" are strings of the 2.1.357 bundle. Everything
   // else on these screens is invented. Which of them arm the outbox's timed send is
   // test-outbox 0b.
   "blocked-session-limit":             { state: "blocked", blockReason: "Usage limit" },
+  // the composer border wider than the pane wraps onto a second row (an 80-column pane): still above the composer
+  "blocked-session-limit-wrapped-border": { state: "blocked", blockReason: "Usage limit" },
   "blocked-5hour-limit":               { state: "blocked", blockReason: "Usage limit" },
   "blocked-fable-limit":               { state: "blocked", blockReason: "Usage limit" },
   "blocked-usage-limit-bare":          { state: "blocked", blockReason: "Usage limit" },
   "blocked-goal-paused-usage-limit":   { state: "blocked", blockReason: "Usage limit" },
+  "blocked-goal-paused-usage-limit-send": { state: "blocked", blockReason: "Usage limit" },
   // …a reply quoting the line (indented under its bullet) and the line above a later
   // prompt that answered it are not the block
   "idle-session-limit-quoted":         { state: null },
   "idle-session-limit-answered":       { state: null },
+  // …nor a "You've hit your … limit" without claude's ● bullet: a reply's 2-space
+  // continuation line quoting it, a lone reply line, or a draft in the composer box
+  "idle-session-limit-continuation":   { state: null },
+  "idle-usage-limit-reply-line":       { state: null },
+  "idle-session-limit-draft":          { state: null },
   // the window is full: claude refuses the turn locally ("<synthetic>" record) and draws
   // "⎿  Context limit reached · /compact or /clear to continue" or "Prompt is too long";
   // "Context full", never "Usage limit" (the text carries "limit reached")

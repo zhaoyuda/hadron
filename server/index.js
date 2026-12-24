@@ -1102,18 +1102,24 @@ app.get("/api/doctor", async (req, res) => {
       finding.message += " · waiting on a usage limit, and no quota receipt exists — queued messages are not sent at the reset (`hadron quota --install` installs the statusline sink)";
       if (finding.level !== "red") finding.level = "yellow";
     }
-    // …and with a receipt that gives no reset for this block (written before it
-    // began, or no used-up window of the kind the head names) nothing is sent either.
+    // …and with a receipt that gives no reset for this block (no used-up window
+    // of the kind the head names with a reset still to come) nothing is sent either.
     else if (usageLimitBlock(session) && session.usageArmed && !session.usageResetAt) {
-      finding.message += " · waiting on a usage limit, but claude's quota receipt gives no reset time for it (older than the block, or no used-up window) — queued messages are not sent at the reset";
+      finding.message += " · waiting on a usage limit, but claude's quota receipt gives no reset time for it (no used-up window with a reset to come) — queued messages are not sent at the reset";
       if (finding.level !== "red") finding.level = "yellow";
     }
     if (usageLimitBlock(session) && session.usageHold) {
-      const due = usageDueAt(session);
+      const due = usageDueAt(session, undefined, currentConversationId(session));
       if (due !== null && Date.now() - due > USAGE_HOLD_WARN_MS) {
         finding.message += ` · the usage limit has reset but the queued message is still held — ${session.usageHold.reason}`;
         if (finding.level !== "red") finding.level = "yellow";
       }
+    }
+    // The timed send gave up on this reset: queued messages wait for claude's prompt.
+    const usageW = usageLimitBlock(session) ? usageWire(session, Date.now(), currentConversationId(session)) : undefined;
+    if (usageW?.gaveUp) {
+      finding.message += ` · nothing more is sent after the usage-limit reset — ${usageW.stopReason || "no attempt left"}; queued messages go when claude is back at its prompt`;
+      if (finding.level !== "red") finding.level = "yellow";
     }
     if (session.outboxCaptureFails) {
       finding.message += ` · the pane could not be captured ${session.outboxCaptureFails}× in a row — queued chat messages are held until it can (tmux busy? see the tmux row)`;
@@ -1575,7 +1581,7 @@ function resolvedSession(s, { authenticated = false } = {}) {
     // Blocked on claude's usage limit: when Hadron will send the queued
     // messages (the reset from the statusline receipt + grace; resetsAt null =
     // not known), and why a due send is still held once that has lasted.
-    ...(authenticated && usageLimitBlock(s) ? { usageLimit: usageWire(s) } : {}),
+    ...(authenticated && usageLimitBlock(s) ? { usageLimit: usageWire(s, Date.now(), currentConversationId(s)) } : {}),
     ...(dr ? { draft: { revision: dr.revision, deviceId: dr.deviceId, updatedAt: dr.updatedAt, conversationId: dr.conversationId, chars: dr.text.length, attachments: dr.attachments.length, ...(dr.stale ? { stale: true } : {}) } } : {}),
     // `files` (what the session edited — file paths, not conversation, but
     // still the agent's private business): token-bearing readers only. A path
@@ -2701,7 +2707,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
         if (usage) {
           s.outboxHoldRetryAt = Date.now() + 2000;
           if (!s.usageHold || s.usageHold.reason !== usageHold) s.usageHold = { reason: usageHold, since: Date.now() };
-          const due = usageDueAt(s);
+          const due = usageDueAt(s, entry.id);
           if (due !== null && Date.now() - due > USAGE_HOLD_WARN_MS) {
             warnOnce(`usage-hold:${s.id}`, `[outbox] ${s.id}: the usage limit has reset but the queued message is still held — ${usageHold}; \`hadron doctor\` has the note`);
           }

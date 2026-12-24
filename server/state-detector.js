@@ -355,13 +355,6 @@ const API_ERROR_LINE_RE = new RegExp(
     "(?:Error: )?no healthy deployments\\b",
     "You've hit your (?:channel's )?(?:fast|monthly spend) limit(?: ·|\\.|$)",
     "You've hit your team's shared budget(?: ·|\\.|$)",
-    // claude's subscription / model limits, drawn as "● You've hit your session limit ·
-    // resets 4:50pm (UTC)" (isApiErrorMessage records of claude 2.1.170-2.1.304), "…your
-    // 5-hour limit · resets 6:30am (UTC)" (2.1.323), "…your Fable limit · resets Nov 25,
-    // 1am (UTC). /model to switch models." (2.1.323-2.1.333); "Opus limit" / "Sonnet
-    // limit" and "You've hit your usage limit" / "…your limit" are strings of the 2.1.357
-    // bundle beside them. No weekly head was found in any of these sources.
-    "You've hit your (?:(?:session|5-hour|Fable|Opus|Sonnet|usage) )?limit(?: ·|$)",
     "You're out of usage credits(?: ·|\\.|$)",
     "Your organization is out of usage credits(?: ·|\\.|$)",
     "Your organization's usage credit cap is reached(?: for |$)",
@@ -428,14 +421,40 @@ function underToolCall(lines, i) {
   }
   return false;
 }
+// claude's subscription / model limits, drawn as "● You've hit your session limit ·
+// resets 4:50pm (UTC)" (isApiErrorMessage records of claude 2.1.170-2.1.304), "…your
+// 5-hour limit · resets 6:30am (UTC)" (2.1.323), "…your Fable limit · resets Nov 25,
+// 1am (UTC). /model to switch models." (2.1.323-2.1.333); "Opus limit" / "Sonnet
+// limit" and "You've hit your usage limit" / "…your limit" are strings of the 2.1.357
+// bundle beside them. No weekly head was found in any of these sources. Stricter than
+// API_ERROR_LINE_RE, because these words are ordinary prose an agent writes and quotes:
+// claude's ● / ⏺ bullet at column 0 (never the 2-space indent), AND the message is the
+// last thing drawn above the composer — after its own wrapped lines only blank rows
+// (and claude's "✻ <Verb> for 1m 3s" turn-duration line) until the box's upper ────
+// border with the ❯ row under it (lastAboveComposer). A
+// reply's continuation line quoting the words, a lone reply line, and a draft typed
+// into the box (rows below that border) never match.
+const SUB_LIMIT_RE = /^[●⏺]\uFE0F? ?You've hit your (?:(?:session|5-hour|Fable|Opus|Sonnet|usage) )?limit(?: ·|$)/;
+const RULE_RE = /^\s*─{8,}\s*$/;
+const TURN_TIME_RE = /^[✻✶✢✳✽] [A-Z][a-z]+ for \d+(?:\.\d+)?[smh](?: \d+[sm])*\s*$/;
+function lastAboveComposer(lines, j) {
+  while (j < lines.length && (!lines[j].trim() || TURN_TIME_RE.test(lines[j]))) j++;
+  if (j >= lines.length) return false;
+  if (/^❯/.test(lines[j])) return true;
+  if (!RULE_RE.test(lines[j])) return false;
+  while (j < lines.length && RULE_RE.test(lines[j])) j++; // a border wider than the pane wraps onto a second row
+  return j < lines.length && /^❯/.test(lines[j]);
+}
 function findApiError(lines) {
   for (let i = lines.length - 1; i >= 0; i--) {
     if (/^ {0,2}⎿/.test(lines[i]) && underToolCall(lines, i)) continue;
     if (isApiErrorLine(lines[i])) return lines[i];
     if (!/^[●⏺⚠∴∷∵]/.test(lines[i])) continue;
     let block = lines[i];
-    for (let j = i + 1; j < lines.length && /^ {2}[^\s⎿]/.test(lines[j]); j++) block += " " + lines[j].slice(2);
+    let j = i + 1;
+    for (; j < lines.length && /^ {2}[^\s⎿]/.test(lines[j]); j++) block += " " + lines[j].slice(2);
     if (block !== lines[i] && API_ERROR_LINE_RE.test(block)) return block;
+    if (SUB_LIMIT_RE.test(block) && lastAboveComposer(lines, j)) return block;
   }
   return null;
 }
@@ -483,15 +502,22 @@ function truncatedLimitHead(line) {
   return LIMIT_HEADS.some((h) => h.startsWith(head));
 }
 // The usage-limit heads that describe the SUBSCRIPTION window (the one claude's
-// statusline receipt reports, server/quota.js) on a message claude does not retry
-// itself, and which of the receipt's windows each names: "You've hit your session
-// limit · resets …" and "You've hit your 5-hour limit · …" → five_hour; "/goal
-// paused · usage limit reached" names none → "any" (the latest reset of a full
-// window). A model's own limit (Fable / Opus / Sonnet), "usage limit", credits,
-// spend caps, organisation / team budgets, a 429 / rate limit and every ✻ retry
-// banner are "Usage limit" too but not this: the receipt says nothing about them.
-// Only the outbox's timed send reads it (usageWindow on the 5d verdict).
-const USAGE_WINDOW_RE = /^(?:[●⏺⚠∴∷∵]\uFE0F? ?| {0,2})(?:Goal paused · usage limit reached\b|You've hit your (session|5-hour) limit(?: ·|$))/;
+// statusline receipt reports, server/quota.js) on a message claude does not get
+// past by itself, and which of the receipt's windows each names: "● You've hit
+// your session limit · resets …" and "● You've hit your 5-hour limit · …" →
+// five_hour; "∴ Goal paused · usage limit reached · send a message after it
+// resets to continue automatic retries" names none → "any" (the latest reset of a
+// full window). Heads that say claude continues by itself — "Goal paused · usage
+// limit reached · continues automatically when it resets", "Usage limit reached ·
+// set to continue automatically …" — never arm: claude resumes the turn at the
+// reset and the ordinary dispatcher then pastes queued messages mid-turn; a send
+// of Hadron's own would race claude's. A goal notice whose tail is cut off or
+// missing does not arm either. A model's own limit (Fable / Opus / Sonnet),
+// "usage limit", credits, spend caps, organisation / team budgets, a 429 / rate
+// limit and every ✻ retry banner are "Usage limit" too but not this: the receipt
+// says nothing about them. Only the outbox's timed send reads it (usageWindow on
+// the 5d verdict).
+const USAGE_WINDOW_RE = /^(?:[●⏺]\uFE0F? ?You've hit your (session|5-hour) limit(?: ·|$)|[●⏺⚠∴∷∵]\uFE0F? ?Goal paused · usage limit reached · send a message after it resets\b)/;
 export function usageWindowHead(line) {
   if (typeof line !== "string" || apiErrorReason(line) !== "Usage limit") return null;
   const m = USAGE_WINDOW_RE.exec(line);

@@ -1504,7 +1504,7 @@ function chatComposer(el, m, sessionId, { list }) {
       .find((r) => r.state === "queued" && !r.stale && !r.idleOnly);
     if (head && head.id !== row.id) return "Follows the first queued message";
     if (u.holdReason) return `Limit reset · waiting for claude's prompt — ${u.holdReason}`;
-    if (u.gaveUp) return `Not sent after the limit reset — ${u.stopReason || "no attempt left"}; send it yourself`;
+    if (u.gaveUp) return `Not sent after the limit reset — ${u.stopReason || "no attempt left"}. Still queued: it goes when claude is back at its prompt, or use Send now / Edit / ×`;
     const t = u.retry ? (u.sendAt ? new Date(u.sendAt) : null) : (u.resetsAt ? new Date(u.resetsAt) : null);
     if (!t || !Number.isFinite(t.getTime())) return "Waiting for the usage limit — reset time unknown";
     return u.retry ? `Still on the limit · trying once more at ${chatWhen(t)}` : `Send when the limit resets · ${chatWhen(t)}`;
