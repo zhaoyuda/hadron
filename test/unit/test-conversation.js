@@ -126,6 +126,13 @@ console.log("\n[model + effort — the composer bar]");
   ok(conv.effort === "xhigh", `"Set effort level to xhigh…" → ${conv.effort}`);
   ingestRecord(conv, user("<local-command-stdout>Set effort level to turbo</local-command-stdout>", 6));
   ok(conv.effort === "xhigh", "an effort level outside low…max/auto is ignored");
+  ingestRecord(conv, user("<local-command-stdout>Set model to Opus 5.5\nand some other output</local-command-stdout>", 6));
+  ok(conv.model === "Sonnet 5.5", `a "Set model to …" output running over more than one line moves nothing (${JSON.stringify(conv.model)})`);
+  ingestRecord(conv, user("<local-command-stdout>Kept model as Haiku\r\n</local-command-stdout>", 6));
+  ok(conv.model === "Haiku", `a trailing line break is trimmed away (${JSON.stringify(conv.model)})`);
+  ingestRecord(conv, user("<local-command-stdout>Kept model as Sonnet 5.5\u2028x</local-command-stdout>", 6));
+  ok(conv.model === "Haiku", `…and a line separator inside the label refuses it too (${JSON.stringify(conv.model)})`);
+  ingestRecord(conv, user("<local-command-stdout>Kept model as Sonnet 5.5</local-command-stdout>", 6));
   ingestRecord(conv, user("Set model to Evil", 7));
   ok(conv.model === "Sonnet 5.5", "a prompt that merely says \"Set model to …\" is not claude's output");
   ingestRecord(conv, asst([{ type: "text", text: "ok" }], 8, "mm3", { stop: "end_turn", effort: "medium" }));
@@ -171,6 +178,15 @@ console.log("\n[a ! command (bash mode) is a command item + its output]");
   ok(conv.items[5].text === "a\nb" && conv.items[6].text === "only err" && conv.items[7].text === "x", "a newline between the tags, stderr alone, stdout alone");
   ingestRecord(conv, user("see <bash-input>x</bash-input>", 10));
   ok(conv.items[8].kind === "user", "a prompt that merely quotes the tags stays a prompt");
+  // the envelopes are parsed in linear time: a prompt of 20k spaces between or
+  // after the tags reads at once (review 2026-12-24, Opus O4)
+  const sp = " ".repeat(20_000);
+  const hostile = [`<bash-stdout>${sp}x`, `<bash-stdout></bash-stdout>${sp}x`, `${sp}x`, `<bash-input>${sp}x`, `<local-command-stdout>${sp}x`, `<bash-stdout>a</bash-stdout>${sp}<bash-stderr>b</bash-stderr>${sp}`];
+  let worst = 0;
+  for (const [k, t] of hostile.entries()) { const t0 = performance.now(); ingestRecord(conv, user(t, 20 + k)); worst = Math.max(worst, performance.now() - t0); }
+  ok(worst < 20, `a 20k-space envelope reads in ${worst.toFixed(1)} ms (limit 20)`);
+  ok(conv.items.at(-1).kind === "output" && conv.items.at(-1).text === "a\nb", "…and the well-formed one with spaces around the tags is still stdout + stderr");
+  ok(conv.items.at(-2).kind !== "output", "…an unclosed envelope is no output");
 }
 
 console.log("\n[command output without terminal escapes]");

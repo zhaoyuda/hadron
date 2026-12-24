@@ -263,6 +263,39 @@ console.log("attention revision (no tmux needed)");
   const answered = { id: "boot4", state: "idle", attentionRev: 2, ackRev: 1, attentionState: "done" };
   new StateDetector("boot4", answered, { poll: false })._setState("working");
   ok(answered.attentionRev === 2 && answered.ackRev === 2 && !needsAttention(answered), "a first verdict of working on an unread agent acks it (the operator answered while the server was down)");
+
+  // The rule holds once per server boot per agent: a monitor rebuilt mid-run
+  // (backend follow, restore → stopMonitor + startMonitor) is no boot.
+  const rebuilt = { id: "boot5", state: "idle", attentionRev: 3, ackRev: 3, attentionState: "done" };
+  new StateDetector("boot5", rebuilt, { poll: false })._setState("done");
+  ok(rebuilt.attentionRev === 3 && !needsAttention(rebuilt), "boot5's first detector: first verdict == attentionState → no raise");
+  // the restarted monitor gets a NEW session object for the same id (restore reloads the record)
+  const rebuiltAgain = { id: "boot5", state: "idle", attentionRev: 3, ackRev: 3, attentionState: "done" };
+  new StateDetector("boot5", rebuiltAgain, { poll: false })._setState("done");
+  ok(rebuiltAgain.attentionRev === 4 && needsAttention(rebuiltAgain), "a second detector for the same agent in the same boot: done is an entry, raised (4 > 3)");
+  // The exemption is used by the first CONCLUSIVE observation, an unchanged idle
+  // prompt included: idle at boot (acked block), ten idle polls, the monitor is
+  // rebuilt, a new dialog is an entry.
+  const atPrompt = { state: null, promptVisible: true };
+  const dialogSnap = { state: "blocked", blockReason: "Needs input" };
+  const quiet = { id: "boot7", state: "idle", attentionRev: 5, ackRev: 5, attentionState: "blocked" };
+  const q1 = new StateDetector("boot7", quiet, { poll: false });
+  for (let i = 0; i < 10; i++) q1._applySnap("claude", atPrompt, false);
+  ok(quiet.state === "idle" && quiet.attentionRev === 5, "boot7: ten idle polls at boot change nothing");
+  const quiet2 = { id: "boot7", state: "idle", attentionRev: 5, ackRev: 5, attentionState: "blocked" };
+  const q2 = new StateDetector("boot7", quiet2, { poll: false });
+  q2.stateEnteredAt = 0;
+  q2._applySnap("claude", dialogSnap, false); q2._applySnap("claude", dialogSnap, false);
+  ok(quiet2.state === "blocked" && quiet2.attentionRev === 6 && needsAttention(quiet2), `…rebuilt detector, a new dialog → raised (rev ${quiet2.attentionRev})`);
+  // an inconclusive observation does not use it
+  const inc = { id: "boot8", state: "idle", attentionRev: 5, ackRev: 5, attentionState: "blocked" };
+  const i1 = new StateDetector("boot8", inc, { poll: false });
+  i1._applySnap("claude", { state: "inconclusive" }, false);
+  i1._applySnap("claude", dialogSnap, false); i1._applySnap("claude", dialogSnap, false);
+  ok(inc.attentionRev === 5 && !needsAttention(inc), "boot8: an inconclusive read first, then the same block → still the boot re-recognition");
+  const fresh = { id: "boot6", state: "idle", attentionRev: 3, ackRev: 3, attentionState: "done" };
+  new StateDetector("boot6", fresh, { poll: false })._setState("done");
+  ok(fresh.attentionRev === 3, "…another agent's first detector still gets the boot rule");
 }
 
 if (!haveTmux) {

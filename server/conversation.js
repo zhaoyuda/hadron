@@ -189,9 +189,32 @@ function wTake(conv, L, key, quiet = false) {
   return [got, ev];
 }
 // A `! command` run at claude's prompt (bash mode): the command, then what it printed.
-const BASH_IN_RE = /^<bash-input>([\s\S]*?)<\/bash-input>\s*$/;
-const BASH_OUT_RE = /^(?:<bash-stdout>([\s\S]*?)<\/bash-stdout>)?\s*(?:<bash-stderr>([\s\S]*?)<\/bash-stderr>)?\s*$/;
-const STDOUT_RE = /^<local-command-stdout>([\s\S]*?)<\/local-command-stdout>\s*$/;
+// Parsed by hand (indexOf / trimEnd): a regex with a lazy body and a `\s*$`
+// tail backtracks quadratically over a long run of blanks.
+// The text of one <tag>…</tag> envelope that is the whole text (blanks after it
+// allowed), or null.
+function wholeEnvelope(text, tag) {
+  const t = text.trimEnd(), open = `<${tag}>`, close = `</${tag}>`;
+  if (!t.startsWith(open) || !t.endsWith(close) || t.length < open.length + close.length) return null;
+  return t.slice(open.length, t.length - close.length);
+}
+function bashInput(text) { const v = wholeEnvelope(text, "bash-input"); return v === null ? null : [text, v]; }
+// <bash-stdout>…</bash-stdout>, blanks, <bash-stderr>…</bash-stderr> — either
+// part optional, nothing else: [whole, stdout | undefined, stderr | undefined] or null.
+function bashOutput(text) {
+  const t = text.trimEnd(), o = "<bash-stdout>", c = "</bash-stdout>";
+  if (t.startsWith(o)) {
+    for (let at = t.indexOf(c, o.length); at !== -1; at = t.indexOf(c, at + 1)) {
+      const rest = t.slice(at + c.length).trimStart();
+      const err = rest ? wholeEnvelope(rest, "bash-stderr") : undefined;
+      if (err !== null) return [text, t.slice(o.length, at), err];
+    }
+    return null;
+  }
+  const err = wholeEnvelope(t, "bash-stderr");
+  return err === null ? null : [text, undefined, err];
+}
+function localStdout(text) { const v = wholeEnvelope(text, "local-command-stdout"); return v === null ? null : [text, v]; }
 
 export function conversationIdFor(sessionId) {
   if (typeof sessionId !== "string" || !sessionId) return null;
@@ -200,12 +223,23 @@ export function conversationIdFor(sessionId) {
 
 // What /model and /effort print: the new setting shows before the next reply.
 const EFFORT_RE = /^(low|medium|high|xhigh|max|auto)$/;
-const SET_MODEL_RE = /^(?:Set model to|Kept model as)\s+(.+?)(?:\s+and saved as your default for new sessions)?\s*$/;
+const SET_MODEL_HEADS = ["Set model to", "Kept model as"];
+const SAVED_TAIL = "and saved as your default for new sessions";
+// "Set model to X[ and saved as your default …]" on trimmed text → [text, X] or null
+// (X on one line).
+function setModel(text) {
+  const head = SET_MODEL_HEADS.find((h) => text.startsWith(h));
+  if (!head || !/^\s/.test(text.slice(head.length))) return null;
+  let label = text.slice(head.length).trim();
+  if (label.endsWith(SAVED_TAIL) && /\s$/.test(label.slice(0, -SAVED_TAIL.length))) label = label.slice(0, -SAVED_TAIL.length).trimEnd();
+  // claude prints the label on one line: a line break in it is other output.
+  return label && !/[\r\n\u2028\u2029]/.test(label) ? [text, label] : null;
+}
 const SET_EFFORT_RE = /^(?:Set effort level to|Kept effort level as)\s+([A-Za-z]+)/;
 function noteSetting(conv, raw) {
   const text = String(raw).replace(/\u001b\[[0-9;]*m/g, "").replace(/`/g, "").trim();
-  const mm = SET_MODEL_RE.exec(text);
-  if (mm) { const label = mm[1].replace(/\s*\(default\)\s*$/, "").trim(); if (label && label.length <= 60) conv.model = label; return; }
+  const mm = setModel(text);
+  if (mm) { const label = (mm[1].endsWith("(default)") ? mm[1].slice(0, -9) : mm[1]).trim(); if (label && label.length <= 60) conv.model = label; return; }
   const em = SET_EFFORT_RE.exec(text);
   if (em && EFFORT_RE.test(em[1].toLowerCase())) conv.effort = em[1].toLowerCase();
 }
@@ -315,9 +349,9 @@ function ingestUser(conv, rec) {
   // The queue line drawn as a notice was this person's prompt: the bubble is the copy shown.
   const [misread, mev] = wTake(conv, "noticeSeen", text.trim());
   if (misread?.item) { misread.item.dup = true; touch(conv, misread.item); }
-  const bin = !rec.plain && BASH_IN_RE.exec(text);
+  const bin = !rec.plain && bashInput(text);
   if (bin) { push(conv, { id, kind: "command", at, name: "!", args: bin[1].trim().slice(0, 2000) }); return; }
-  const bout = !rec.plain && BASH_OUT_RE.exec(text);
+  const bout = !rec.plain && bashOutput(text);
   if (bout && (bout[1] !== undefined || bout[2] !== undefined)) {
     // A command that printed nothing (`!cd x`) draws no empty output line.
     const parts = [bout[1], bout[2]].map((x) => x && clipStrip(x, TEXT_MAX)).filter((x) => x && x.text.trim());
@@ -326,7 +360,7 @@ function ingestUser(conv, rec) {
     if (c.text) push(conv, { id, kind: "output", at, ...c });
     return;
   }
-  const out = !rec.plain && STDOUT_RE.exec(text);
+  const out = !rec.plain && localStdout(text);
   if (out) { const c = clipStrip(out[1], TEXT_MAX); noteSetting(conv, c.text); push(conv, { id, kind: "output", at, ...c }); return; }
   if (!text.trim() && !images) return;
   // A prompt typed mid-turn was drawn as claude's queue line first; once it is a
@@ -348,7 +382,7 @@ function localCommand(conv, id, at, text) {
     push(conv, { id, kind: "command", at, name: env[1].trim().slice(0, 200), args: args ? args[1].trim().slice(0, 2000) : "" });
     return true;
   }
-  const out = STDOUT_RE.exec(text);
+  const out = localStdout(text);
   if (out) {
     const c = clipStrip(out[1], TEXT_MAX);
     noteSetting(conv, c.text);

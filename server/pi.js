@@ -29,9 +29,17 @@ import { homedir } from "os";
 import { execFileSync } from "child_process";
 import { fileURLToPath } from "url";
 import { verifyHookClaim } from "./checkpoint.js";
+import { clipRows } from "./pane-rows.js";
 
 const RULE_RE = /^─{20,}$/;
-const STATUS_BORDER_RE = /^─{1,4} (\S) (\S.*?)\s*─*$/;
+const STATUS_BORDER_RE = /^─{1,4} (\S) (\S.*)$/;
+// The status text of a STATUS_BORDER_RE match without the rule drawn after it
+// (by hand: a lazy body before `\s*─*$` backtracks over long blank runs).
+function borderStatus(body) {
+  let e = body.length;
+  while (e > 1 && body[e - 1] === "─") e--;
+  return body.slice(0, e).trimEnd() || body[0];
+}
 const HINT_CANCEL_RE = /(?:^|\s)\S*\besc(?:ape)?\b\S*\s+cancel\b/i;
 const OPTION_MARK_RE = /^\s{0,3}→ (.*)$/;
 const CONTEXT_RE = /(\d{1,3}(?:\.\d+)?)%\/(\d+(?:\.\d+)?[kM]?)\b/;
@@ -74,7 +82,7 @@ function readDialog(rows) {
 }
 
 export function detectPiState(rawLines, opts = {}) {
-  const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.trimEnd());
   if (opts.altScreen) return { state: "working", substatus: { type: "editor" }, stale: false, altScreen: true };
   const end = lastDrawn(lines);
   if (end < 0) return { state: "unknown" };
@@ -97,7 +105,7 @@ export function detectPiState(rawLines, opts = {}) {
   const text = rows.map((r) => r.trim()).filter(Boolean).join("\n");
   const base = { composer: { text, empty: !text }, footer, promptVisible: true };
   const status = lines[hi].match(STATUS_BORDER_RE);
-  if (status) return { ...base, state: "working", substatus: null, stale: false, status: status[2].replace(/\s*─+$/, "") };
+  if (status) return { ...base, state: "working", substatus: null, stale: false, status: borderStatus(status[2]) };
   return { ...base, state: null, substatus: null };
 }
 

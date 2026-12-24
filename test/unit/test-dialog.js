@@ -109,6 +109,122 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   const tb2 = parseDialog(padded2);
   ok(tb2 && tb2.truncated === true && tb2.options.length === 4, `a body over ${DIALOG_MAX_BODY_LINES} lines is clipped and flagged truncated`);
   ok(JSON.stringify(tb2).length < 9000, `…and the wire form stays small (${JSON.stringify(tb2).length} bytes)`);
+  // Identity is the whole dialog: two screens that differ only past a row's clip
+  // (MAX_ROW) or past the body's line clip / line cap are different dialogs —
+  // the answer route must never type into the other one (review 2026-12-24, Codex #10).
+  const long = "e\u0301".repeat(500);
+  const withOpt = (tail) => big.map((l) => l.replace(/^(\s*)3\. .*/, `$13. ${long}${tail}`));
+  const a = parseDialog(withOpt("A")), b = parseDialog(withOpt("B"));
+  ok(a && b && a.key !== b.key && a.render !== b.render, `options that differ only after 1000 chars → different key and render (${a?.key} / ${b?.key})`);
+  const withCmd = (tail) => big.map((l) => (l.trim() === "rm -f zz.txt" ? `  rm -f ${"x".repeat(300)}${tail}` : l));
+  ok(parseDialog(withCmd("A")).key !== parseDialog(withCmd("B")).key, "a body row that differs only past the 240-char line clip → different key");
+  const cut = (tail) => [...big.slice(0, i + 1), ` ${tail}`, ...Array.from({ length: DIALOG_MAX_BODY_LINES + 20 }, (_, k) => ` filler line ${k}`), ...big.slice(i + 1)];
+  ok(parseDialog(cut("first")).key !== parseDialog(cut("other")).key, "a body that differs only in lines the line cap dropped → different key");
+  const moved = big.map((l) => l.replace(/^(\s*)❯ 1\./, "$1  1.").replace(/^(\s*)  2\./, "$1❯ 2."));
+  ok(parseDialog(moved).key === parseDialog(big).key, "the ❯ moved keeps the key");
+  const movedLong = withOpt("A").map((l) => l.replace(/^(\s*)❯ 1\./, "$1  1.").replace(/^(\s*)  3\./, "$1❯ 3."));
+  ok(parseDialog(movedLong).key === a.key && parseDialog(movedLong).render !== a.render, "…on a dialog with a clipped option too (render moves)");
+  // The composer holding a multi-line draft (re-review 2026-12-24 #1): the mode
+  // line under the box names shift+tab, and a ❯ row + continuation between two
+  // rules is the box, never an unnumbered option list.
+  const R = "─".repeat(40);
+  ok(parseDialog(["● done", "", R, "❯ fix the parser", "  add tests", R, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]) === null, "a 2-line draft over the bypass mode line → no dialog");
+  ok(parseDialog(["● done", "", R, "❯ fix the parser", "  add tests", "  and docs", R, "  ⏸ plan mode on (shift+tab to cycle)"]) === null, "a 3-line draft over the plan mode line → no dialog");
+  // a ❯ row + an aligned row under a rule, a hint row under the next rule: a list
+  // on the composer row with claude's hint row after it — read as the dialog
+  // (re-check a80072e #1: fail toward the dialog)
+  ok(parseDialog(["● done", "", "──── refactor-auth ────", "❯ fix the parser", "  add tests", R, "  Enter to confirm · Esc to cancel"])?.options.length === 2, "a ❯ row + an aligned row between two rules (labelled top) over claude's hint row → the dialog");
+  const trust = parseDialog(fixture("blocked-dialog-trust-folder"));
+  ok(trust && trust.numbered === false && trust.options.length >= 2, `the folder-trust list still reads (${trust?.options.length} options)`);
+  // Re-check 2083f8a #2: a one-line draft over the mode line and the task HUD's
+  // "↑/↓ to select" row, no lower rule — the mode line ends the sibling run
+  // (it names shift+tab), so the HUD row is never this list's hint.
+  ok(parseDialog([R, "❯ fix tests", "  ⏵⏵ bypass permissions on (shift+tab to cycle)", "  ↑/↓ to select · Enter to view"]) === null, "a draft over the mode line and the task HUD, no lower rule → no dialog");
+  // the draft × footer matrix: no draft shape over any of claude's footers is a dialog
+  const drafts = [["❯ fix tests"], ["❯ fix the parser so that it handles", "  wrapped rows too"], ["❯ steps:", "  1. fix tests", "  2. add docs"]];
+  const footers = [[], ["  ⏵⏵ bypass permissions on (shift+tab to cycle)"], ["  ⏸ plan mode on (shift+tab to cycle)"], ["  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents"], ["  ⏵⏵ accept edits on (shift+tab to cycle)"],
+    ["  Opus 4.8  |  ctx [███░░░░░░░] 35% (200k)", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], ["  ⏵⏵ bypass permissions on (shift+tab to cycle)", "  ↑/↓ to select · Enter to view"]];
+  let bad = [];
+  for (const [di, d] of drafts.entries()) for (const [fi, f] of footers.entries()) for (const lower of [true, false]) {
+    if (parseDialog(["● done", "", R, ...d, ...(lower ? [R] : []), ...f]) !== null) bad.push(`draft ${di} footer ${fi} ${lower ? "with" : "without"} the lower rule`);
+  }
+  ok(bad.length === 0, `draft × footer matrix (${drafts.length * footers.length * 2} screens): no dialog${bad.length ? ` — ${bad.join("; ")}` : ""}`);
+  // Re-check of 7d5bae7 #1: the input box is no dialog whatever the draft holds —
+  // a last row with a hint token, or a pasted menu under the draft's first row
+  // (status + mode footer under the box), mid-turn under a spinner too
+  ok(parseDialog(["● Done.", R, "❯ two things:", "  rename the file", "  and bind ctrl+g to open it", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === null, "a draft whose last row says ctrl+g → no dialog");
+  ok(parseDialog(["● Done.", R, "❯ two things:", "  rename the file", "  then Enter to confirm", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === null, "a draft whose last row says Enter to confirm → no dialog");
+  const menu = ["  ❯ 1. Yes", "    2. No", "    3. Always"];
+  const foot2 = ["  Opus 5 | ctx [####] 40%", "  ⏵⏵ accept edits on (shift+tab to cycle)"];
+  ok(parseDialog([R, "❯ explain this menu", ...menu, R, ...foot2]) === null, "a draft quoting a 3-option menu under its first row → no dialog");
+  ok(parseDialog(["✻ Thinking… (12s · 300 tokens)", "", R, "❯ explain this menu", ...menu, R, ...foot2]) === null, "…typed mid-turn under a spinner → no dialog");
+  ok(parseDialog([R, "❯ explain this menu", "  it says:", ...menu, R, ...foot2]) === null, "a draft quoting the menu under its second row → no dialog");
+  ok(parseDialog([R, "❯ explain this menu", "  ❯ Yes", "    No", "    Always", R, ...foot2]) === null, "a draft quoting an unnumbered menu → no dialog");
+  // the draft × hint-token-last-row matrix: the draft's rows hang off the
+  // composer row, so they are a list ON it — the draft only when the box closes
+  // under it and the token is prose ("and bind ctrl+g"); a row that starts with
+  // the key ("shift+tab …", "Enter to select · …") is claude's hint row and an
+  // unclosed box reads as the dialog (re-check a80072e #1: fail toward the dialog)
+  bad = [];
+  const hintRows = ["  and bind ctrl+g to open it", "  shift+tab cycles modes", "  use ↑/↓ to pick", "  then Enter to confirm", "  or Esc to cancel", "  Enter to select · Tab to amend"];
+  const realHint = new Set([1, 5]);
+  let nDialog = 0;
+  for (const [hi, h] of hintRows.entries()) for (const lead of [[], ["  second row"]]) for (const lower of [true, false]) for (const f of footers) {
+    const wantDialog = lead.length > 0 && (realHint.has(hi) || (!lower && f.length === 0));   // one ❯ row alone is no list
+    if (wantDialog) nDialog++;
+    if ((parseDialog(["● done", "", R, "❯ two things:", ...lead, h, ...(lower ? [R] : []), ...f]) !== null) !== wantDialog) bad.push(`hint ${hi} lead ${lead.length} ${lower ? "with" : "without"} the lower rule footer ${footers.indexOf(f)} (want ${wantDialog ? "dialog" : "draft"})`);
+  }
+  ok(bad.length === 0, `draft × hint-token last row matrix (${hintRows.length * 2 * 2 * footers.length} screens, ${nDialog} with claude's hint row or no closure read as the dialog)${bad.length ? ` — ${bad.slice(0, 6).join("; ")}` : ""}`);
+  // every real dialog fixture still parses with claude's chrome appended under it
+  bad = [];
+  for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options"]) {
+    const base = fixture(n); while (base.length && !base[base.length - 1].trim()) base.pop();
+    const want = parseDialog(base);
+    for (const f of footers.slice(1)) for (const rule of [true, false]) {
+      const d = parseDialog([...base, ...(rule ? [R] : []), ...f]);
+      if (!d || d.options.length !== want.options.length || d.kind !== want.kind) bad.push(`${n} + footer ${footers.indexOf(f)} ${rule ? "with" : "without"} a rule`);
+    }
+  }
+  ok(bad.length === 0, `every dialog fixture × appended footer (with and without a rule) parses as before${bad.length ? ` — ${bad.join("; ")}` : ""}`);
+  // Re-check of f905bda #1 #2: a list is in the input box only when the box
+  // ENCLOSES it — a rule alone above "1." is a dialog's top border, and a picker
+  // under a "❯ /x" row and the box's lower rule is a dialog
+  const seven = (sel) => Array.from({ length: 7 }, (_, k) => `${k + 1 === sel ? " ❯ " : "   "}${k + 1}. option ${k + 1}`);
+  const nOpt = (L) => parseDialog(L)?.options.length ?? null;
+  ok(nOpt(["● Bash(make)", "  ⎿  Waiting…", R, ...seven(1), "", " Esc to cancel"]) === 7, "a top border rule directly above \"1.\" (⎿ Waiting… above) → the 7-option dialog");
+  ok(nOpt(["● Bash(make)", "  ⎿  Waiting…", R, ...seven(2), "", " Esc to cancel"]) === 7, "…❯ on option 2");
+  ok(nOpt(["● Bash(make)", "  ⎿  Waiting…", R, " ❯ 1. Yes", "   2. Yes, and don't ask again for: make", "      build all", "   3. No", "", " Esc to cancel · Tab to amend"]) === 3, "…3 options + amend + a continuation row");
+  ok(nOpt([R, "❯ /x", R, ...seven(3), " Enter to select · ↑/↓ to navigate"]) === 7, "a picker right under a \"❯ /x\" row and the box's lower rule → the 7-option dialog");
+  ok(nOpt([R, "❯ 1. Yes", "  2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === 2, "a col-0 \"❯ 1.\" under a rule with a hint row (AskUserQuestion's shape) → the dialog");
+  ok(nOpt([R, "❯ which one?", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === null, "a menu + hint under the composer's own row, the box closed below → the draft");
+  ok(nOpt([R, "! cat menu", "  ❯ 1. Yes", "    2. No", R, "  ! for bash mode"]) === null, "a menu under a \"!\" composer row → the draft");
+  ok(nOpt([R, "❯ which one?", "  ❯ 1. Yes", "    2. No"]) === 2, "a menu under the composer's row with nothing closing the box → the dialog");
+  ok(nOpt([R, "❯ which one?", "  ❯ 1. Yes", "    2. No", R, " Esc to cancel"]) === 2, "…closed by a rule with a hint row under it → the dialog");
+  ok(nOpt([R, "❯ which one?", "", "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === null, "a blank row between the composer's own row and the menu, the box closed → the draft");
+  // re-check a80072e
+  for (const pad of [0, 30]) {
+    const P = Array(pad).fill(""), sfx = pad ? " + 30 blank rows" : "";
+    ok(nOpt([R, "❯ No, exit", "  Yes", "", " Enter to confirm · Esc to cancel", ...P]) === 2, `r1 an unnumbered list on the composer row over a hint, nothing closing → the dialog${sfx}`);
+    ok(nOpt([R, "❯ No, exit", "  Yes", " Enter to confirm · Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === 2, `r1 …a hint row before the box's lower rule → the dialog${sfx}`);
+    ok(nOpt([R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === null, `r2a a draft quoting a dialog, blank + hint inside the box → the draft${sfx}`);
+    ok(nOpt([R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", "", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === null, `r2b …a blank row before the lower rule${sfx}`);
+    ok(nOpt(["✻ Thinking… (12s · 300 tokens)", "", R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === null, `r2c …under a spinner${sfx}`);
+    ok(nOpt([R, "❯ which", "  ❯ No, exit", "    Yes", "", "  Enter to confirm · Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === null, `r2d a draft quoting an unnumbered dialog → the draft${sfx}`);
+    ok(nOpt([R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", ...P]) === 2, `r2 nothing closing the box → the dialog${sfx}`);
+    ok(nOpt([R, "❯ 1. Yes", "  2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === 2, `r3 a numbered list on the composer row, closed → the dialog${sfx}`);
+  }
+  bad = [];
+  const firstOpt = (L, d) => { for (let i = L.length - 1; i >= 0; i--) if (/^\s*(❯\s+)?1\.\s/.test(L[i])) return i; return L.findIndex((l) => l.replace(/^\s*❯?\s*/, "") === d.options[0].label); };
+  for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options", "blocked-plan-approval"]) {
+    const base = fixture(n); while (base.length && !base[base.length - 1].trim()) base.pop();
+    const want = parseDialog(base); const f = firstOpt(base, want);
+    const shapes = { "rule above the first option": [...base.slice(0, f), R, ...base.slice(f)], "rule in place of the row above it": [...base.slice(0, f - 1), R, ...base.slice(f)], "picker under a ❯ /x row": [...base.slice(0, f), R, "❯ /x", R, ...base.slice(f)] };
+    for (const [sn, L] of Object.entries(shapes)) {
+      if (nOpt(L) !== want.options.length) bad.push(`${n}: ${sn}`);
+      if (nOpt([...L, R, footers[1][0]]) !== want.options.length && !(n === "blocked-selection-4options" && sn !== "picker under a ❯ /x row")) bad.push(`${n}: ${sn} + a rule + the mode line`);
+    }
+  }
+  ok(bad.length === 0, `every dialog fixture × rule above its first option / rule replacing the row above / picker under a "❯ /x" row, bare and over a rule + the mode line, parses with its options${bad.length ? ` — ${bad.join("; ")}` : ""}`);
 }
 
 console.log("1b. claude's composer — text in the box and its footer are never a dialog (server/composer.js)");
@@ -128,8 +244,13 @@ console.log("1b. claude's composer — text in the box and its footer are never 
   };
   for (const [name, lines] of Object.entries(cases)) {
     const snap = detectState(lines);
-    ok(findComposer(lines) && claudeDialogHold(lines) === null && snap.state !== "blocked" && !snap.dialog && liveDialog(lines) === null,
-      `${name}: composer found, no hold, detectState ${snap.state} (not blocked), no dialog`);
+    // A numbered list that starts ON the composer's row is the one shape the
+    // state verdict reads as a dialog (dialog.js listInInputBox fails toward
+    // "dialog" — test-state-eval r3): the card shows, and the keystroke gates
+    // (the hold, liveDialog) still read the box, so the message is delivered.
+    const onRow = name === "a message starting \"1. \"";
+    ok(findComposer(lines) && claudeDialogHold(lines) === null && liveDialog(lines) === null && (onRow ? snap.state === "blocked" : snap.state !== "blocked" && !snap.dialog),
+      `${name}: composer found, no hold, no live dialog, detectState ${snap.state} (${onRow ? "the list on the composer row reads as a dialog" : "not blocked"})`);
   }
   {
     const real = fixture("idle-100pct-context");
@@ -138,7 +259,7 @@ console.log("1b. claude's composer — text in the box and its footer are never 
     const quoted = [...real]; quoted.splice(i, 1, "❯ 1. Yes", "  Do you want to proceed?", "  Esc to cancel");
     for (const [n, l] of [["real idle capture with a wrapped draft spliced in", spliced], ["real idle capture with a quoted dialog in the box", quoted]]) {
       const s = detectState(l);
-      ok(claudeDialogHold(l) === null && s.state !== "blocked" && s.promptVisible === true, `${n}: idle at the prompt, no hold (${s.state})`);
+      ok(claudeDialogHold(l) === null && s.state !== "blocked" && (s.state === "inconclusive" || s.promptVisible === true), `${n}: not blocked (idle at the prompt, or held as it was), no hold (${s.state})`);
     }
   }
   {

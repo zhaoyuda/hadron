@@ -1,0 +1,7 @@
+● (synthetic fixture) The footer is where the count lives: it reads
+  something like "· 2 local agents" while helpers run. Nothing runs now.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

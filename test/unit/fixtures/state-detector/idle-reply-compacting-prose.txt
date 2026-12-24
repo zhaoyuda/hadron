@@ -1,0 +1,11 @@
+● (synthetic fixture) What the job prints:
+
+  Compacting logs… (3 files)
+  Propagating… (dry run)
+
+  Both steps are finished.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

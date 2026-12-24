@@ -15,7 +15,10 @@ const RULE_RE = /^(?:─{8,}|─{2,} \S.* ─{2,})$/;
 // "footer" means the rows above are a dialog, not the composer. "to navigate"
 // also counts here — a select list's "Use arrow keys to navigate" — so a list
 // hinted only that way is never taken for the box.
-const DIALOG_HINT_RE = new RegExp(`${DIALOG_HINT_SRC}|to navigate`);
+// Built on first use: dialog.js imports this module too, and its constants
+// are not there yet while the two load.
+let DIALOG_HINT_RE = null;
+const dialogHint = (l) => (DIALOG_HINT_RE ||= new RegExp(`${DIALOG_HINT_SRC}|to navigate`)).test(l);
 const PROMPT_RE = /^❯(?: |\u00a0|$)/;
 const FOOTER_MAX = 14;   // footer rows under the box's bottom rule
 const BOX_MAX = 60;      // rows inside the box (a long draft)
@@ -30,7 +33,7 @@ export function findComposer(lines) {
   while (end > 0 && !(lines[end - 1] || "").trim()) end--;
   for (let b = end - 1; b >= Math.max(1, end - 1 - FOOTER_MAX); b--) {
     if (!isRule(lines[b])) continue;
-    if (lines.slice(b + 1, end).some((l) => DIALOG_HINT_RE.test(l))) return null;
+    if (lines.slice(b + 1, end).some((l) => dialogHint(l))) return null;
     for (let p = b - 1; p >= Math.max(0, b - BOX_MAX); p--) {
       const l = lines[p] || "";
       if (PROMPT_RE.test(l)) {

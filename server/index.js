@@ -11,7 +11,7 @@ import { connect as netConnect } from "net";
 import { networkInterfaces, hostname, tmpdir, homedir } from "os";
 import { URL } from "url";
 import { randomBytes, createHash, createHmac, timingSafeEqual } from "crypto";
-import { StateDetector, detectState, claudeDialogHold, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend, retryBannerLine, paneProgramOf } from "./state-detector.js";
+import { StateDetector, detectState, staleLabel, claudeDialogHold, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend, retryBannerLine, paneProgramOf } from "./state-detector.js";
 import { probeClaudeCaps, RuntimeTracker, performResume, BOOT, isClaudeCmd, decideResume, verifyAdoption, UUID_RE, PINNED_CONFIDENCE, sessionFileExists, claudeProjectDir } from "./resume.js";
 import { randomUUID } from "crypto";
 import { loadAgents, loadAgent, saveAgent, saveAgentLocked, archiveAgent, deleteAgent, initWorkspace, getWorkspaceDir, appendAgentField, removeAgentArtifact, isSelfWrite, readWorkspaceConfig, updateWorkspaceConfig, workspaceConfigProblem } from "./agent-store.js";
@@ -2581,6 +2581,9 @@ app.post("/api/sessions/:id/send-keys", async (req, res) => {
 // a dialog would answer it (that is the card's Cancel) and at the prompt it
 // does nothing useful; anything else is a 409 carrying the state. A shell in
 // the foreground is refused like a message is. Acks attention like a keystroke.
+// When ■ last sent an Escape, per agent (runtime only): see INTERRUPT_GRACE_MS.
+const interruptSentAt = new Map();
+const INTERRUPT_GRACE_MS = 3000;
 app.post("/api/sessions/:id/interrupt", async (req, res) => {
   const { id } = req.params;
   if (!isValidId(id)) return res.status(400).json({ error: "invalid id" });
@@ -2599,7 +2602,10 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     ackByInput(id);
     return res.json({ ok: true, via: "pi" });
   }
-  if (s.state !== "working") return res.status(409).json({ error: nothingToStop(s), state: s.state || null });
+  // A done read from a frozen spinner (staleSettled) may be a turn still
+  // running: ■ stays offered there, and the fresh capture under the lock decides.
+  const stoppable = () => s.state === "working" || staleSettled(id);
+  if (!stoppable()) return res.status(409).json({ error: nothingToStop(s), state: s.state || null });
   const tmuxName = tmuxSessionName(id);
   const shell = paneShellCheck(tmuxName)();
   if (shell) return res.status(409).json({ error: `the pane is a ${shell} prompt — nothing to stop`, shell });
@@ -2608,7 +2614,7 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     // screen, and the detector reads a tick behind it: a dialog already up
     // would take the Escape as its Cancel. An unreadable screen sends nothing.
     const refused = await withPaneLock(id, async () => {
-      if (s.state !== "working") return { status: 409, body: { error: nothingToStop(s), state: s.state || null } };
+      if (!stoppable()) return { status: 409, body: { error: nothingToStop(s), state: s.state || null } };
       const sh = paneShellCheck(tmuxName)();
       if (sh) return { status: 409, body: { error: `the pane is a ${sh} prompt — nothing to stop`, shell: sh } };
       let lines;
@@ -2620,7 +2626,37 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
       // banner, a usage limit) takes it as "stop": the operator's way out of a
       // retry loop.
       if (claudeDialogHold(lines) || liveDialog(lines)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
+      // Every call: only a fresh read of a running turn gets the Escape, and
+      // one Escape per turn — a second ■ within INTERRUPT_GRACE_MS of the last
+      // Escape is refused while claude redraws (two calls queued on the lock
+      // would otherwise both send it).
+      const none = { status: 409, body: { error: nothingToStop(s), state: s.state || null } };
+      const first = detectState(lines);
+      // A block that is no dialog with claude's retry banner on screen (an API
+      // retry loop) is a turn still trying: Escape is the way out of it.
+      const retrying = first.state === "blocked" && first.blockReason !== "Needs input" && lines.some(retryBannerLine);
+      if (first.state !== "working" && !retrying) return { ...none, body: { ...none.body, error: "nothing to stop — the screen shows no running turn" } };
+      const sentAt = interruptSentAt.get(id);
+      if (sentAt && Date.now() - sentAt < INTERRUPT_GRACE_MS) return { status: 409, body: { error: `Escape already sent ${((Date.now() - sentAt) / 1000).toFixed(1)}s ago — wait for claude to stop`, state: s.state || null } };
+      // After a stale settle the screen must also read a running turn a
+      // second time: a strong indicator (a tool, a retry), or a stale row with
+      // the same label whose timer moved in a second look 1.1 s later (a live
+      // spinner redraws its timer, a leftover never does; a redraw that drops
+      // the leftover and shows an older one changes the label). An unreadable
+      // second look sends nothing.
+      if (s.state !== "working" && !retrying) {
+        if (first.stale) {
+          await new Promise((r) => setTimeout(r, 1100));
+          let again;
+          try { again = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
+          catch { return none; }
+          if (claudeDialogHold(again) || liveDialog(again)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
+          const second = detectState(again);
+          if (second.state !== "working" || (second.stale && (second.evidence === first.evidence || staleLabel(second) !== staleLabel(first)))) return none;
+        }
+      }
       await tmuxAsync(["send-keys", "-t", tmuxName, "Escape"]);
+      interruptSentAt.set(id, Date.now());
       return null;
     });
     if (refused) return res.status(refused.status).json(refused.body);
@@ -2786,7 +2822,9 @@ app.post("/api/sessions/:id/dialog/answer", async (req, res) => {
     ackByInput(id);             // answering IS looking at the agent
     res.json({ ok: true, action, key, ...(opt ? { n, label: opt.label } : {}) });
   } catch (e) {
-    monitors.get(id)?.wake();
+    // full-rate capture to repaint the card; no answer reached claude, so the
+    // stale-settle one-raise rule stands (wake input: false)
+    monitors.get(id)?.wake({ input: false });
     if (e.status === 409) return res.status(409).json({ error: e.message, ...current() });
     res.status(500).json({ error: e.message, ...current() });
   }
@@ -2830,7 +2868,7 @@ app.post("/api/sessions/:id/message", async (req, res) => {
     // for the prompt) goes first: the new entry queues behind it.
     const ahead = outboxHeldBehind(s, entry, s.outbox, (e) => outboxEntryStale(e, curConv));
     s.outbox.push(entry);
-    if (when !== "now" && (ahead || !outboxEntryReady(s, monitors.get(s.id)?.verdictSeen, entry) || (entry.idleOnly && outboxRecentlyHanded(s.outbox)))) {
+    if (when !== "now" && (ahead || !outboxEntryReady(s, monitors.get(s.id)?.verdictSeen, entry) || (entry.idleOnly && (outboxRecentlyHanded(s.outbox) || staleSettled(s.id))))) {
       // Not persisted = not queued: a 500 must not be followed by a delivery.
       try { await saveAgentLocked(s); } catch (e) {
         s.outbox.splice(s.outbox.indexOf(entry), 1);
@@ -3065,7 +3103,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, sendNow = false, usa
     // under the lock — on every path, "Send now" included: only at claude's
     // prompt, never mid-turn and never right after a paste that may have
     // started a turn the detector has not read yet.
-    const idleHold = entry.idleOnly && (!outboxSwitchable(s) || outboxRecentlyHanded(s.outbox));
+    const idleHold = entry.idleOnly && (!outboxSwitchable(s) || outboxRecentlyHanded(s.outbox) || staleSettled(s.id));
     // Order: an entry queued ahead of this one (a picker held a moment ago
     // while this delivery waited for the lock) goes first — never overtaken.
     const idx = s.outbox.indexOf(entry);
@@ -3237,6 +3275,7 @@ function startOutboxDispatcher() {
       if (switchDue !== null && Date.now() - switchDue > USAGE_HOLD_WARN_MS) warnOnce(`usage-hold:${s.id}`, `[outbox] ${s.id}: the usage limit has reset but the queued message is still held — a queued switch goes first; \`hadron doctor\` has the note`);
       if (!next || !(usage || outboxEntryReady(s, verdictSeen, next))) continue;
       if ((next.idleOnly || usage) && outboxRecentlyHanded(s.outbox)) continue;
+      if (next.idleOnly && staleSettled(s.id)) continue;
       if (s.outboxCaptureRetryAt && Date.now() < s.outboxCaptureRetryAt) continue; // capture failing: backed off
       if (s.outboxHoldRetryAt && Date.now() < s.outboxHoldRetryAt) continue;       // cursor screen held it: backed off
       next.state = "sending";
@@ -3423,6 +3462,13 @@ function annotationAgent(req, res) {
 
 // The dispatch is ONE literal trigger line — comment content never crosses tmux
 // send-keys (it lives in the sidecars; the agent pulls it via `hadron annotations ls`).
+// A done the detector settled from a stale spinner that is still on screen
+// (StateDetector.staleSettledOnScreen): the turn may still be running, so a
+// handoff and an idle-only outbox entry (a /model pick) wait as for `working`.
+function staleSettled(id) {
+  return !!monitors.get(id)?.staleSettledOnScreen;
+}
+
 async function dispatchReviewTrigger(id) {
   // /hadron-review is a claude skill, and an Enter typed blind into cursor-agent
   // could answer its approval box: the comments stay saved, nothing is typed.
@@ -3899,7 +3945,7 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   const from = backendOf(s);
   if (!from) return res.status(409).json({ error: "only a claude, cursor or codex agent can hand off" });
   if (from === to) return res.status(400).json({ error: `this agent already runs ${to}` });
-  if (s.state === "working") return res.status(409).json({ error: "the agent is in the middle of a turn — let it finish or stop it first" });
+  if (s.state === "working" || staleSettled(id)) return res.status(409).json({ error: "the agent is in the middle of a turn — let it finish or stop it first" });
   const launcher = handoffLauncher(to, launchCommand);
   if (launcher.error) return res.status(launcher.status || 400).json({ error: launcher.error });
   if (Array.isArray(s.outbox) && s.outbox.some((e) => e.state === "sending")) return res.status(409).json({ error: "a message is being delivered to this agent right now — try again in a moment" });
@@ -3920,7 +3966,7 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   // A live peer that moved to another CLI since (backend-follow) is not the
   // target any more — a handoff for cursor must never be pasted into Pi.
   if (holder && !holder.archived && sessions.has(peerId) && backendOf(holder) !== to) return res.status(409).json({ error: `${peerId} now runs ${holder.backend || "another program"}, not ${HANDOFF_PROGRAM[to]} — close it or hand off from it first` });
-  if (holder && !holder.archived && sessions.has(peerId) && holder.state === "working") return res.status(409).json({ error: `${peerId} is in the middle of a turn — let it finish first` });
+  if (holder && !holder.archived && sessions.has(peerId) && (holder.state === "working" || staleSettled(peerId))) return res.status(409).json({ error: `${peerId} is in the middle of a turn — let it finish first` });
   if (handoffLocks.has(id) || handoffLocks.has(peerId) || handoffPending.has(peerId)) return res.status(409).json({ error: "a handoff for this agent is already in progress" });
   handoffLocks.add(id); handoffLocks.add(peerId);
   // The queued messages leave the source now, before anything awaits — the
@@ -4046,7 +4092,7 @@ function handoffDeliver(peerId, launchName, text) {
         p.outbox.unshift(v.entry);
         if (p.handoff) { delete p.handoff.error; delete p.handoff.pending; }
         try { await saveAgentLocked(p); } catch (e) { console.error(`[handoff] ${peerId}: could not save: ${e.message}`); }
-        monitors.get(peerId)?.wake();
+        monitors.get(peerId)?.wake({ input: false }); // queued only: the dispatcher's paste wakes with input
         return;
       }
       await new Promise((r) => setTimeout(r, 1000));
@@ -6429,7 +6475,7 @@ async function handleTerminalConnection(ws) {
 
   const onInput = (data) => {
     pty.write(data);
-    monitors.get(sessionId)?.wake();   // keystrokes: end any capture backoff
+    monitors.get(sessionId)?.wake({ input: !isShell && isKeystroke(data) });   // keystrokes: end any capture backoff
     if (!isShell && isKeystroke(data)) {
       ackByInput(sessionId); // typing into the agent's pane = you have seen it
       clearAutostartPending(sessionId); // …and an untyped autostart task is the operator's now

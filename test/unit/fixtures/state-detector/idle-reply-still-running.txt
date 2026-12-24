@@ -1,0 +1,11 @@
+● (synthetic fixture) Example of the banner text, for the docs page:
+
+    2 local agents still running
+
+  I left 1 shell still running in the background earlier; it has exited.
+  That is all for this change.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

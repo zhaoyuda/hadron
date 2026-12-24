@@ -36,10 +36,19 @@ import { execFile } from "child_process";
 import { accessSync, statSync, realpathSync, constants as fsc } from "fs";
 import { join, delimiter, isAbsolute, basename } from "path";
 import { homedir } from "os";
+import { clipRow, clipRows } from "./pane-rows.js";
 
 export const CURSOR_PLACEHOLDERS = ["Add a follow-up", "Plan, search, build anything"];
 const SPINNER_RE = /^\s*[⠀-⣿]{1,3}\s+[A-Z][a-z]+(?:…|\.\.\.)?\s+[\d.]+k?\s+tokens?\b/;
 const STOP_HINT_RE = /\bctrl\+c to stop\s*$/i;
+// The composer text without a trailing "  ctrl+c to stop" hint (2+ blanks
+// before it); by hand — the regex form backtracks over long blank runs.
+function stripStopHint(s) {
+  const t = s.trimEnd(), hint = "ctrl+c to stop";
+  if (t.length < hint.length + 2 || t.slice(-hint.length).toLowerCase() !== hint) return s;
+  const head = t.slice(0, -hint.length);
+  return /\s\s$/.test(head) ? head.trimEnd() : s;
+}
 const RULE_RE = /^[─━]{20,}\s*$/;
 const KEY_HINT_RE = /\(([a-z+]+(?: or [a-z+]+)?)\)\s*$/i;
 const FOOTER_STATS_RE = /^\s{0,3}(\S[^·]{0,60}?)\s+·\s+(\d{1,3}(?:\.\d+)?)%(?:\s+·|\s*$)/;
@@ -263,7 +272,7 @@ const T_SPINNER_RE = /^[\u2801-\u28ff]$/;
 const T_ACTION_RE = /^(?:(⚠)\s*)?Action required$/;
 const T_WAITING_RE = /^Waiting for (answers|plan approval)\b/;
 export function grokTitle(title) {
-  const items = String(title ?? "").trim().split(" - ").map((t) => t.trim());
+  const items = clipRow(title).trim().split(" - ").map((t) => t.trim());
   if (items[items.length - 1] !== "grok") return null;
   const last = items.length - 1;
   let i = 0;
@@ -346,7 +355,7 @@ export function detectCursorState(rawLines, opts = {}) {
 }
 
 function detectCursorScreen(rawLines, opts) {
-  const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.trimEnd());
   const end = lastDrawn(lines);
   // Grok Build draws in the alternate screen unless launched --no-alt-screen
   // (Hadron launches it so; a hand-started one is read there too). Anything
@@ -373,7 +382,7 @@ function detectCursorScreen(rawLines, opts) {
   }
   // The composer's own text: its row minus the stop hint, plus wrapped rows
   // (indented, before the first blank row).
-  let text = lines[ci].match(COMPOSER_RE)[1].replace(/\s{2,}ctrl\+c to stop\s*$/i, "").trim();
+  let text = stripStopHint(lines[ci].match(COMPOSER_RE)[1]).trim();
   for (let i = ci + 1; i <= end && lines[i].trim() && /^\s{3,}\S/.test(lines[i]) && !FOOTER_STATS_RE.test(lines[i]); i++) text += " " + lines[i].trim();
   const composer = { text, empty: CURSOR_PLACEHOLDERS.includes(text) };
   const base = { composer, footer };

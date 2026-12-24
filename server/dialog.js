@@ -20,6 +20,8 @@
  * test/unit/fixtures/state-detector/blocked-dialog-*.txt.
  */
 
+import { clipRows } from "./pane-rows.js";
+
 export const DIALOG_MAX_BODY_LINES = 40;
 export const DIALOG_MAX_LINE = 240;
 export const DIALOG_MAX_BYTES = 8192;
@@ -34,6 +36,77 @@ const SOLID_RULE_RE = /^\s*─{8,}\s*$/;                        // dialog bounda
 // dialog from the box there.
 export const DIALOG_HINT_SRC = "Esc to cancel|Enter to (?:select|confirm)|Tab to amend|ctrl\\+g|↑\\/↓";
 const HINT_RE = new RegExp(`${DIALOG_HINT_SRC}|shift\\+tab`);
+// claude's permission-mode line under its input box ("⏵⏵ bypass permissions on
+// (shift+tab to cycle)", "⏸ plan mode on (shift+tab to cycle)") names shift+tab
+// too; it belongs to the composer and is never a dialog's hint row.
+const MODE_LINE_RE = /\(shift\+tab to cycle\)/;
+const isHint = (l) => HINT_RE.test(l) && !MODE_LINE_RE.test(l);
+// The input box's rules: ─ only, or carrying a label on the top border
+// ("──── refactor-auth ────").
+function isBoxRule(l) {
+  const t = (l ?? "").trim();
+  return t.length >= 6 && t.startsWith("──") && t.endsWith("──");
+}
+// Rows claude draws under its input box: the mode line, the statusline, bash
+// mode's "! for bash mode". The task HUD's "↑/↓ to select · Enter to view" row
+// sits under them and is no dialog hint.
+const BOX_FOOTER_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|\s\|\s|^\s*! for bash mode/;
+const HUD_RE = /^\s*↑\/↓ to select · Enter to view/;
+const isRuleLike = (l) => isBoxRule(l) || SOLID_RULE_RE.test(l) || DASHED_RULE_RE.test(l);
+const DRAFT_ROWS = 40;
+// A row that is claude's hint row rather than draft prose mentioning a key: it
+// STARTS with the key ("Esc to cancel · Tab to amend", "Enter to confirm · …").
+const HINT_ROW_RE = /^\s*(?:Esc to cancel|Enter to (?:select|confirm)|Tab to amend|ctrl\+g|shift\+tab|↑\/↓)/;
+const isHintRow = (l) => HINT_ROW_RE.test(l ?? "") && !MODE_LINE_RE.test(l ?? "");
+// Is the option block (rows first..last, continuation rows included) typed into
+// claude's input box? Only when the box ENCLOSES it; anything less is the
+// dialog — a missed dialog gets a queued message pasted into it, and a click on
+// a card over a draft types a digit, Down/Up + Enter or Escape into it.
+//   - The composer's row is "❯ " or bash mode's "!" at column 0 directly under a
+//     box rule that is no other box's lower rule (a picker under "❯ /x" and its
+//     box is a dialog).
+//   - A composer row of its OWN above the list (non-option text): the rows up to
+//     it hold no rule (a rule there is a dialog's top border), and the box closes
+//     under the list — a box rule or claude's footer — with no hint row under
+//     that closure. Blank and hint rows inside the enclosure are the draft's:
+//     claude does not draw its input box with typed text above a dialog inside
+//     the same pair of rules (an assumption from the fixtures, not from a
+//     capture).
+//   - A list ON the composer row: a numbered one is AskUserQuestion's shape
+//     ("❯ 1. Red" at column 0 under its rule) — always the dialog. An unnumbered
+//     one is the draft only when the box closes under it over non-blank rows
+//     none of which is a hint row (prose naming a key, "and bind ctrl+g", is
+//     draft text) and no hint row follows the closure.
+// state-detector reads the same verdict through optionBlock, so the card and
+// the state agree.
+function listInInputBox(lines, first, last, numbered) {
+  let c = -1;
+  for (let k = first; k >= Math.max(0, first - DRAFT_ROWS); k--) {
+    const l = lines[k] ?? "";
+    if (k < first && isRuleLike(l)) return false;
+    const composer = k === first ? /^❯\s/.test(l) : /^(?:❯\s|!)/.test(l) && !NUMBERED_RE.test(l);
+    if (composer && isBoxRule(lines[k - 1])) { c = k; break; }
+  }
+  if (c < 0) return false;
+  for (let k = c - 2; k >= Math.max(0, c - 2 - DRAFT_ROWS); k--) {
+    const l = lines[k] ?? "";
+    if (!l.trim() || isRuleLike(l)) break;
+    if (/^(?:❯\s|!)/.test(l) && !NUMBERED_RE.test(l) && isBoxRule(lines[k - 1])) return false;
+  }
+  const onComposer = c === first;
+  if (onComposer && numbered) return false;
+  if (onComposer) for (let j = first; j <= last; j++) if (isHintRow(lines[j]) || (j > first && !(lines[j] ?? "").trim())) return false;
+  let b = -1;
+  for (let j = last + 1; j < Math.min(lines.length, last + 1 + DRAFT_ROWS); j++) {
+    const l = lines[j] ?? "";
+    if (isBoxRule(l) || BOX_FOOTER_RE.test(l)) { b = j; break; }
+    if (onComposer && (!l.trim() || isHintRow(l))) return false;
+    if (isRuleLike(l)) return false;
+  }
+  if (b < 0) return false;
+  for (let j = b + 1; j < Math.min(lines.length, b + 5); j++) if (isHint(lines[j]) && !HUD_RE.test(lines[j])) return false;
+  return true;
+}
 // Where a dialog's body ends going upwards: claude's own transcript bullets.
 const TRANSCRIPT_MARK_RE = /^(\s*⎿|[●⏺✻]\s|❯\s(?!\d{1,2}\.\s))/;
 const TIP_RE = /^\s*Tip: /;
@@ -93,7 +166,7 @@ function findOptions(lines) {
       if (l.trim() && indent > numCol) { rows[rows.length - 1].detail.push(l.trim()); end = j; } else break; // deeper than the number: still the option
     }
     const options = rows.map((r) => ({ n: r.n, label: r.label, selected: r.selected, ...(r.detail.length ? { detail: r.detail.join(" ") } : {}), ...(r.sepAbove ? { sepAbove: true } : {}), ...(TEXT_OPTION_RE.test(r.label) ? { text: true } : {}), ...(DISABLED_RE.test(r.label) ? { disabled: true } : {}) }));
-    return { start: rows[0].i, end, options, numbered: true };
+    return { start: rows[0].i, end, options, numbered: true, inBox: listInInputBox(lines, rows[0].i, end, true) };
   }
   // unnumbered: a ❯ line with sibling lines at the same indent as its text
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i--) {
@@ -101,16 +174,32 @@ function findOptions(lines) {
     if (!m) continue;
     const col = lines[i].indexOf(m[2]);
     const rows = [{ i, label: m[2].trim(), selected: true }];
+    // a sibling run stops at any hint-shaped row — claude's mode line included
+    // (it names shift+tab), so the composer's footer never joins as an option
     for (let j = i - 1; j >= 0; j--) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.unshift({ i: j, label: l.trim(), selected: false }); else break; }
     for (let j = i + 1; j < lines.length; j++) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.push({ i: j, label: l.trim(), selected: false }); else break; }
     if (rows.length < 2) return null;
     // a quoted "❯ something" with aligned neighbours is not a dialog: the real
-    // list has claude's hint row ("Enter to confirm · Esc to cancel") under it
+    // list has claude's hint row ("Enter to confirm · Esc to cancel") under it;
+    // the first hint-shaped row decides — the composer's mode line is no hint,
+    // and a row past it (the task HUD's "↑/↓ to select") is the footer's
     const end = rows[rows.length - 1].i;
-    if (!lines.slice(end + 1, end + 5).some((l) => HINT_RE.test(l))) return null;
-    return { start: rows[0].i, end, options: rows.map((r, idx) => ({ n: idx + 1, label: r.label, selected: r.selected })), numbered: false };
+    const below = lines.slice(end + 1, end + 5).find((l) => HINT_RE.test(l));
+    if (!below || !isHint(below)) return null;
+    return { start: rows[0].i, end, options: rows.map((r, idx) => ({ n: idx + 1, label: r.label, selected: r.selected })), numbered: false, inBox: listInInputBox(lines, rows[0].i, end, false) };
   }
   return null;
+}
+
+// The bottom option block on the pane — {start, end, numbered, inBox} over row
+// indices of rawLines — or null. inBox is listInInputBox's verdict, the one
+// parseDialog drops a draft by: state-detector reads a selection row with it.
+export function optionBlock(rawLines) {
+  if (!Array.isArray(rawLines) || !rawLines.length) return null;
+  const lines = clipRows(rawLines).map((l) => l.trimEnd());
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  const opt = findOptions(lines);
+  return opt ? { start: opt.start, end: opt.end, numbered: opt.numbered, inBox: opt.inBox } : null;
 }
 
 /**
@@ -119,17 +208,22 @@ function findOptions(lines) {
  */
 export function parseDialog(rawLines) {
   if (!Array.isArray(rawLines) || !rawLines.length) return null;
-  const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.trimEnd());
   while (lines.length && !lines[lines.length - 1]) lines.pop();
+  // The rows as captured (unclipped): the dialog's identity (key, render) is
+  // its whole text — two dialogs that differ only past a row's MAX_ROW clip,
+  // the 240-char line clip or the body's line cap are different dialogs, and
+  // the answer route must never type into the other one.
+  const full = rawLines.slice(0, lines.length).map((l) => String(l ?? "").trimEnd());
   const opt = findOptions(lines);
-  if (!opt) return null;
+  if (!opt || opt.inBox) return null;   // a draft the input box encloses is no dialog
 
   // hints: the few non-empty lines right under the options
   const hints = [];
   for (let j = opt.end + 1; j < lines.length && j <= opt.end + 4; j++) {
     const l = lines[j].trim();
     if (!l) continue;
-    if (HINT_RE.test(l)) hints.push(l);
+    if (isHint(l)) hints.push(l);
     else if (!SOLID_RULE_RE.test(l)) break; // text that is not a hint: the options are not the last thing — read no further
   }
 
@@ -145,6 +239,7 @@ export function parseDialog(rawLines) {
   let body = lines.slice(top, opt.start);
   const firstRule = body.findIndex((l) => SOLID_RULE_RE.test(l));
   if (firstRule >= 0) body = body.slice(firstRule + 1);
+  const bodyFrom = firstRule >= 0 ? top + firstRule + 1 : top;
   body = body.filter((l) => !TIP_RE.test(l));
   while (body.length && !body[0].trim()) body.shift();
   while (body.length && !body[body.length - 1].trim()) body.pop();
@@ -203,10 +298,12 @@ export function parseDialog(rawLines) {
   // size cap: drop sections from the top until the wire form fits
   while (JSON.stringify(dialog).length > DIALOG_MAX_BYTES && dialog.sections.length > 1) { dialog.sections.shift(); dialog.truncated = true; }
   if (JSON.stringify(dialog).length > DIALOG_MAX_BYTES && dialog.sections.length) { const s = dialog.sections[0]; s.text = `${s.text.slice(0, 2000)}…`; dialog.truncated = true; }
-  dialog.key = hash([bodyText, ...opt.options.map((o) => `${o.n}:${o.label}:${o.detail || ""}`), hintText].join("\n"));
+  // the selection marker is no part of it (it moves): ❯ becomes the blank it covers
+  const identity = full.slice(bodyFrom, opt.end + 1).filter((l) => !TIP_RE.test(l)).map((l) => l.replace(/^(\s*)❯(?=\s)/, "$1 "));
+  dialog.key = hash([bodyText, ...opt.options.map((o) => `${o.n}:${o.label}:${o.detail || ""}`), hintText, ...identity].join("\n"));
   // `render` is the whole screen: the same dialog drawn again (a retried tool,
   // the ❯ moved) keeps its key and changes its render — the detector uses it
   // to tell "still the showing that was answered" from "shown again"
-  dialog.render = hash(lines.join("\n"));
+  dialog.render = hash(full.join("\n"));
   return dialog;
 }
