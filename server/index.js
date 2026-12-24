@@ -3266,13 +3266,21 @@ function fileJail(raw, mode, { agent = "-" } = {}) {
 // host:port is an allowlist entry, or it is a name in HADRON_ALLOWED_HOSTS on
 // the default port (a reverse proxy in front of Hadron). A DNS name that happens to resolve to this machine is not
 // looked up.
+// An IPv4-mapped IPv6 host ([::ffff:127.0.0.1], which the URL parser rewrites
+// as [::ffff:7f00:1] whatever the spelling) is its embedded IPv4 address.
+function mappedIPv4(name) {
+  const m = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(name);
+  if (!m) return name;
+  const hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+  return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+}
 function isOwnOrigin(u) {
-  const name = u.hostname.toLowerCase().replace(/\.$/, "");
+  const name = mappedIPv4(u.hostname.toLowerCase().replace(/\.$/, ""));
   const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
   const loopback = name === "localhost" || name.endsWith(".localhost") || name === "0.0.0.0"
     || name === "[::1]" || name === "[::]" || /^127\.\d+\.\d+\.\d+$/.test(name);
   if (port === Number(PORT) && (loopback || hostAllowlist().has(`${name}:${PORT}`))) return true;
-  if (u.port && hostAllowlist().has(u.host.toLowerCase())) return true;
+  if (u.port && hostAllowlist().has(`${name}:${u.port}`)) return true;
   const proxied = (process.env.HADRON_ALLOWED_HOSTS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
   return !u.port && proxied.includes(name);
 }
@@ -3786,7 +3794,8 @@ app.get("/api/file", (req, res) => {
 // means someone (usually an agent) wrote the file since — refuse with 409 and
 // hand back the current content so the client can offer Compare/Overwrite.
 // Callers that omit baseRevision keep the old unconditional semantics.
-// The write itself is temp+rename so a concurrent reader never sees a torn file.
+// The write itself is temp+rename: a concurrent reader sees the old content or
+// the new, never half of it.
 app.post("/api/file", (req, res) => {
   const raw = req.body && req.body.path;
   if (!raw || typeof raw !== "string") return res.status(400).json({ error: "path is required" });
@@ -3805,6 +3814,10 @@ app.post("/api/file", (req, res) => {
   let stat;
   try { stat = statSync(filePath); } catch { return res.status(404).json({ error: "file not found" }); }
   if (!stat.isFile()) return res.status(400).json({ error: "not a regular file" });
+  // A file with more than one hard link is refused: its other names may be
+  // anywhere — .hadron/config.json, a credential store — and the jail judged
+  // only this one. A rename would also split the names onto two inodes.
+  if (stat.nlink > 1) return res.status(409).json({ error: `${raw} has several hard links — edit it in the terminal` });
   let canonical;
   try { canonical = realpathSync(filePath); } catch { return res.status(404).json({ error: "file not found" }); }
   if (canonical !== jail.canonical) return res.status(409).json({ error: "the file's folder changed during the write" });
@@ -3821,30 +3834,24 @@ app.post("/api/file", (req, res) => {
   // checked above): a symlinked artifact keeps its link, and the target is
   // replaced. The temp file is created beside the target with the target's
   // mode bits, so an executable script or a 0600 file stays what it was.
-  // A file with more than one hard link is written in place instead: a rename
-  // would give this name a new inode and leave the other names on the old
-  // content. After a rename the parent directory is resolved again — when it
+  // After the rename the parent directory is resolved again — when it
   // is no longer the one validated above (a directory swapped for a symlink
   // in between), the write went somewhere else: logged and answered 409.
   const parentBefore = dirname(canonical);
   let tmp = null;
   try {
-    if (stat.nlink > 1) {
-      writeFileSync(canonical, content, { encoding: "utf-8" });
-    } else {
-      if (process.env.HADRON_TEST_SWAP_PARENT_BEFORE_WRITE === "1" && basename(canonical).includes(".swap-me.")) testSwapParent(parentBefore);
-      tmp = `${canonical}.hadron-write-${process.pid}-${Date.now()}`;
-      const mode = stat.mode & 0o7777;
-      writeFileSync(tmp, content, { encoding: "utf-8", mode, flag: "wx" });
-      chmodSync(tmp, mode); // the umask trimmed the create mode
-      renameSync(tmp, canonical);
-      tmp = null;
-      let parentAfter = null;
-      try { parentAfter = realpathSync(parentBefore); } catch {}
-      if (parentAfter !== parentBefore) {
-        console.warn(`[file] write to ${canonical}: its folder resolved to ${parentAfter || "(gone)"} after the rename — answered 409`);
-        return res.status(409).json({ error: "the file's folder changed during the write" });
-      }
+    if (process.env.HADRON_TEST_SWAP_PARENT_BEFORE_WRITE === "1" && basename(canonical).includes(".swap-me.")) testSwapParent(parentBefore);
+    tmp = `${canonical}.hadron-write-${process.pid}-${Date.now()}`;
+    const mode = stat.mode & 0o7777;
+    writeFileSync(tmp, content, { encoding: "utf-8", mode, flag: "wx" });
+    chmodSync(tmp, mode); // the umask trimmed the create mode
+    renameSync(tmp, canonical);
+    tmp = null;
+    let parentAfter = null;
+    try { parentAfter = realpathSync(parentBefore); } catch {}
+    if (parentAfter !== parentBefore) {
+      console.warn(`[file] write to ${canonical}: its folder resolved to ${parentAfter || "(gone)"} after the rename — answered 409`);
+      return res.status(409).json({ error: "the file's folder changed during the write" });
     }
     const newStat = statSync(canonical);
     res.set("X-File-Mtime", String(newStat.mtimeMs));

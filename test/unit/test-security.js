@@ -156,6 +156,37 @@ async function main() {
     }
     ok(bad.length === 0, `every one outside OPEN_API_GETS answers 401 without credentials${bad.length ? ` (${bad.join(", ")})` : ""}`);
   }
+  {
+    // Every /api path any source file names — server, client, CLI; any quote
+    // style; app.get/post/all/use or a fetch template — plus the proxies,
+    // probed with a credential-less GET: 401 unless on the explicit allowlist.
+    const root = join(__dirname, "..", "..");
+    const files = [];
+    for (const d of ["server", "client", "bin"]) for (const f of readdirSync(join(root, d))) if (f.endsWith(".js")) files.push(join(root, d, f));
+    const paths = new Set();
+    for (const f of files) {
+      const text = readFileSync(f, "utf-8");
+      for (const m of text.matchAll(/["'`](\/api(?:\/[^"'`\s?#]*)?)/g)) {
+        const p = m[1].replace(/\$\{[^}]*\}/g, "x").replace(/\/:[A-Za-z]+/g, "/x").replace(/\$\{.*$/, "x");
+        paths.add(p);
+      }
+    }
+    ok(paths.size >= 50, `found ${paths.size} distinct /api paths across server/, client/ and bin/`);
+    const allow = new Set(["/api/health", "/api/sessions"]);
+    const bad = [];
+    for (const p of [...paths, "/api", "/api/", "/API/SESSIONS/x", "/api/health/../workspace", "/api//workspace", "/api/sessions/", "/api/health/", "/marimo-proxy/7000/", "/jupyter-proxy/7900/api/contents"]) {
+      if (allow.has(p)) continue;
+      const r = await rawReq("GET", p);
+      if (r.status !== 401) bad.push(`GET ${p} → ${r.status}`);
+    }
+    ok(bad.length === 0, `every path outside the allowlist answers 401 without credentials${bad.length ? ` (${bad.join(", ")})` : ""}`);
+    // The allowlist itself: exactly two open GETs in the server.
+    const src = readFileSync(join(root, "server", "index.js"), "utf-8");
+    const defs = [...src.matchAll(/OPEN_API_GETS\s*=\s*new Set\(\[([^\]]*)\]\)/g)];
+    const entries = defs.length === 1 ? [...defs[0][1].matchAll(/["'`]([^"'`]+)["'`]/g)].map((m) => m[1]).sort() : [];
+    ok(defs.length === 1 && JSON.stringify(entries) === JSON.stringify(["/api/health", "/api/sessions"]) && !/OPEN_API_GETS\.(add|delete|clear)\(/.test(src),
+      `OPEN_API_GETS is exactly {/api/health, /api/sessions} and never changed at run time (${entries.join(", ")})`);
+  }
 
   console.log("\n[host guard + session cookie]");
   {
@@ -618,9 +649,22 @@ async function main() {
     writeFileSync(a, "one\n");
     linkSync(a, b);
     const r = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "hl-a.md", content: "two\n" }) });
-    ok(r.ok && readFileSync(a, "utf-8") === "two\n" && readFileSync(b, "utf-8") === "two\n" && statSync(a).ino === statSync(b).ino && statSync(a).nlink === 2,
-      "a file with two hard links is written in place: both names show the new content, one inode");
+    const rj = await r.json().catch(() => ({}));
+    ok(r.status === 409 && /several hard links — edit it in the terminal/.test(rj.error || "") && readFileSync(a, "utf-8") === "one\n" && readFileSync(b, "utf-8") === "one\n" && statSync(a).nlink === 2,
+      `a file with two hard links is refused 409 "several hard links — edit it in the terminal", both names untouched (${r.status})`);
     ok(!tmpLeft(WS), "no temp file left beside it");
+    // A hard link is the way around the .hadron write jail: the workspace name
+    // judges clean while the inode is .hadron/config.json (launcher argv).
+    const cfg = join(WS, ".hadron", "config.json");
+    const cfgBefore = readFileSync(cfg, "utf-8");
+    linkSync(cfg, join(WS, "cfg-hard.json"));
+    const rc = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "cfg-hard.json", content: "{\"launchers\":{}}\n" }) });
+    ok(rc.status === 409 && readFileSync(cfg, "utf-8") === cfgBefore, `a hard link to .hadron/config.json from the workspace → 409, config untouched (${rc.status})`);
+    unlinkSync(join(WS, "cfg-hard.json"));
+    linkSync(join(WS, ".hadron", "token"), join(WS, "tok-hard-w"));
+    const rt = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "tok-hard-w", content: "owned\n" }) });
+    ok(rt.status !== 200 && readFileSync(join(WS, ".hadron", "token"), "utf-8").trim() === TOKEN, `a hard link to the token is never written through (${rt.status})`);
+    unlinkSync(join(WS, "tok-hard-w"));
     const dir = join(WS, "swapdir");
     mkdirSync(dir);
     writeFileSync(join(dir, "x.swap-me.md"), "orig\n");

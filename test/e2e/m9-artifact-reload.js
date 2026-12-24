@@ -241,9 +241,23 @@ try {
   // ── a png artifact is a picture, not the text editor's rendering of its
   // bytes (prod 2026-10-09: "点了之后显示乱码"); a rewrite on disk reloads it
   // silently with a fresh URL.
+  // The first image GET answers 401 (the cookie is stale for a few seconds
+  // after a restart, until a token-bearing request refreshes it): the image
+  // waits for the HEAD, retries once with a cache-buster and paints.
+  let imgGets = 0;
+  const stale401 = (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    imgGets++;
+    return imgGets === 1 ? route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"invalid or missing token"}' }) : route.continue();
+  };
+  await page.route(/\/api\/file\?path=[^&]*shot\.png&v=/, stale401);
   await page.locator(".af[data-art-idx]", { hasText: "shot.png" }).click();
   const img = page.locator("#artifact-container img.artifact-image");
   await img.waitFor({ timeout: 10000 });
+  r.ok(await until(() => img.evaluate((el) => el.complete && el.naturalWidth === 1).catch(() => false)) && imgGets === 2
+    && (await page.locator("#artifact-container .artifact-file-error").count()) === 0,
+    `an image whose first GET is 401 retries once after the HEAD and paints (${imgGets} GETs, no "Could not load image")`);
+  await page.unroute(/\/api\/file\?path=[^&]*shot\.png&v=/, stale401);
   r.ok(await until(() => img.evaluate((el) => el.complete && el.naturalWidth === 1)) && (await page.locator("#artifact-container .text-edit-area").count()) === 0,
     "a png artifact renders as an image (1 px wide, no text editor)");
   await wait(1000);

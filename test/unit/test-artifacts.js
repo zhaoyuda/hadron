@@ -167,7 +167,9 @@ async function main() {
     ok(r.status === 200, "valid https URL accepted");
     // A url artifact pointed at this Hadron server is refused: the panel frames
     // url artifacts with allow-same-origin, so it would run as Hadron.
-    for (const u of [`http://127.0.0.1:${PORT}/`, `http://localhost:${PORT}/api/file?path=x`, `http://LOCALHOST:${PORT}/x`, `http://127.0.0.2:${PORT}/`, `http://[::1]:${PORT}/`, `http://app.localhost:${PORT}/`]) {
+    for (const u of [`http://127.0.0.1:${PORT}/`, `http://localhost:${PORT}/api/file?path=x`, `http://LOCALHOST:${PORT}/x`, `http://127.0.0.2:${PORT}/`, `http://[::1]:${PORT}/`, `http://app.localhost:${PORT}/`,
+      // IPv4-mapped IPv6: the URL parser rewrites [::ffff:127.0.0.1] as [::ffff:7f00:1]
+      `http://[::ffff:127.0.0.1]:${PORT}/`, `http://[::ffff:7f00:1]:${PORT}/`, `http://[0:0:0:0:0:ffff:127.0.0.2]:${PORT}/`]) {
       r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: u }) });
       const e = r.status === 400 ? (await r.json()).error : "";
       ok(r.status === 400 && /points at this Hadron server/.test(e), `url artifact ${u} → 400 "${e}"`);
@@ -176,6 +178,8 @@ async function main() {
     ok(r.status === 400 && /absolute http\(s\) URL/.test((await r.json()).error), "a relative url → 400 saying it must be an absolute http(s) URL");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: `http://127.0.0.1:${PORT + 1}/` }) });
     ok(r.status === 200, "the same host on another port is accepted (another local service)");
+    r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: `http://[::ffff:127.0.0.1]:${PORT + 1}/` }) });
+    ok(r.status === 200, "…and so is its IPv4-mapped spelling on another port");
     r = await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "seed-own-url", launchCommand: "shell", artifacts: [{ type: "url", value: `http://localhost:${PORT}/` }] }) });
     ok(r.status === 400, `a session created with an own-origin url artifact → 400 (${r.status})`);
     r = await fetch(`${BASE}/api/sessions/arty`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ artifacts: [{ type: "url", value: `http://localhost:${PORT}/` }] }) });

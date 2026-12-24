@@ -504,7 +504,21 @@ function renderImageArtifact(container, filePath, onMeta) {
     container.innerHTML = `<div class="artifact-image-wrap"><img class="artifact-image" src="/api/file?path=${encodeURIComponent(filePath)}&v=${encodeURIComponent(mtime)}" alt="${esc(name)}" title="${esc(name)} — click to view at full size"></div>`;
     const img = container.querySelector(".artifact-image");
     img.addEventListener("click", () => img.classList.toggle("full"));
-    img.addEventListener("error", () => { container.innerHTML = `<div class="artifact-file-error">Could not load image: ${esc(filePath)}</div>`; });
+    // The cookie that authenticates an <img> is stale for a few seconds after a
+    // server restart, until a token-bearing request hands out the new one: on
+    // the first error, wait for one (the HEAD) and retry once with a fresh URL.
+    let retried = false;
+    img.addEventListener("error", () => {
+      if (!retried) {
+        retried = true;
+        headMtime(filePath).then((m) => {
+          if (m == null) return fileErrorTextFor(filePath).then((msg) => showFileError(container, msg));
+          img.src = `/api/file?path=${encodeURIComponent(filePath)}&v=${encodeURIComponent(m)}&r=${Date.now()}`;
+        });
+        return;
+      }
+      container.innerHTML = `<div class="artifact-file-error">Could not load image: ${esc(filePath)}</div>`;
+    });
     if (onMeta) onMeta(mtime, false);
   });
 }

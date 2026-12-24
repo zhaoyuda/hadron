@@ -128,7 +128,12 @@ npm test
 #                            accepts its own IP for GET / too; every /api GET but /api/health and /api/sessions → 401
 #                            without the token (workspace, archived, whoami, orphans, kernels, browse, suggest,
 #                            resolve-path, file GET + HEAD, annotations) and a walk over EVERY app.get/app.head route under
-#                            /api in server/index.js (read from the source, :params filled) proves the same for all of them;
+#                            /api in server/index.js (read from the source, :params filled) proves the same for all of them,
+#                            and a probe GETs every /api path server/, client/ and bin/ name in any quote style (app.get/
+#                            post/all/use, fetch templates; ${…} and :params filled) plus /api, /api/, /API/SESSIONS/x,
+#                            /api//workspace, trailing-slash and ../ spellings and both proxies → 401 for all but the two
+#                            open GETs, and OPEN_API_GETS in the source is exactly {/api/health, /api/sessions}, never
+#                            changed at run time;
 #                            GET / sets hadron_token_<port>=<64-hex HMAC-SHA256(token, "hadron-cookie-v1:" + a per-boot
 #                            nonce)> — never the token — Max-Age=604800; HttpOnly; SameSite=Strict; Path=/ (+ Secure under
 #                            X-Forwarded-Proto https); the cookie's value is 401 as X-Hadron-Token, Bearer, ?token=, the
@@ -154,7 +159,9 @@ npm test
 #                            its process is killed; a forced-adopted session id is in no open or
 #                            token GET (sessions, whoami, archived — no `runtime` key); POST /api/file keeps 0750 / 0600
 #                            mode bits, writes through a symlink to its target with the link kept, leaves no temp file; a
-#                            file with two hard links is written in place (both names, one inode); a folder swapped for a
+#                            file with two hard links is refused 409 "… has several hard links — edit it in the terminal"
+#                            with both names untouched — a workspace hard link to .hadron/config.json or to the token is
+#                            never written through (the jail judges the name, the inode may be anywhere); a folder swapped for a
 #                            symlink between the check and the rename (HADRON_TEST_SWAP_PARENT_BEFORE_WRITE hook) → 409, a
 #                            log line naming the path, the original untouched;
 #                            /api/kernels PUT/PATCH reject a non-object / non-string map (400), write config.json atomically;
@@ -198,7 +205,8 @@ npm test
 #                            write path (append, PATCH, session-create seed) + canonical path contract
 #                            incl. symlink escapes, DELETE 409, store-level lock FIFO barrier; a url artifact must be an
 #                            absolute http(s) URL (a relative one → 400 saying so) and must not point at this server —
-#                            127.0.0.1 / localhost (any case) / 127.x / [::1] / *.localhost on Hadron's port → 400 "points
+#                            127.0.0.1 / localhost (any case) / 127.x / [::1] / *.localhost / IPv4-mapped IPv6 ([::ffff:
+#                            127.0.0.1] = [::ffff:7f00:1], isOwnOrigin reads the embedded IPv4) on Hadron's port → 400 "points
 #                            at this Hadron server" on POST, PATCH and session create, the same host on another port is
 #                            accepted; client/artifacts.js frames both url iframes through urlArtifactSandbox, which drops
 #                            allow-same-origin for a same-origin url; on a private tmux socket; file jail (c): a file outside
@@ -963,7 +971,9 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                                    file exists paints it when it appears; live jupyter iframes get the pill +
 #                                    cache-busted proxy reload (marimo --watch reloads itself); a directory-as-file
 #                                    artifact is not re-rendered every poll — proxies route-stubbed, no kernels needed; a png
-#                                    artifact is an <img> (renderImageArtifact — IMAGE_EXTS = the server's IMAGE_MIMES minus svg, which stays
+#                                    artifact is an <img> (renderImageArtifact — an image whose first GET is 401 (the cookie is stale
+#                                    for a few seconds after a restart; route-stubbed) waits for the token-bearing HEAD and retries once
+#                                    with a cache-buster, then paints; IMAGE_EXTS = the server's IMAGE_MIMES minus svg, which stays
 #                                    an editor file (markdown previews still get it served as an image), cache-busted by mtime, the poller's silent
 #                                    reload repaints it, split panes watched like HTML panes via data-img-path; before, the
 #                                    text editor painted the bytes as garbage); the
