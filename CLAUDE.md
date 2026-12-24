@@ -90,6 +90,14 @@ PORT=3001 node server/index.js ~/work &    # port 3001
 
 ## Testing
 
+**Load rules** (shared 4-core box). `npm test` and `npm run test:e2e` go through
+`scripts/test-run.sh`: the run is `nice -n 10` and holds one of 2 machine-wide slots
+(`flock` on `/tmp/hadron-test-slots-<uid>/`, `HADRON_TEST_SLOTS` to change), so all
+worktrees and subagents together run at most 2 test runs at once and a third waits in
+line, saying so. Wrap a single suite the same way: `scripts/test-run.sh node
+test/unit/test-x.js`. A coordinator handing several branches to subagents has them
+test through the wrapper, never around it.
+
 ```bash
 # Full suite (no external services; spins up a throwaway server + tmux internally).
 # `npm test` = test/unit/run-all.js: runs EVERY suite below regardless of earlier
@@ -1267,8 +1275,12 @@ staging first:
    mid-response canary keeps working, no auto-resume fires), plus prod-unit
    config sanity (KillMode=process, boot-enabled). Do not restart prod if it
    fails.
-4. Check no prod agent is `working`, then: merge → main, `git push`,
-   `sudo systemctl restart hadron`.
+4. With predeploy-check passed: merge → main, `git push`, then
+   `sudo systemctl restart hadron`. No waiting for prod agents to go idle — step 3
+   is the proof that a restart leaves a working agent alone. A failed
+   predeploy-check still means no restart. The restart is confirmed by Yuda each
+   time; run it as a command of its own (not chained with others) so that is one
+   confirmation.
 
 ### tmux safety (learned the hard way, 2026-09-05)
 

@@ -11,8 +11,8 @@
     "start": "node server/index.js",
     "postinstall": "node scripts/fix-pty-perms.js",
     "setup:check": "node scripts/setup-check.js",
-    "test": "node test/unit/run-all.js",
-    "test:e2e": "node test/e2e/run-all.js"
+    "test": "scripts/test-run.sh node test/unit/run-all.js",
+    "test:e2e": "scripts/test-run.sh node test/e2e/run-all.js"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
