@@ -122,6 +122,23 @@ function renderMarkdownArtifact(container, text, filePath) {
   if (typeof annotationsOnPreviewRendered === "function") annotationsOnPreviewRendered(container, filePath);
 }
 
+// A failed /api/file answer as the line to show. A 403 is the file jail's
+// refusal and carries its reason ("… outside the workspace and no agent's
+// folder — pin it to open it", a credential store, the access token).
+function fileErrorText(r, filePath) {
+  if (r && r.status === 403) return r.json().catch(() => ({})).then((j) => j.error || `${filePath} cannot be opened here`);
+  return Promise.resolve(`Could not load file: ${filePath}`);
+}
+// HEAD answers carry no body: a GET fetches the reason.
+function fileErrorTextFor(filePath) {
+  return fetch(`/api/file?path=${encodeURIComponent(filePath)}`)
+    .then((r) => (r.ok ? `Could not load file: ${filePath}` : fileErrorText(r, filePath)))
+    .catch(() => `Could not load file: ${filePath}`);
+}
+function showFileError(container, msg) {
+  container.innerHTML = `<div class="artifact-file-error">${esc(msg)}</div>`;
+}
+
 function renderHTMLArtifact(container, filePath, mtime) {
   container.style.cssText = "position:relative;width:100%;height:100%;overflow:hidden;";
   container.dataset.htmlPath = filePath;
@@ -136,6 +153,14 @@ function renderHTMLArtifact(container, filePath, mtime) {
   iframe.sandbox = "allow-scripts allow-forms allow-popups allow-downloads";
   iframe.dataset.htmlIframe = "1";
   container.appendChild(iframe);
+  // No mtime: the caller's HEAD failed or never ran. A refused file shows the
+  // jail's reason in place of the iframe (which would paint the JSON).
+  if (!mtime) {
+    fetch(`/api/file?path=${encodeURIComponent(filePath)}`, { method: "HEAD" })
+      .then((r) => (r.status === 403 ? fileErrorTextFor(filePath) : null))
+      .then((msg) => { if (msg && container.contains(iframe)) showFileError(container, msg); })
+      .catch(() => {});
+  }
 }
 
 // Re-set the HTML artifact iframe src with a fresh cache-buster (in-place
@@ -528,7 +553,7 @@ function openTextEditor(container, filePath, showToggle = true) {
   fetch(`/api/file?path=${encodeURIComponent(filePath)}`)
     .then((r) => r.ok
       ? r.text().then((text) => ({ text, rev: r.headers.get("X-File-Revision") }))
-      : Promise.reject(new Error("could not load file")))
+      : fileErrorText(r, filePath).then((msg) => Promise.reject(new Error(msg))))
     .then(({ text, rev }) => {
       const stored = getDraft(filePath);
       if (stored && stored.content !== stored.baseline) {
@@ -557,7 +582,7 @@ function openTextEditor(container, filePath, showToggle = true) {
       restoreEditPos(filePath, ta); // focus() can scroll-to-caret; re-apply
       syncDirtyUi();
     })
-    .catch(() => { status.textContent = "Could not load file"; });
+    .catch((e) => { status.textContent = (e && e.message) || "Could not load file"; });
 
   ta.addEventListener("input", onEdited);
   const posSave = () => { if (!ta.disabled) saveEditPos(filePath, ta); };
@@ -927,9 +952,10 @@ function resolveMdLinkPath(mdPath, href) {
   return parts.join("/");
 }
 
-function flashMdLinkMissing(a) {
+function flashMdLinkMissing(a, msg) {
   a.classList.add("md-link-missing");
   setTimeout(() => a.classList.remove("md-link-missing"), 1200);
+  if (msg && typeof showCenterMessage === "function") showCenterMessage(msg, "warn");
 }
 
 function handleMdLinkClick(e) {
@@ -956,6 +982,7 @@ function handleMdLinkClick(e) {
   fetch(`/api/file?path=${encodeURIComponent(resolved)}`, { method: "HEAD" })
     .then((r) => {
       if (r.ok && typeof addArtifact === "function") addArtifact("file", resolved);
+      else if (r.status === 403) fileErrorTextFor(resolved).then((msg) => flashMdLinkMissing(a, msg));
       else flashMdLinkMissing(a);
     })
     .catch(() => flashMdLinkMissing(a));

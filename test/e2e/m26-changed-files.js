@@ -195,6 +195,33 @@ try {
   r.ok(await until(async () => (await group.locator(".af-count").textContent()).trim() === "5"), "…count 5");
   r.ok((await rows()).includes(scratch), `Changed lists the /tmp write (${(await rows()).join()})`);
   r.ok(!(await coreRows()).includes(scratch) && (await filesOf("alpha")).changed.some((e) => e.path === scratch) && !(await filesOf("alpha")).core.some((e) => e.path === scratch), "…Core does not, on the panel and on the wire (a path outside the workspace is never core)");
+  // The file jail in the panel: a /tmp file the session WROTE opens from its
+  // Changed row (readable), a save is refused with the reason; a file outside
+  // every agent's folder that no row lists shows the reason, not a blank tab.
+  const scratchTxt = join(tmpdir(), `m26-scratch-${process.pid}.txt`);
+  const outsideTxt = join(tmpdir(), `m26-outside-${process.pid}.txt`);
+  writeFileSync(scratchTxt, "scratch text\n");
+  writeFileSync(outsideTxt, "never shown\n");
+  appendFileSync(join(transcriptDir, `${SIDS.alpha}.jsonl`), tool("Write", { file_path: scratchTxt, content: "scratch text\n" }));
+  r.ok(await until(async () => (await rows()).includes(scratchTxt)), `the /tmp text file the session wrote is a Changed row (${(await rows()).join()})`);
+  await page.locator(".af-changed .af-changed-row", { hasText: `m26-scratch-${process.pid}.txt` }).click();
+  const pane = (p) => page.locator(`[data-cache-key$=${JSON.stringify(`:file:${p}`)}]`);
+  const ed = pane(scratchTxt).locator(".text-edit-area");
+  r.ok(await until(async () => (await ed.count()) === 1 && (await ed.inputValue()) === "scratch text\n"), "…a click opens it with its text (the jail reads a file the transcript wrote)");
+  await ed.click();
+  await page.keyboard.type("x");
+  await page.keyboard.press("Control+s");
+  const edStatus = pane(scratchTxt).locator(".text-editor-status");
+  r.ok(await until(async () => /readable because an agent wrote it, not editable — pin it to edit it/.test(await edStatus.textContent())), `…a save is refused and the editor says why (${await edStatus.textContent()})`);
+  r.ok(readFileSync(scratchTxt, "utf-8") === "scratch text\n", "…the file is untouched");
+  page.once("dialog", (d) => d.accept().catch(() => {}));
+  await pane(scratchTxt).locator(".text-editor-discard").click().catch(() => {});
+  await page.evaluate((p) => switchTab(`file:${p}`), outsideTxt);
+  const errBox = pane(outsideTxt).locator(".artifact-file-error");
+  r.ok(await until(async () => (await errBox.count()) === 1 && /outside the workspace and no agent's folder — pin it to open it/.test(await errBox.textContent())), `a file outside the jail shows the server's reason in the tab (${(await errBox.count()) ? await errBox.textContent() : "no error box"})`);
+  r.ok(!(await pane(outsideTxt).locator(".text-edit-area").count()), "…and no editor with garbage in it");
+  await page.screenshot({ path: join(screenshotDir(), "m26-jail-403.png") });
+  rmSync(scratchTxt, { force: true }); rmSync(outsideTxt, { force: true });
   const alsoOf = (label) => page.locator(".af-changed .af-changed-row", { hasText: label }).locator(".af-also").allTextContents();
   r.ok(await until(async () => (await alsoOf("src/util.js")).join() === "also Beta"), `util.js, written by both agents, says "also Beta" (${(await alsoOf("src/util.js")).join()})`);
   r.ok((await alsoOf("notes.md")).length === 0, "a file only alpha wrote carries no hint");
@@ -204,7 +231,7 @@ try {
   await group.locator(".af-group-hdr").click();
   r.ok(!(await group.evaluate((el) => el.classList.contains("open"))), "header click collapses the group");
   await wait(3500);
-  r.ok(!(await page.locator(".af-changed").evaluate((el) => el.classList.contains("open"))) && (await page.locator(".af-changed .af-count").textContent()).trim() === "5", "…and it stays collapsed across the 3-s refresh, count still shown");
+  r.ok(!(await page.locator(".af-changed").evaluate((el) => el.classList.contains("open"))) && (await page.locator(".af-changed .af-count").textContent()).trim() === "6", "…and it stays collapsed across the 3-s refresh, count still shown (6 with the /tmp text file)");
   await page.locator(".af-changed .af-group-hdr").click();
   r.ok(await page.locator(".af-changed").evaluate((el) => el.classList.contains("open")), "…click again re-opens it");
 

@@ -459,7 +459,7 @@ function renderPaneContent(pane, tabId, session) {
       } else {
         pane.innerHTML = `<div class="artifact-file-loading">Loading...</div>`;
         fetch(`/api/file?path=${encodeURIComponent(art.value)}`)
-          .then((r) => r.ok ? r.text() : Promise.reject("not found"))
+          .then((r) => r.ok ? r.text() : fileErrorText(r, art.value).then((msg) => Promise.reject({ msg })))
           .then((text) => {
             if (isMarimoNotebook(text, art.label || art.value)) {
               if (noteMarimoNotebook(art.value)) renderWorkHeader();
@@ -476,7 +476,7 @@ function renderPaneContent(pane, tabId, session) {
               else openTextEditor(pane, art.value, false);
             }
           })
-          .catch(() => { pane.innerHTML = `<div class="artifact-file-error">Could not load file</div>`; });
+          .catch((e) => showFileError(pane, (e && e.msg) || "Could not load file"));
       }
     }
   }
@@ -495,8 +495,9 @@ function renderImageArtifact(container, filePath, onMeta) {
   container.innerHTML = `<div class="artifact-file-loading">Loading...</div>`;
   headMtime(filePath).then((mtime) => {
     if (mtime == null) {
-      container.innerHTML = `<div class="artifact-file-error">Could not load file: ${esc(filePath)}</div>`;
+      showFileError(container, `Could not load file: ${filePath}`);
       if (onMeta) onMeta(null, false, false, null);
+      fileErrorTextFor(filePath).then((msg) => { if (container.querySelector(".artifact-file-error")) showFileError(container, msg); });
       return;
     }
     const name = filePath.split("/").pop();
@@ -646,7 +647,7 @@ function renderCSVTable(container, text, filePath, fileRev) {
               return Promise.reject({ handled: true });
             });
           }
-          return Promise.reject();
+          return r.json().catch(() => ({})).then((j) => Promise.reject({ msg: j.error }));
         })
         .then((r) => {
           raw = content;
@@ -664,7 +665,7 @@ function renderCSVTable(container, text, filePath, fileRev) {
           }
           setTimeout(() => { if (status.textContent === "Saved") status.textContent = ""; }, 1500);
         })
-        .catch((e) => { if (!e || !e.handled) status.textContent = "Save failed"; })
+        .catch((e) => { if (!e || !e.handled) status.textContent = (e && e.msg) || "Save failed"; })
         .finally(() => { saveBtn.disabled = false; });
     }
 
@@ -1008,7 +1009,7 @@ function renderArtifactView(container, artifact, onMeta) {
     container.innerHTML = `<div class="artifact-file-loading">Loading...</div>`;
     fetch(`/api/file?path=${encodeURIComponent(artifact.value)}`)
       .then((r) => {
-        if (!r.ok) return Promise.reject("not found");
+        if (!r.ok) return fileErrorText(r, artifact.value).then((msg) => Promise.reject({ msg }));
         const mtime = r.headers.get("X-File-Mtime");
         const rev = r.headers.get("X-File-Revision");
         return r.text().then(text => ({ text, mtime, rev }));
@@ -1050,8 +1051,8 @@ function renderArtifactView(container, artifact, onMeta) {
         }
         if (onMeta) onMeta(mtime, isIframe);
       })
-      .catch(() => {
-        container.innerHTML = `<div class="artifact-file-error">Could not load file: ${esc(artifact.value)}</div>`;
+      .catch((e) => {
+        showFileError(container, (e && e.msg) || `Could not load file: ${artifact.value}`);
         // `missing`: re-render when the file appears — i.e. when HEAD reports
         // a different mtime than it does right now (null for a true 404).
         if (onMeta) headMtime(artifact.value).then((m) => onMeta(null, false, false, m));

@@ -42,6 +42,7 @@ const CONFIG = mkdtempSync(join(tmpdir(), "hadron-chgcfg-"));
 const GIT = join(WS, "repo");
 const SID = randomUUID();
 const SCRATCH = join(tmpdir(), `hadron-chgtest-scratch-${process.pid}.png`); // outside the workspace
+const SCRATCH_READ = join(tmpdir(), `hadron-chgtest-read-${process.pid}.txt`); // outside, only READ by the session
 let server, TOKEN;
 const req = (p, auth = true) => fetch(`${BASE}${p}`, { headers: auth ? { "x-hadron-token": TOKEN, "Origin": BASE } : {} });
 const git = (...a) => execFileSync("git", ["-C", GIT, ...a], { encoding: "utf-8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"] });
@@ -81,7 +82,10 @@ function seedAgents() {
     JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m1", role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Edit", input: { file_path: join(GIT, "src", "app.js"), old_string: "a", new_string: "b" } }] } }) + "\n" +
     JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m2", role: "assistant", content: [{ type: "tool_use", id: "t2", name: "Read", input: { file_path: join(GIT, "a.txt") } }] } }) + "\n" +
     // A scratch file written outside the workspace: a Changed fact, never Core.
-    JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m3", role: "assistant", content: [{ type: "tool_use", id: "t3", name: "Write", input: { file_path: SCRATCH, content: "x" } }] } }) + "\n");
+    JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m3", role: "assistant", content: [{ type: "tool_use", id: "t3", name: "Write", input: { file_path: SCRATCH, content: "x" } }] } }) + "\n" +
+    JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m4", role: "assistant", content: [{ type: "tool_use", id: "t4", name: "Read", input: { file_path: SCRATCH_READ } }] } }) + "\n");
+  writeFileSync(SCRATCH, "scratch\n");
+  writeFileSync(SCRATCH_READ, "read only\n");
   // A repo with no commit yet (just scaffolded, `git add`ed) and an agent whose cwd is gone.
   const FRESH = join(WS, "fresh");
   mkdirSync(FRESH);
@@ -143,6 +147,18 @@ async function main() {
   ok(files && files.changed.some((f) => f.path === SCRATCH) && files.changed.some((f) => f.path === join(GIT, "src", "app.js")), `files.changed lists the /tmp write and the in-workspace write (${JSON.stringify(files?.changed.map((f) => f.path))})`);
   ok(files && files.core.some((f) => f.path === join(GIT, "src", "app.js")) && !files.core.some((f) => f.path === SCRATCH), `files.core ranks the in-workspace file and never the /tmp one (${JSON.stringify(files?.core.map((f) => f.path))})`);
 
+  console.log("\n[file jail: a file the transcript wrote is readable, never writable]");
+  {
+    const file = (p) => req(`/api/file?path=${encodeURIComponent(p)}`);
+    const post = (p, content) => fetch(`${BASE}/api/file`, { method: "POST", headers: { "x-hadron-token": TOKEN, "Origin": BASE, "Content-Type": "application/json" }, body: JSON.stringify({ path: p, content }) });
+    let r = await file(SCRATCH);
+    ok(r.status === 200 && (await r.text()) === "scratch\n", `(d) the /tmp file the session wrote (a Changed row) is served (${r.status})`);
+    r = await post(SCRATCH, "pwned\n");
+    const j = await r.json().catch(() => ({}));
+    ok(r.status === 403 && /readable because an agent wrote it, not editable — pin it to edit it/.test(j.error || "") && readFileSync(SCRATCH, "utf-8") === "scratch\n", `…a write → 403 with the reason, file untouched (${r.status} ${j.error})`);
+    ok((await file(SCRATCH_READ)).status === 403, "a /tmp file the session only READ → 403 (no row shows it)");
+  }
+
   console.log("\n[GET /api/sessions/:id/changes/diff]");
   ok((await req("/api/sessions/gitter/changes/diff?path=src/app.js", false)).status === 401, "401 without the token");
   ok((await req("/api/sessions/gitter/changes/diff")).status === 400, "400 without a path");
@@ -186,7 +202,7 @@ async function main() {
 main().catch((e) => { console.error(e); failed++; }).finally(() => {
   try { server?.kill("SIGKILL"); } catch {}
   try { spawnSync("tmux", ["-S", join(WS, "tmux.sock"), "kill-server"], { env: { ...process.env, TMUX: "" } }); } catch {}
-  try { rmSync(WS, { recursive: true, force: true }); rmSync(CONFIG, { recursive: true, force: true }); } catch {}
+  try { rmSync(WS, { recursive: true, force: true }); rmSync(CONFIG, { recursive: true, force: true }); rmSync(SCRATCH, { force: true }); rmSync(SCRATCH_READ, { force: true }); } catch {}
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 });

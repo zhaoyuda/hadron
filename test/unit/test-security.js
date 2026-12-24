@@ -9,7 +9,7 @@
  */
 import "./hadron-home.js"; // private HADRON_HOME before any server spawns
 import { spawn, execFileSync } from "child_process";
-import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync, chmodSync, statSync, lstatSync, symlinkSync, readdirSync, linkSync } from "fs";
+import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync, chmodSync, statSync, lstatSync, symlinkSync, readdirSync, linkSync, unlinkSync } from "fs";
 import { createServer as netServer } from "net";
 import { request as httpRequest } from "http";
 import { tmpdir, networkInterfaces } from "os";
@@ -28,6 +28,11 @@ function ok(cond, msg) {
 }
 
 const WS = mkdtempSync(join(tmpdir(), "hadron-test-"));
+// The file jail's fixtures: a folder outside the workspace and a HOME-like
+// folder of fake credential stores (HADRON_CREDENTIAL_HOME) — the real stores
+// are never touched.
+const OUT = mkdtempSync(join(tmpdir(), "hadron-jailout-"));
+const CRED = mkdtempSync(join(tmpdir(), "hadron-credhome-"));
 let server, TOKEN, CV = "";
 
 function authHeaders(extra = {}) {
@@ -101,7 +106,7 @@ function rawUpgrade(path, headers = {}) {
 let serverOut = "";
 function startServer() {
   server = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", TMUX: "", HADRON_TMUX_SOCKET: SOCK, HADRON_TEST_SWAP_PARENT_BEFORE_WRITE: "1" },
+    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", TMUX: "", HADRON_TMUX_SOCKET: SOCK, HADRON_TEST_SWAP_PARENT_BEFORE_WRITE: "1", HADRON_CREDENTIAL_HOME: CRED },
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.stdout.on("data", (d) => { serverOut += d; });
@@ -666,6 +671,118 @@ async function main() {
     }
   }
 
+  console.log("\n[file jail]");
+  {
+    const get = (p, method = "GET") => fetch(`${BASE}/api/file?path=${encodeURIComponent(p)}`, { method, headers: authHeaders() });
+    const post = (p, content) => fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: p, content }) });
+    const errOf = async (r) => (await r.json().catch(() => ({}))).error || "";
+    const OUTSIDE = /outside the workspace and no agent's folder — pin it to open it/;
+    writeFileSync(join(OUT, "doc.md"), "outside\n");
+    writeFileSync(join(WS, "inside.md"), "inside\n");
+    const before = serverOut.length;
+    // (a) the workspace
+    let r = await get(join(WS, "inside.md"));
+    ok(r.status === 200 && (await r.text()) === "inside\n", "(a) a workspace file is served (absolute path)");
+    ok((await get("inside.md")).status === 200, "(a) …and by its workspace-relative path");
+    // outside
+    r = await get(join(OUT, "doc.md"));
+    ok(r.status === 403 && OUTSIDE.test(await errOf(r)), `a file outside the workspace and every agent's folder → 403 with the reason (${r.status})`);
+    ok((await get(join(OUT, "doc.md"), "HEAD")).status === 403, "…HEAD 403");
+    r = await post(join(OUT, "doc.md"), "pwned\n");
+    ok(r.status === 403 && /pin it to edit it/.test(await errOf(r)) && readFileSync(join(OUT, "doc.md"), "utf-8") === "outside\n", `…POST 403, file untouched (${r.status})`);
+    ok((await get(join(OUT, "missing.md"))).status === 403, "a missing path outside → 403 (no existence oracle)");
+    ok((await get("missing-inside.md")).status === 404, "a missing path inside → 404");
+    // symlink out, .. escapes
+    symlinkSync(join(OUT, "doc.md"), join(WS, "out-link.md"));
+    symlinkSync(OUT, join(WS, "out-dir"));
+    ok((await get("out-link.md")).status === 403, "a symlink inside the workspace pointing out → 403");
+    ok((await get("out-dir/doc.md")).status === 403, "a file under a symlinked folder that points out → 403");
+    ok((await post("out-link.md", "x")).status === 403 && readFileSync(join(OUT, "doc.md"), "utf-8") === "outside\n", "…and a write through it → 403");
+    const rel = `../${OUT.split("/").pop()}/doc.md`;
+    ok((await get(rel)).status === 403, `a .. escape (${rel}) → 403`);
+    ok((await get(`${WS}/sub/../../${OUT.split("/").pop()}/doc.md`)).status === 403, "an absolute path with .. that leaves the workspace → 403");
+    ok((await get(`${OUT}/../${WS.split("/").pop()}/inside.md`)).status === 200, "a .. that lands back inside the workspace → 200");
+    // the token and the credential stores
+    r = await get(".hadron/token");
+    ok(r.status === 403 && /access token/.test(await errOf(r)), `.hadron/token → 403 (${r.status})`);
+    ok((await get(join(WS, ".hadron", "token"), "HEAD")).status === 403, "…HEAD 403");
+    ok((await post(".hadron/token", "x")).status === 403 && readFileSync(join(WS, ".hadron", "token"), "utf-8").trim() === TOKEN, "…POST 403, token untouched");
+    symlinkSync(join(WS, ".hadron", "token"), join(WS, "tok-link"));
+    ok((await get("tok-link")).status === 403, "a symlink to the token → 403");
+    linkSync(join(WS, ".hadron", "token"), join(WS, "tok-hard"));
+    r = await get("tok-hard");
+    ok(r.status === 403 && /access token/.test(await errOf(r)), `a HARD link to the token inside the workspace → 403 (${r.status})`);
+    ok((await get("tok-hard", "HEAD")).status === 403, "…HEAD 403");
+    unlinkSync(join(WS, "tok-hard"));
+    mkdirSync(join(CRED, ".ssh"), { recursive: true });
+    writeFileSync(join(CRED, ".ssh", "id_fake"), "FAKE KEY\n");
+    writeFileSync(join(CRED, ".netrc"), "machine fake\n");
+    mkdirSync(join(CRED, ".codex"), { recursive: true });
+    writeFileSync(join(CRED, ".codex", "auth.json"), "{}\n");
+    writeFileSync(join(CRED, "notes.txt"), "plain\n");
+    symlinkSync(join(CRED, ".ssh", "id_fake"), join(WS, "key-link"));
+    r = await get("key-link");
+    ok(r.status === 403 && /credential store/.test(await errOf(r)), `a workspace symlink to ~/.ssh/<key> → 403 credential store (${r.status})`);
+    ok((await post("key-link", "x")).status === 403 && readFileSync(join(CRED, ".ssh", "id_fake"), "utf-8") === "FAKE KEY\n", "…and never written");
+    linkSync(join(CRED, ".ssh", "id_fake"), join(WS, "key-hard"));
+    r = await get("key-hard");
+    ok(r.status === 403 && /credential store/.test(await errOf(r)), `a HARD link to a file under ~/.ssh inside the workspace → 403 (${r.status})`);
+    linkSync(join(CRED, ".netrc"), join(WS, "netrc-hard"));
+    ok((await get("netrc-hard")).status === 403, "a HARD link to ~/.netrc → 403");
+    unlinkSync(join(WS, "key-hard")); unlinkSync(join(WS, "netrc-hard"));
+    // (b) an agent whose pane cd'd outside the workspace; the credential stores
+    // stay denied even inside an agent's folder.
+    const shell = (id, cmd) => execFileSync("tmux", ["-S", SOCK, "send-keys", "-t", `hadron-${WS.split("/").pop()}-${id}`, cmd, "Enter"], { env: { ...process.env, TMUX: "" } });
+    const cwdOf = async (id) => ((await (await fetch(`${BASE}/api/sessions`, { headers: authHeaders() })).json()).find((a) => a.id === id) || {}).cwd;
+    const waitCwd = async (id, want) => { for (let i = 0; i < 40; i++) { if (await cwdOf(id) === want) return true; await new Promise((res) => setTimeout(res, 250)); } return false; };
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "roamer", launchCommand: "shell", autostart: true }) });
+    await new Promise((res) => setTimeout(res, 800));
+    shell("roamer", `cd ${OUT}`);
+    ok(await waitCwd("roamer", OUT), "an agent's pane cd'd outside the workspace: its cwd follows");
+    r = await get(join(OUT, "doc.md"));
+    ok(r.status === 200 && (await r.text()) === "outside\n", "(b) a file in that agent's folder is served");
+    r = await post(join(OUT, "doc.md"), "edited\n");
+    ok(r.status === 200 && readFileSync(join(OUT, "doc.md"), "utf-8") === "edited\n", "(b) …and written");
+    shell("roamer", `cd ${CRED}`);
+    ok(await waitCwd("roamer", CRED), "the agent's pane cd'd into the HOME-like folder");
+    ok((await get(join(CRED, "notes.txt"))).status === 200, "(b) a plain file there is served");
+    for (const f of [".ssh/id_fake", ".netrc", ".codex/auth.json"]) {
+      r = await get(join(CRED, f));
+      ok(r.status === 403 && /credential store/.test(await errOf(r)), `~/${f} inside an agent's folder → 403 credential store (${r.status})`);
+    }
+    ok((await post(join(CRED, ".netrc"), "x")).status === 403 && readFileSync(join(CRED, ".netrc"), "utf-8") === "machine fake\n", "~/.netrc never written");
+    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent(join(CRED, ".ssh", "id_fake"))}`, { headers: authHeaders() });
+    ok(r.status === 404, `resolve-path never lights up a credential store (${r.status})`);
+    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent(join(CRED, "notes.txt"))}`, { headers: authHeaders() });
+    ok(r.status === 200, "…a plain file still lights up");
+    // a cwd of / grants nothing
+    shell("roamer", "cd /");
+    ok(await waitCwd("roamer", "/"), "the agent's pane cd'd to /");
+    ok((await get(join(OUT, "doc.md"))).status === 403, "a cwd of / grants nothing (the outside file → 403)");
+    // an archived agent's cwd grants nothing
+    shell("roamer", `cd ${OUT}`);
+    ok(await waitCwd("roamer", OUT), "back in the outside folder");
+    ok((await get(join(OUT, "doc.md"))).status === 200, "served while the agent is on record");
+    await fetch(`${BASE}/api/sessions/roamer`, { method: "DELETE", headers: authHeaders() });
+    ok((await get(join(OUT, "doc.md"))).status === 403, "the agent archived → its folder grants nothing (403)");
+    // annotations open the file too
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "annot", launchCommand: "shell" }) });
+    r = await fetch(`${BASE}/api/sessions/annot/annotations`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: join(OUT, "doc.md"), body: "note" }) });
+    ok(r.status === 403, `an annotation on a file outside the jail → 403 (${r.status})`);
+    r = await fetch(`${BASE}/api/sessions/annot/annotations?path=${encodeURIComponent(join(OUT, "doc.md"))}`, { headers: authHeaders() });
+    ok(r.status === 403, `listing a jailed file's annotations → 403 (${r.status})`);
+    r = await fetch(`${BASE}/api/sessions/annot/annotations`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "inside.md", body: "note" }) });
+    ok(r.status === 201, `an annotation inside the workspace → 201 (${r.status})`);
+    await fetch(`${BASE}/api/sessions/annot?force=true`, { method: "DELETE", headers: authHeaders() });
+    // the log: once per reason, the folder class, never the path
+    await new Promise((res) => setTimeout(res, 200));
+    const logged = serverOut.slice(before);
+    ok(/\[file\] refused a read of a path in the temp folder \(outside\)/.test(logged), "a refusal is logged with the folder class");
+    ok(/\[file\] refused a read of a path in a credential store \(credential\)/.test(logged) && /\(token\)/.test(logged), "…credential and token refusals too");
+    ok((logged.match(/refused a read of a path in the temp folder \(outside\) —/g) || []).length === 1 && (logged.match(/\(outside\) for annot —/g) || []).length === 1, "…once per reason and agent (the agent named when the route has one)");
+    ok(!/\[file\] refused[^\n]*(doc\.md|id_fake|hadron-jailout)/.test(logged) && !logged.includes(TOKEN), "…never the path or the token");
+  }
+
   console.log("\n[the cookie rotates on restart]");
   {
     const fp = "/api/file?path=notes.txt";
@@ -693,6 +810,6 @@ main()
     if (server) try { server.kill("SIGKILL"); } catch {}
     if (fakeMarimoPid) try { process.kill(fakeMarimoPid); } catch {}
     killTmux();
-    try { rmSync(WS, { recursive: true, force: true }); } catch {}
+    try { rmSync(WS, { recursive: true, force: true }); rmSync(OUT, { recursive: true, force: true }); rmSync(CRED, { recursive: true, force: true }); } catch {}
     process.exit(failed === 0 ? 0 : 1);
   });

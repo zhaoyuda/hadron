@@ -56,13 +56,16 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
+// Private tmux server (HADRON_TMUX_SOCKET, TMUX unset): the agents' sessions
+// never land on the shared one.
+const SOCK = join(WS_REAL, "tmux.sock");
 function killTmux() {
-  try {
-    const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim().split("\n").filter((n) => n.includes(`hadron-${WS.split("/").pop()}`));
-    for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-  } catch {}
+  try { execFileSync("tmux", ["-S", SOCK, "kill-server"], { env: { ...process.env, TMUX: "" }, stdio: "ignore" }); } catch {}
 }
+// A HOME-like folder holding fake credential stores (HADRON_CREDENTIAL_HOME):
+// the jail's hard-deny list is proven on these, never on the real ones.
+const CRED = mkdtempSync(join(tmpdir(), "hadron-credhome-"));
+const OUT = mkdtempSync(join(tmpdir(), "hadron-artout-"));
 
 const agentJson = (id) => JSON.parse(readFileSync(join(WS, ".hadron", "agents", `${id}.json`), "utf-8"));
 
@@ -85,7 +88,7 @@ async function main() {
     artifacts: [{ type: "file", value: "legacydir" }, { type: "file", value: "/etc" }, { type: "file", value: "plain.md" }], relatedAgents: [], notes: "" }));
 
   server = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", TMUX: "", HADRON_TMUX_SOCKET: SOCK, HADRON_CREDENTIAL_HOME: CRED },
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
@@ -495,6 +498,71 @@ async function main() {
     rmSync(outside2, { recursive: true, force: true });
   }
 
+  console.log("\n[file jail: a pin opens a file outside the workspace, exactly that file]");
+  {
+    writeFileSync(join(OUT, "pinned.md"), "pinned\n");
+    writeFileSync(join(OUT, "sibling.md"), "sibling\n");
+    const pinned = join(OUT, "pinned.md"), sib = join(OUT, "sibling.md");
+    const get = (p) => fetch(`${BASE}/api/file?path=${encodeURIComponent(p)}`, { headers: authHeaders() });
+    const post = (p, content) => fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: p, content }) });
+    let r = await get(pinned);
+    let j = await r.json().catch(() => ({}));
+    ok(r.status === 403 && /outside the workspace and no agent's folder — pin it to open it/.test(j.error || ""), `before the pin: 403 with the reason (${r.status} ${j.error})`);
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "jailpin", launchCommand: "shell" }) });
+    r = await fetch(`${BASE}/api/sessions/jailpin/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: pinned }) });
+    ok(r.status === 200, `pinning the outside file is accepted (${r.status})`);
+    r = await get(pinned);
+    ok(r.status === 200 && (await r.text()) === "pinned\n", `pinned: readable (${r.status})`);
+    ok((await fetch(`${BASE}/api/file?path=${encodeURIComponent(pinned)}`, { method: "HEAD", headers: authHeaders() })).status === 200, "pinned: HEAD 200");
+    r = await post(pinned, "edited\n");
+    ok(r.status === 200 && readFileSync(pinned, "utf-8") === "edited\n", `pinned: writable (${r.status})`);
+    r = await get(sib);
+    ok(r.status === 403, `its sibling is not readable (${r.status})`);
+    r = await post(sib, "x");
+    ok(r.status === 403 && readFileSync(sib, "utf-8") === "sibling\n", `…nor writable (${r.status})`);
+    r = await fetch(`${BASE}/api/sessions/jailpin/artifacts`, { method: "DELETE", headers: authHeaders(), body: JSON.stringify({ value: pinned }) });
+    ok(r.status === 200, `unpin (${r.status})`);
+    r = await get(pinned);
+    ok(r.status === 403, `after the unpin: 403 again (${r.status})`);
+    ok((await post(pinned, "again\n")).status === 403 && readFileSync(pinned, "utf-8") === "edited\n", "…and not writable");
+    // A pinned file swapped for a symlink to its sibling no longer matches the pin.
+    await fetch(`${BASE}/api/sessions/jailpin/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: pinned }) });
+    ok((await get(pinned)).status === 200, "pinned again: readable");
+    rmSync(pinned); symlinkSync(sib, pinned);
+    ok((await get(pinned)).status === 403, "the pinned name swapped for a symlink to the sibling → 403 (the pin is its real path at pin time)");
+    // An archived agent's pins grant nothing.
+    rmSync(pinned); writeFileSync(pinned, "back\n");
+    ok((await get(pinned)).status === 200, "the real file back: readable");
+    await fetch(`${BASE}/api/sessions/jailpin`, { method: "DELETE", headers: authHeaders() });
+    ok((await get(pinned)).status === 403, "the pinning agent archived → 403");
+    await fetch(`${BASE}/api/sessions/jailpin/restore`, { method: "POST", headers: authHeaders() });
+    ok((await get(pinned)).status === 200, "restored → readable again");
+    await fetch(`${BASE}/api/sessions/jailpin?force=true`, { method: "DELETE", headers: authHeaders() });
+  }
+
+  console.log("\n[file jail: credential stores and the token are never pinned]");
+  {
+    mkdirSync(join(CRED, ".ssh"), { recursive: true });
+    writeFileSync(join(CRED, ".ssh", "id_fake"), "FAKE KEY\n");
+    writeFileSync(join(CRED, ".netrc"), "machine fake\n");
+    mkdirSync(join(CRED, ".config", "homelab"), { recursive: true });
+    writeFileSync(join(CRED, ".config", "homelab", "secrets.env"), "FAKE=1\n");
+    symlinkSync(join(CRED, ".ssh", "id_fake"), join(WS, "key-link"));
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "credpin", launchCommand: "shell" }) });
+    const pin = (value, type = "file") => fetch(`${BASE}/api/sessions/credpin/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type, value }) });
+    for (const [v, label] of [[join(CRED, ".ssh", "id_fake"), "~/.ssh/<key>"], [join(CRED, ".netrc"), "~/.netrc"], [join(CRED, ".config", "homelab", "secrets.env"), "~/.config/homelab/<file>"], [join(CRED, ".ssh"), "~/.ssh (the folder)"], [".hadron/token", ".hadron/token"], ["key-link", "a workspace symlink to ~/.ssh/<key>"]]) {
+      const r = await pin(v);
+      const j = await r.json().catch(() => ({}));
+      ok(r.status === 400 && /credential store or a Hadron token/.test(j.error || ""), `pin ${label} → 400 (${r.status} ${j.error})`);
+    }
+    ok(!(agentJson("credpin").artifacts || []).length, "nothing landed on the record");
+    let r = await fetch(`${BASE}/api/sessions/credpin`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ artifacts: [{ type: "file", value: "plain.md" }, { type: "file", value: join(CRED, ".netrc") }] }) });
+    ok(r.status === 400 && !(agentJson("credpin").artifacts || []).length, `the whole-array PATCH refuses a new credential pin (${r.status})`);
+    r = await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "credseed", launchCommand: "shell", artifacts: [{ type: "file", value: ".hadron/token" }] }) });
+    ok(r.status === 400, `a session-create seed refuses the token (${r.status})`);
+    await fetch(`${BASE}/api/sessions/credpin?force=true`, { method: "DELETE", headers: authHeaders() });
+  }
+
   console.log(`\n${failed === 0 ? "PASS" : "FAIL"}: ${passed} passed, ${failed} failed`);
 }
 
@@ -503,6 +571,6 @@ main()
   .finally(() => {
     if (server) try { server.kill("SIGKILL"); } catch {}
     killTmux();
-    try { rmSync(WS_REAL, { recursive: true, force: true }); rmSync(WS, { force: true }); } catch {}
+    try { rmSync(WS_REAL, { recursive: true, force: true }); rmSync(WS, { force: true }); rmSync(CRED, { recursive: true, force: true }); rmSync(OUT, { recursive: true, force: true }); } catch {}
     process.exit(failed === 0 ? 0 : 1);
   });
