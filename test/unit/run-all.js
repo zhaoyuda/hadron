@@ -8,16 +8,21 @@
  * nothing in the unit suite is allowed to fail for an environment reason —
  * a suite that can't measure something prints an honest `skip` and passes.
  *
- * Leak guard: every suite runs its Hadron server on a private tmux server
- * (private-tmux.js). The shared tmux server's session names are read before
- * and after each suite; a new hadron-hadron-* session there (a test server
- * without HADRON_TMUX_SOCKET) fails that suite loudly, naming the sessions.
+ * Leak guards: every suite runs its Hadron server on a private tmux server
+ * (private-tmux.js), and every temp dir of this run lies under one prefix
+ * (run-scope.js: TMPDIR + HADRON_TEST_RUN_DIR for every child). Around each
+ * suite the runner reads (1) the shared tmux server's sessions with their
+ * #{session_path} — a new one created under the prefix (a test server without
+ * HADRON_TMUX_SOCKET) fails the suite, naming it — and (2) the tmux processes
+ * whose -S socket is under the prefix — one the suite left running fails the
+ * suite, naming the socket, and is SIGKILLed by pid. Another run's sessions
+ * and servers are under another prefix and never counted.
  */
+import { RUN_DIR } from "./run-scope.js"; // first: per-run TMPDIR, HADRON_TEST_RUN_DIR, HADRON_HOME
 import { spawnSync } from "child_process";
-import "./hadron-home.js"; // private HADRON_HOME for every suite's server (each suite imports it too)
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
-import { sharedSessionNames, reportSharedLeaks } from "./private-tmux.js";
+import { sharedSessions, reportSharedLeaks, tmuxProcessesUnder, reportLeftoverServers } from "./private-tmux.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -37,10 +42,13 @@ const results = [];
 for (const suite of SUITES) {
   const label = suite.replace(/\.js$/, "");
   process.stdout.write(`\n──────── ${label} ────────\n`);
-  const before = sharedSessionNames();
+  const before = sharedSessions();
+  const serversBefore = tmuxProcessesUnder(RUN_DIR);
   const res = spawnSync(process.execPath, [join(here, suite)], { stdio: "inherit" });
-  const leaked = reportSharedLeaks(before, sharedSessionNames(), label);
-  results.push({ label, failed: res.status !== 0 || leaked, status: leaked ? "leaked sessions on the shared tmux server" : res.status ?? `signal ${res.signal}` });
+  const leaked = reportSharedLeaks(before, sharedSessions(), label, RUN_DIR);
+  const orphaned = reportLeftoverServers(serversBefore, label, RUN_DIR);
+  const status = leaked ? "leaked sessions on the shared tmux server" : orphaned ? "left a private tmux server running" : res.status ?? `signal ${res.signal}`;
+  results.push({ label, failed: res.status !== 0 || leaked || orphaned, status });
 }
 
 const failed = results.filter((r) => r.failed);

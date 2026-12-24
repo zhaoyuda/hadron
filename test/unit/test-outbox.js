@@ -46,7 +46,10 @@ const FIX = join(T, "bin");
 const WS = join(T, "ws");
 const LOG = join(T, "claude-input.log");
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
-for (const d of [HOME, FIX, WS, join(WS, "a1"), join(WS, ".hadron")]) mkdirSync(d, { recursive: true });
+// The server's TMPDIR: its hadron-msg-* paste dirs land here, so the leak check
+// sees this server's and no other run's.
+const STMP = join(T, "stmp");
+for (const d of [HOME, FIX, WS, STMP, join(WS, "a1"), join(WS, ".hadron")]) mkdirSync(d, { recursive: true });
 writeFileSync(join(HOME, ".profile"), `export PATH="${FIX}:$PATH"\n`);
 writeFileSync(join(HOME, ".bashrc"), `export PATH="${FIX}:$PATH"\n`);
 const FIXTURE = join(FIX, "claude");
@@ -141,13 +144,13 @@ const paneOf = (id) => `hadron-${WS_NAME}-${id}`;
 const paneCmd = (id) => tmuxSafe(["display-message", "-t", paneOf(id), "-p", "#{pane_current_command}"]);
 const typed = () => (existsSync(LOG) ? readFileSync(LOG, "utf-8") : "").replace(/\x1b\[20[01]~/g, "").split("\n").filter(Boolean);
 const listBuffers = () => tmuxSafe(["list-buffers", "-F", "#{buffer_name}"]) || "";
-const tmpLeaks = () => readdirSync(tmpdir()).filter((n) => n.startsWith("hadron-msg-"));
+const tmpLeaks = () => readdirSync(STMP).filter((n) => n.startsWith("hadron-msg-"));
 
 let server, TOKEN, serverLog = "";
 function bootServer() {
   const env = {
     ...process.env, PORT: String(PORT), HOME, SHELL: "/bin/bash", PATH: `${FIX}:${process.env.PATH}`,
-    HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: "outbox-boot", HADRON_OUTBOX_HANDED_TTL_MS: String(TTL_MS),
+    HADRON_TMUX_SOCKET: SOCK, TMPDIR: STMP, HADRON_BOOT_ID: "outbox-boot", HADRON_OUTBOX_HANDED_TTL_MS: String(TTL_MS),
     INVOCATION_ID: "", XPC_SERVICE_NAME: "",
   };
   delete env.TMUX; delete env.TMUX_PANE;

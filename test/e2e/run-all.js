@@ -12,26 +12,26 @@
  * module from XFAIL the moment its root cause is fixed — a stale xfail hides
  * regressions just like the old chain did.
  *
- * Leak guard: the harness runs every module's Hadron on a private tmux server.
- * The shared tmux server's session names are read before and after each
- * module; a new hadron-hadron-* session there fails the module (never XFAIL)
- * and is named.
+ * Leak guards (same as test/unit/run-all.js): the harness runs every module's
+ * Hadron on a private tmux server, and every temp dir of this run lies under
+ * one prefix (run-scope.js). A new shared-server session whose
+ * #{session_path} is under the prefix, or a tmux process left running on a
+ * socket under it, fails the module (never XFAIL) and is named; the process
+ * is SIGKILLed by pid. Another run's sessions and servers never count.
  */
+// First: per-run TMPDIR, HADRON_TEST_RUN_DIR and HADRON_HOME (every test server
+// registers itself under HADRON_HOME/servers — kept out of the real ~/.hadron).
+import { RUN_DIR } from "../unit/run-scope.js";
 import { spawnSync } from "child_process";
-import { mkdtempSync } from "fs";
-import { tmpdir } from "os";
-// Every test server registers itself under HADRON_HOME/servers (hadron ls --all);
-// keep the suite's records out of the user's real ~/.hadron.
-process.env.HADRON_HOME = process.env.HADRON_HOME || mkdtempSync(join(tmpdir(), "hadron-home-"));
 import { readdirSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
-import { sharedSessionNames, reportSharedLeaks } from "../unit/private-tmux.js";
+import { sharedSessions, reportSharedLeaks, tmuxProcessesUnder, reportLeftoverServers } from "../unit/private-tmux.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-// Empty: m10 passes since the harness runs each module on a private tmux server
-// with `set-clipboard on` (CLAUDE.md, e2e section).
+// Empty: m10 runs its Hadron on a private tmux server with `set-clipboard on`
+// (bootWorkspace({ tmuxClipboard: true }); CLAUDE.md, e2e section).
 const XFAIL = new Set([]);
 
 const modules = readdirSync(here)
@@ -42,10 +42,12 @@ const results = [];
 for (const mod of modules) {
   const label = mod.replace(/\.js$/, "");
   process.stdout.write(`\n──────── ${label} ────────\n`);
-  const before = sharedSessionNames();
+  const before = sharedSessions();
+  const serversBefore = tmuxProcessesUnder(RUN_DIR);
   const res = spawnSync(process.execPath, [join(here, mod)], { stdio: "inherit" });
-  const leaked = reportSharedLeaks(before, sharedSessionNames(), label);
-  const failed = res.status !== 0 || leaked;
+  const leaked = reportSharedLeaks(before, sharedSessions(), label, RUN_DIR) |
+    reportLeftoverServers(serversBefore, label, RUN_DIR);
+  const failed = res.status !== 0 || !!leaked;
   const xfail = XFAIL.has(mod) && !leaked;
   results.push({ mod, label, failed, xfail });
 }

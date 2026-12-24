@@ -8,6 +8,7 @@
  * No server needed: every case here is decided before any HTTP call, and the
  * one command that touches the filesystem (watchdog) runs from an empty cwd.
  */
+import "./test-env.js"; // inherited HADRON_* (a prod pane's port/token) dropped
 import { execFileSync } from "child_process";
 import { mkdtempSync } from "fs";
 import { tmpdir } from "os";

@@ -2,13 +2,20 @@
  * Automated test for state detection transitions.
  * Simulates Claude-like output in tmux and verifies state detection.
  *
- * Usage: node test/unit/test-state-detector.js
- * Requires: server running on localhost:3000
+ * Usage: HADRON_LIVE_HARNESS=1 node test/unit/test-state-detector.js
+ * Requires: server running on localhost:3000. It drives that server's agent
+ * and types into its tmux session (the shared tmux server), so it runs only
+ * when HADRON_LIVE_HARNESS=1 is set; it is in no runner.
  */
 
 import { execSync } from "child_process";
 import { writeFileSync } from "fs";
 import http from "http";
+
+if (process.env.HADRON_LIVE_HARNESS !== "1") {
+  console.error("test-state-detector.js is a live harness against the server on localhost:3000 and its shared tmux server; set HADRON_LIVE_HARNESS=1 to run it.");
+  process.exit(2);
+}
 
 const API = "http://localhost:3000";
 const TEST_ID = "test-state";

@@ -21,7 +21,7 @@ import { fileURLToPath } from "url";
 // Store primitives imported directly for the lock-barrier test (separate throwaway
 // workspace in THIS process — the HTTP server above runs in its own).
 import { initWorkspace as storeInit, withAgentLock, appendAgentField, saveAgent, saveAgentLocked } from "../../server/agent-store.js";
-import { privateTmux, trackChild } from "./private-tmux.js";
+import { privateTmux, trackChild, trackDir } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = 3991;
@@ -43,7 +43,7 @@ function ok(cond, msg) {
 const WS_REAL = mkdtempSync(join(tmpdir(), "hadron-arttest-"));
 // Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
 const PT = privateTmux(WS_REAL);
-const WS = `${WS_REAL}-link`;
+const WS = trackDir(`${WS_REAL}-link`);
 symlinkSync(WS_REAL, WS);
 let server, TOKEN;
 
@@ -202,7 +202,7 @@ async function main() {
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: "inner/deep.md" }) });
     ok(agentJson("arty").artifacts.some((a) => a.value === "sub/inner/deep.md"), "agent-cwd-relative path canonicalized to workspace-relative");
     // Absolute path OUTSIDE the workspace → stored absolute.
-    const outside = mkdtempSync(join(tmpdir(), "hadron-outside-"));
+    const outside = trackDir(mkdtempSync(join(tmpdir(), "hadron-outside-")));
     writeFileSync(join(outside, "ext.md"), "# ext");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: join(outside, "ext.md") }) });
     // realpath the expectation: on macOS tmpdir() is /var/... but the server
@@ -307,7 +307,7 @@ async function main() {
     // A legacy outside-folder pin is staged as a FILE that is pinned, then
     // replaced by a folder on disk — the shape a record from before this
     // change has.
-    const outsideDir = mkdtempSync(join(tmpdir(), "hadron-outside-"));
+    const outsideDir = trackDir(mkdtempSync(join(tmpdir(), "hadron-outside-")));
     const legacyOutside = join(outsideDir, "was-a-file");
     writeFileSync(legacyOutside, "f");
     r = await fetch(`${BASE}/api/sessions/subcwd/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: legacyOutside }) });
@@ -397,7 +397,7 @@ async function main() {
     // Unlocked writes would complete out of order (the save would finish while the
     // hold is still sleeping); under withAgentLock the completion order MUST be
     // hold → append → patch-save, and both queued effects land on disk.
-    const WS2 = mkdtempSync(join(tmpdir(), "hadron-lockbar-"));
+    const WS2 = trackDir(mkdtempSync(join(tmpdir(), "hadron-lockbar-")));
     storeInit(WS2);
     saveAgent({ id: "bar", name: "bar", artifacts: [{ type: "file", value: "seed.md" }], relatedAgents: [], notes: "" });
     const order = [];
@@ -457,7 +457,7 @@ async function main() {
   {
     // A file reached through an in-workspace symlink to an OUTSIDE dir must store
     // as its canonical absolute path, never a misleading workspace-relative one.
-    const outside2 = mkdtempSync(join(tmpdir(), "hadron-symout-"));
+    const outside2 = trackDir(mkdtempSync(join(tmpdir(), "hadron-symout-")));
     writeFileSync(join(outside2, "f.md"), "# outside");
     symlinkSync(outside2, join(WS, "link-out"));
     await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "symmy", launchCommand: "shell" }) });

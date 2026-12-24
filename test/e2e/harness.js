@@ -8,7 +8,8 @@
  * (<ws>/tmux.sock, test/unit/private-tmux.js) — never the shared one — and the
  * module reads or drives its panes through the returned `tmux(args)`. Call
  * stop() to kill the server, then that tmux server, then remove the temp dir
- * (process exit and SIGINT/SIGTERM do the first two as well).
+ * (process exit and SIGINT/SIGTERM do all three as well). The server's env is
+ * process.env after test-env.js dropped every inherited HADRON_* variable.
  *
  * This is convention, not a framework: each e2e/m*.js file is a plain node
  * script that boots a workspace, asserts, and exits non-zero on failure.
@@ -19,7 +20,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
-import { privateTmux, trackChild } from "../unit/private-tmux.js";
+import { privateTmux, trackChild, trackDir } from "../unit/private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(dirname(__dirname));
@@ -42,7 +43,10 @@ export function freePort() {
 // terminal-first layout (they type into Primary, time its paint, dwell on it
 // for the ack), so the harness pins "terminal" unless a module asks for
 // "chat" or `null` (no key: the server's default — M32 proves it is chat).
-export async function bootWorkspace({ name = "e2e", seed, landing = "terminal" } = {}) {
+// `tmuxClipboard: true` starts the private tmux server before Hadron with
+// `set-clipboard on` — M10 only. Every other module leaves the server to
+// Hadron, at tmux's defaults (set-clipboard external, as on prod).
+export async function bootWorkspace({ name = "e2e", seed, landing = "terminal", tmuxClipboard = false } = {}) {
   const ws = mkdtempSync(join(tmpdir(), "hadron-e2e-"));
   execFileSync("node", [join(REPO, "scripts", "setup-workspace.js"), ws, "--name", name], { stdio: "ignore" });
   if (landing !== null) {
@@ -51,17 +55,18 @@ export async function bootWorkspace({ name = "e2e", seed, landing = "terminal" }
   }
   if (seed) await seed(ws);
 
-  // The private tmux server is started here, before Hadron, so its server
-  // options are in place for the first session: exit-empty off keeps it up
-  // with no session yet, set-clipboard on forwards a pane's OSC 52 to the
-  // attached client (the Hadron pty → xterm.js) — M10.
   const pt = privateTmux(ws);
-  pt.tmux(["start-server", ";", "set-option", "-s", "exit-empty", "off", ";", "set-option", "-s", "set-clipboard", "on"]);
+  // tmuxClipboard: set-clipboard on forwards a pane's OSC 52 to the attached
+  // client (the Hadron pty → xterm.js). The option is a server option, so the
+  // server is started here with exit-empty off — without it, a server with no
+  // session exits at once and the option goes with it before Hadron's first
+  // session exists.
+  if (tmuxClipboard) pt.tmux(["start-server", ";", "set-option", "-s", "exit-empty", "off", ";", "set-option", "-s", "set-clipboard", "on"]);
   booted.add(pt);
 
   const port = await freePort();
   const proc = trackChild(spawn("node", [join(REPO, "server", "index.js"), ws], {
-    env: { ...process.env, ...pt.env, PORT: String(port), HADRON_HOST: "127.0.0.1", HADRON_HOME: process.env.HADRON_HOME || mkdtempSync(join(tmpdir(), "hadron-home-")) },
+    env: { ...process.env, ...pt.env, PORT: String(port), HADRON_HOST: "127.0.0.1", HADRON_HOME: process.env.HADRON_HOME || trackDir(mkdtempSync(join(tmpdir(), "hadron-home-"))) },
     stdio: ["ignore", "pipe", "pipe"],
   }));
   proc.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));

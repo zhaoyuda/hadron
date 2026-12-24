@@ -17,7 +17,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { privateTmux, trackChild } from "./private-tmux.js";
+import { privateTmux, trackChild, trackDir } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -71,8 +71,11 @@ function listBuffers() {
     return PT.tmux(["list-buffers", "-F", "#{buffer_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
   } catch { return ""; }
 }
+// The server's TMPDIR: its hadron-msg-* paste dirs land here, so the leak check
+// sees this server's and no other run's.
+const STMP = trackDir(mkdtempSync(join(tmpdir(), "hadron-msgtmp-")));
 function tmpLeaks() {
-  return readdirSync(tmpdir()).filter((n) => n.startsWith("hadron-msg-"));
+  return readdirSync(STMP).filter((n) => n.startsWith("hadron-msg-"));
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -101,7 +104,7 @@ async function main() {
   const tmpBefore = new Set(tmpLeaks());
 
   server = trackChild(spawn("node", [join(REPO, "server", "index.js"), WS], {
-    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", TMPDIR: STMP },
     stdio: ["ignore", "pipe", "pipe"],
   }));
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));

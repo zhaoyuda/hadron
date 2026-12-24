@@ -3,12 +3,16 @@
  *
  * A program in the pane (Claude Code's `/copy`, vim's "+y, etc.) sets the
  * system clipboard by emitting `ESC ] 52 ; c ; <base64> BEL`. tmux forwards it
- * out to the attached terminal (its default terminal-features include
- * `xterm*:clipboard`), but xterm.js has NO built-in OSC 52 handler — so the
- * sequence reached the browser and was silently dropped: `/copy` under Hadron
- * "did nothing". client/terminal.js now registers a handler that decodes the
+ * to the attached client only when the server option `set-clipboard` is `on`;
+ * at tmux's default `external` it is dropped inside tmux. xterm.js has no
+ * built-in OSC 52 handler; client/terminal.js registers one that decodes the
  * payload and writes the browser clipboard (via copyTextToClipboard, so
  * plain-http Tailscale gets the execCommand fallback).
+ *
+ * This module boots its Hadron on a private tmux server set to `on`
+ * (bootWorkspace({ tmuxClipboard: true })), so it proves the pane → browser
+ * bridge on such a server. Prod's shared tmux server runs `external`: there a
+ * pane's OSC 52 does not reach the browser (ROADMAP.md, open choice).
  *
  * Technique: browser (Playwright) — drives the FULL real chain (pane process →
  * tmux → pty → WebSocket → xterm.js → navigator.clipboard). The harness binds
@@ -21,7 +25,7 @@ import { chromium } from "playwright";
 import { bootWorkspace, authHeaders, reporter } from "./harness.js";
 
 const r = reporter("M10 Terminal clipboard (OSC 52)");
-const env = await bootWorkspace({ name: "m10" });
+const env = await bootWorkspace({ name: "m10", tmuxClipboard: true });
 let browser;
 
 const wait = (ms) => new Promise((res) => setTimeout(res, ms));

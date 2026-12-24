@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync
 import { tmpdir, networkInterfaces } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { privateTmux, trackChild } from "./private-tmux.js";
+import { privateTmux, trackChild, trackDir } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = 3987;
@@ -112,7 +112,7 @@ async function main() {
       console.log("  ? SKIP: no non-loopback IPv4 on this host");
     } else {
       const RPORT = PORT + 1;
-      const RWS = mkdtempSync(join(tmpdir(), "hadron-rtest-"));
+      const RWS = trackDir(mkdtempSync(join(tmpdir(), "hadron-rtest-")));
       const rsrv = trackChild(spawn("node", [join(__dirname, "..", "..", "server", "index.js"), RWS], {
         env: { ...process.env, ...PT.env, PORT: String(RPORT), HADRON_HOST: "0.0.0.0" },
         stdio: ["ignore", "pipe", "pipe"],

@@ -18,7 +18,7 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSy
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { privateTmux, trackChild } from "./private-tmux.js";
+import { privateTmux, trackChild, trackDir } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -37,7 +37,7 @@ const WS = mkdtempSync(join(tmpdir(), "hadron-opstest-"));
 const PT = privateTmux(WS);
 // The server registers itself under HADRON_HOME/servers (hadron ls --all): a
 // private dir keeps this suite's records out of the user's ~/.hadron.
-const HH = mkdtempSync(join(tmpdir(), "hadron-opshome-"));
+const HH = trackDir(mkdtempSync(join(tmpdir(), "hadron-opshome-")));
 process.env.HADRON_HOME = HH;
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
 let server, TOKEN;

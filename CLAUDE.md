@@ -100,8 +100,19 @@ PORT=3001 node server/index.js ~/work &    # port 3001
 # ≤ 100 bytes; `...PT.env` = HADRON_TMUX_SOCKET + TMUX="" into the server's env,
 # `PT.tmux(args)` = `tmux -S <sock>` for the test's own reads; trackChild(server)
 # so exit / SIGINT / SIGTERM / SIGHUP SIGKILL the server and then `tmux -S <sock>
-# kill-server`). The runner reads the shared tmux server's session names before
-# and after each suite and fails a suite that left a hadron-hadron-* session there.
+# kill-server`; tracked temp dirs are removed — a signal does this only when no
+# other handler for it is registered, a suite's own handler runs instead).
+# test/unit/test-env.js (imported by private-tmux / hadron-home) drops every inherited
+# HADRON_* (a prod pane carries HADRON_PORT/TOKEN/HOST/ALLOWED_HOSTS) except
+# HADRON_LIVE_HARNESS and the runner's HADRON_TEST_RUN_DIR / HADRON_HOME; PT.env clears
+# them in a spawn env too, so a CLI call reaches only the port/token its suite passes.
+# The runner (test/unit/run-scope.js) makes a run dir (/tmp/hr-XXXXXX) and exports it as
+# TMPDIR, so every suite's mkdtemp dirs, sockets and workspaces sit under it. Before and
+# after each suite it reads the shared server's sessions (read-only `list-sessions -F
+# "#{session_name}\t#{session_path}"`) and fails a suite that left a session whose path is
+# under the run dir — another run's sessions never count; it also lists the tmux
+# processes whose -S socket is under the run dir (/proc cmdline, `ps` fallback), fails a
+# suite that left one running, names the socket and SIGKILLs only those pids.
 npm test
 #   = test-state-eval.js   (detectState snapshot fixtures; a background shell at an empty prompt is idle
 #                            with substatus {type:"shell",count} — not working — and a permission dialog
@@ -861,11 +872,17 @@ npm test
 #                            the diff, Delete says "file deleted", the bar shows codex's model/effort with the pickers off ("switch in
 #                            its terminal"), no claude /model rows; a codex `/cmd` or `!cmd` row goes after 4 s like a row with no transcript
 #                            (terminalOnly — codex records neither as a prompt), handed rows name the agent's program — M38)
-#   + test-tmux-isolation.js (static: every test file that spawns server/index.js passes HADRON_TMUX_SOCKET (privateTmux),
-#                            every direct tmux exec/spawn in test/unit, test/e2e and its fixtures starts its argv with -S
-#                            (`tmux -V` aside; execSync("tmux …") strings too), comments ignored; privateTmux refuses a
-#                            relative dir, a socket path over 100 bytes and a tmux-<uid> dir. test-state-detector.js —
-#                            the live harness against :3000 — is exempt)
+#   + test-tmux-isolation.js (a lint over test/** .js/.mjs/.cjs/.sh — fixtures included —, not a proof: per CALL SITE,
+#                            every spawn of server/index.js has HADRON_TMUX_SOCKET in its env (inline, `...<privateTmux()>.env`,
+#                            or a named const / spread resolved from the code before the call); every tmux run directly names
+#                            its socket with -S (after an optional -u) or is `tmux -V` — child_process calls under any alias,
+#                            namespace or require destructure, node-pty's spawn, a binary held in a const, `env … tmux` argv,
+#                            `sh|bash -c "…"`, execSync/exec strings and .sh lines (command position only: `command -v tmux`
+#                            passes); private-tmux.js's read-only list-sessions is the one exception. A tokenizer that knows
+#                            string, template and regex literals drops comments and hides literal text from the call
+#                            search; a synthetic source per shape must be flagged and a correct one accepted (self-tests).
+#                            privateTmux refuses a relative dir, a socket path over 100 bytes and a tmux-<uid> dir.
+#                            test-state-detector.js — the opt-in live harness — is exempt)
 ```
 
 ### Reliability gate
@@ -887,7 +904,8 @@ in `server/log.js`, never a process-global boolean — and must surface as a
 
 Individual suites can be run directly, e.g. `node test/unit/test-state-eval.js`.
 `test/unit/test-state-detector.js` is a separate live integration harness that
-expects an already-running server on localhost:3000.
+expects an already-running server on localhost:3000 and drives its shared tmux
+server; it is in no runner and exits 2 unless `HADRON_LIVE_HARNESS=1` is set.
 
 ### End-to-end module tests (browser)
 
@@ -1191,14 +1209,19 @@ module regardless of individual failures and exits non-zero only on an
 *unexpected* failure (a module in its `XFAIL` set — empty today — still runs and
 prints, but does not gate; a stale xfail hides regressions, so an entry goes the
 moment its cause is fixed). The harness runs each module's Hadron on a private
-tmux server (`<ws>/tmux.sock`, started before the server with `exit-empty off`
-and `set-clipboard on`); a module drives its panes through `env.tmux(args)`
+tmux server (`<ws>/tmux.sock`); a module drives its panes through `env.tmux(args)`
 (= `tmux -S <sock>`), and `stop()` kills the server, then that tmux server, then
-removes the workspace. `set-clipboard on` is what lets M10 pass: tmux forwards a
-pane's OSC 52 to the attached client only with it (the default `external` drops
-it before it reaches xterm.js — a run with `external` fails M10's write check).
-The runner fails a module that left a hadron-hadron-* session on the shared tmux
-server (before/after snapshot of its session names), XFAIL or not.
+removes the workspace (process exit and signals do the same). The server and CLI
+env carry no inherited HADRON_*. Only M10 boots with `bootWorkspace({ tmuxClipboard:
+true })`: its tmux server is started first with `exit-empty off` (so the server
+option outlives the empty server until Hadron's first session) and `set-clipboard on`.
+tmux forwards a pane's OSC 52 to the attached client only with `on`; at the default
+`external` it is dropped inside tmux. M10 therefore proves the pane → browser
+clipboard bridge only on a tmux server set to `on`. Prod's shared tmux server runs
+`set-clipboard external`, so on prod as deployed a pane's OSC 52 does not reach the
+browser (whether Hadron sets the option is an open choice in ROADMAP.md). The runner
+uses the unit runner's run dir and both leak checks (shared-server sessions whose
+path is under the run dir, tmux processes left on its sockets), XFAIL or not.
 
 Kept out of `npm test` so the core suite stays fast and dependency-free
 (Playwright pulls a ~300MB browser). Screenshots land in `test/e2e/screenshots/`
