@@ -359,11 +359,11 @@ try {
   r.ok(rewritten >= 2 && handlers === 0 && !(await pwned()), `card: a sessions list carrying state/blockReason/substatus/icon as an attribute break-out builds no attribute (${rewritten} lists rewritten, ${handlers} onmouseover)`);
   await page.unroute("**/api/sessions*");
   // A pane printing a hostile compacting line under an agent process (node).
-  execFileSync("tmux", ["send-keys", "-t", tmuxName(beta), `node ${join(env.ws, "compact.js")}`, "Enter"], { stdio: "ignore" });
+  env.tmux(["send-keys", "-t", tmuxName(beta), `node ${join(env.ws, "compact.js")}`, "Enter"], { stdio: "ignore" });
   r.ok(await until(async () => /compacting/i.test(await page.locator(`.dk[data-sid="${beta}"] .dk-sub`).innerText()), 15000), `card: the pane's compacting line reads as compacting (${await page.locator(`.dk[data-sid="${beta}"] .dk-sub`).innerText()})`);
   const sub = await page.locator(`.dk[data-sid="${beta}"] .dk-sub`).innerText();
   r.ok(!sub.includes("<img") && (await page.locator(`.dk[data-sid="${beta}"] .dk-sub *`).count()) === 0, `card: the hostile parentheses never reach the card (${JSON.stringify(sub)})`);
-  execFileSync("tmux", ["send-keys", "-t", tmuxName(beta), "C-c"], { stdio: "ignore" });
+  env.tmux(["send-keys", "-t", tmuxName(beta), "C-c"], { stdio: "ignore" });
   await safe("deck card");
 
   // ── reload: the dashboard still paints ──────────────────────────────────
@@ -381,9 +381,9 @@ try {
   await page.locator(".af[data-art-idx]", { hasText: "x$(touch PWNED).md" }).click();
   await page.locator(".md-toggle").first().waitFor({ state: "visible", timeout: 10000 });
   await page.locator(".md-toggle").first().click();
-  const vimSession = () => { try { return execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").find((n) => n.startsWith(tmuxName("alpha")) && n.includes("-vim-")); } catch { return null; } };
+  const vimSession = () => { try { return env.tmux(["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").find((n) => n.startsWith(tmuxName("alpha")) && n.includes("-vim-")); } catch { return null; } };
   r.ok(await until(async () => !!vimSession()), "vim: an editor session opens for the file");
-  const paneHas = () => { try { return execFileSync("tmux", ["capture-pane", "-p", "-t", vimSession()], { encoding: "utf-8" }).includes("vim target"); } catch { return false; } };
+  const paneHas = () => { try { return env.tmux(["capture-pane", "-p", "-t", vimSession()], { encoding: "utf-8" }).includes("vim target"); } catch { return false; } };
   r.ok(await until(async () => paneHas(), 15000), "vim: the file named `x$(touch PWNED).md` is open in vim (its content on screen)");
   r.ok(pwnedFiles().length === 0 && !readdirSync(env.ws).includes("PWNED"), `vim: no PWNED file — the name was one shell word (${pwnedFiles().join(", ") || "none"})`);
   await page.locator(".md-toggle").first().click();

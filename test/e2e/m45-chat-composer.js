@@ -111,7 +111,7 @@ const draft = async () => (await (await api("GET", "/api/sessions/alpha/draft"))
 const typedA = () => (existsSync(LOG_A) ? readFileSync(LOG_A, "utf-8") : "").replace(/\x1b\[20[01]~/g, "").split("\n").filter(Boolean);
 const keysB = () => (existsSync(LOG_B) ? readFileSync(LOG_B, "utf-8") : "").split("\n").filter(Boolean);
 const tmuxOf = (id) => `hadron-${env.wsName}-${id}`;
-const tmux = (args) => execFileSync("tmux", args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TMUX: undefined } }).trim();
+const tmux = (args) => String(env.tmux(args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })).trim();
 
 try {
   browser = await chromium.launch();

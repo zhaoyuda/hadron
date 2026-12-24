@@ -68,7 +68,7 @@ const env = await bootWorkspace({
 });
 const wait = (ms) => new Promise((res) => setTimeout(res, ms));
 async function until(fn, timeout = 12000) { const s = Date.now(); while (Date.now() - s < timeout) { if (await fn()) return true; await wait(200); } return fn(); }
-const capture = (name) => { try { return execFileSync("tmux", ["capture-pane", "-t", name, "-p", "-S", "-200"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return ""; } };
+const capture = (name) => { try { return env.tmux(["capture-pane", "-t", name, "-p", "-S", "-200"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return ""; } };
 let browser;
 
 try {
@@ -129,7 +129,7 @@ try {
 
   // the run tab moved out of the agent's folder: one line asks first, naming it
   await wait(400);
-  execFileSync("tmux", ["send-keys", "-t", `hadron-${env.wsName}-alpha-sh1`, "cd /tmp", "Enter"], { stdio: "ignore" });
+  env.tmux(["send-keys", "-t", `hadron-${env.wsName}-alpha-sh1`, "cd /tmp", "Enter"], { stdio: "ignore" });
   await wait(600);
   await page.evaluate(() => switchTab("chat"));
   await until(async () => (await blocks.count()) === 4);

@@ -199,7 +199,7 @@ try {
   ok(r.status === 409, `PATCH /api/workspace over a broken config → 409 (${r.status})`);
   ok(/config\.json is not valid JSON/.test(body.error || ""), `error names the file and the problem (${body.error})`);
   ok(readFileSync(CONFIG, "utf-8") === BROKEN, "config.json left byte for byte (launchers, kernels, groups not wiped)");
-  r = await call("PATCH", "/api/kernels", { r: { r: "/usr/bin/R" } });
+  r = await call("PATCH", "/api/kernels", { r: "/usr/bin/R" });
   ok(r.status === 409, `PATCH /api/kernels → 409 (${r.status})`);
   r = await call("PUT", "/api/kernels", {});
   ok(r.status === 409, `PUT /api/kernels → 409 (${r.status})`);
@@ -559,7 +559,7 @@ try {
       ["POST", `/api/sessions/${id}/checkpoint`, { goal: "g", next: "n", outputs: ["docs/a.md"] }],
       ["PATCH", `/api/sessions/${id}/draft`, { text: "草稿 draft", revision: 0, deviceId: "dev-1" }],
       ["PATCH", "/api/workspace", { landing: signal === "SIGKILL" ? "terminal" : "chat", groups: ["Workers", "Ops", signal] }],
-      ["PATCH", "/api/kernels", { [signal]: { python: "/x" } }],
+      ["PATCH", "/api/kernels", { [signal]: "/x" }],
     ];
     let allOk = true;
     for (const [m, p, b] of writes) {
@@ -587,7 +587,7 @@ try {
     ok(ws.landing === (signal === "SIGKILL" ? "terminal" : "chat") && ws.groups.includes(signal), "workspace landing + groups kept");
     ok(ws.launchers?.["cc-x"], "launchers kept");
     const k = await (await call("GET", "/api/kernels")).json();
-    ok(k[signal]?.python === "/x" && k.py, "kernels kept (merged entry + the seeded one)");
+    ok(k[signal] === "/x" && k.py, "kernels kept (merged entry + the seeded one)");
     await stop("SIGKILL");
   }
 
