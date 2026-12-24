@@ -4,8 +4,9 @@
 // ground truth for what differs from HEAD, the transcript for who did it
 // (`touched` marks paths this session's tool calls wrote). No branch
 // management, no staging, no commit — the terminal is for that.
-import { execFile } from "child_process";
-import { readFileSync, statSync } from "fs";
+import { readFileSync, lstatSync, closeSync } from "fs";
+import { safeGit } from "./safe-git.js";
+import { openRegular } from "./file-jail.js";
 import { resolve, relative, isAbsolute, sep } from "path";
 
 export const CHANGES_MAX_FILES = 500;      // status rows on the wire (git status of a huge tree is the agent's problem, not the panel's)
@@ -14,13 +15,10 @@ const GIT_TIMEOUT_MS = 5000;
 const DIFF_BUFFER = 64 * 1024 * 1024; // above DIFF_MAX_BYTES: the clip is the only size limit a diff hits
 const UNTRACKED_COUNT_MAX = 4 * 1024 * 1024; // count lines of an untracked file up to this size
 
+// Every git call goes through safe-git.js: nothing in the repo's config or
+// attributes runs a command, pathspecs are literal.
 function git(cwd, args, { maxBuffer = 8 * 1024 * 1024, okCodes = [0] } = {}) {
-  return new Promise((res, rej) => {
-    execFile("git", ["-C", cwd, ...args], { encoding: "utf-8", timeout: GIT_TIMEOUT_MS, maxBuffer, killSignal: "SIGKILL", env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" } }, (err, stdout) => {
-      if (err && !(okCodes.includes(err.code) && typeof stdout === "string")) return rej(err);
-      res(stdout);
-    });
-  });
+  return safeGit(cwd, args, { timeout: GIT_TIMEOUT_MS, maxBuffer, okCodes });
 }
 
 // Parse `git status --porcelain -z` (NUL-separated, repo-root-relative; a
@@ -72,18 +70,19 @@ export function statusOf(xy) {
 // state poll), past it a row reads null like a binary.
 const COUNT_BUDGET_BYTES = 8 * 1024 * 1024;
 function countLines(file, budget) {
+  let fd;
   try {
-    const st = statSync(file);
-    if (!st.isFile() || st.size > UNTRACKED_COUNT_MAX) return null;
-    if (budget.left < st.size) return null;
-    budget.left -= st.size;
-    const buf = readFileSync(file);
+    // A regular file only, opened non-blocking: a FIFO in the tree is never read.
+    const o = openRegular(file, { max: Math.min(UNTRACKED_COUNT_MAX, budget.left) });
+    fd = o.fd;
+    budget.left -= o.stat.size;
+    const buf = readFileSync(fd);
     if (buf.includes(0)) return null; // binary
     let n = 0;
     for (const b of buf) if (b === 10) n++;
     if (buf.length && buf[buf.length - 1] !== 10) n++;
     return n;
-  } catch { return null; }
+  } catch { return null; } finally { if (fd !== undefined) try { closeSync(fd); } catch {} }
 }
 
 // { root, branch, files: [{ path (repo-relative), abs, status, add, del, from }], total, truncated }
@@ -130,6 +129,10 @@ export async function gitDiffFile(root, relPath, status, from) {
   let out;
   try {
     if (status === "untracked") {
+      // git reads the file itself: a regular file only (a FIFO would hang it).
+      let st = null;
+      try { st = lstatSync(abs); } catch {}
+      if (!st || !st.isFile()) return { error: "not a regular file" };
       // --no-index exits 1 when the files differ (always, against /dev/null).
       out = await git(root, ["diff", "--no-index", "--", "/dev/null", abs], { okCodes: [0, 1], maxBuffer: DIFF_BUFFER });
       // git prints the absolute path in the header, its leading slash folded

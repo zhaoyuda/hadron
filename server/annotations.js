@@ -22,6 +22,7 @@ import {
 import { join, resolve } from "path";
 import { createHash } from "crypto";
 import { getWorkspaceDir } from "./agent-store.js";
+import { readRegular } from "./file-jail.js";
 
 // ── paths + atomic IO ──
 
@@ -330,7 +331,7 @@ export function listAnnotations(agentId, { path, state = "active" } = {}) {
     // Content read once per file, only when something is visible — relocation
     // and locationText both come from this same snapshot.
     let content = null;
-    try { content = readFileSync(absFilePath(sc.data), "utf-8"); } catch {}
+    try { content = readRegular(absFilePath(sc.data), { encoding: "utf-8" }); } catch {} // a regular file only: a FIFO never blocks
     for (const c of visible) {
       comments.push({
         ...c,
@@ -379,7 +380,7 @@ export function createAnnotation(agentId, { path, anchor, body }) {
   // Response carries the same read-time fields a list would (anchorStatus is
   // computed, never persisted) so the UI can paint the new comment directly.
   let content = null;
-  try { content = readFileSync(absFilePath(data), "utf-8"); } catch {}
+  try { content = readRegular(absFilePath(data), { encoding: "utf-8" }); } catch {}
   return {
     comment: {
       ...comment, file: data.file, scope: data.scope,

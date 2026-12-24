@@ -22,7 +22,7 @@ import { syncSkills } from "./skills.js";
 import { collectProvenance } from "./provenance.js";
 import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, readTranscriptFiles, filesWire, FILES_CHUNK_BYTES, FILES_MAX_LINE, FILES_CORE } from "./transcript.js";
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
-import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots } from "./file-jail.js";
+import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots, homeRule, cwdGrants, openRegular, readRegular, FILE_READ_MAX } from "./file-jail.js";
 import { parseDialog } from "./dialog.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
 import { detectCodexState, codexPasteHold, codexIsUp, codexStore, resolveCodex } from "./codex-state.js";
@@ -812,6 +812,8 @@ async function ensureTmuxSessionByName(tmuxName, cwd) {
 // happens to be foo-<name>.
 const SUB_SESSION_SUFFIX_RE = /-(sh\d+|vim-\d+)$/;
 const SHELL_NAME_RE = /^(sh\d+|vim-\d+)$/;
+// C0 controls, DEL and C1 controls: refused in a pinned or edited file name.
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
 // tmux-name suffix → agent id: the full suffix if that is a known agent (live
 // or archived on disk — an archived "foo-vim-3" whose session outlived the
 // archive must adopt as itself, not as foo), else with the suffix stripped.
@@ -1302,7 +1304,14 @@ app.get("/api/doctor", async (req, res) => {
     serverLog: (() => { const l = serverLogStatus(); return { ok: l.ok, error: l.error }; })(),
     perfLog: (() => { const p = perfLog.status(); return { ok: p.ok, error: p.error, lines: p.lines, dropped: p.dropped }; })(),
     // HADRON_PIN_ROOTS entries that open nothing (not absolute, missing, `/`).
-    pinRoots: { roots: pinRoots().roots.length, bad: pinRoots().bad.length },
+    // home: the home-folder read rule in force (file-jail.js homeRule).
+    // recordedNoGrant: agents whose recorded folder is outside the workspace and
+    // is /, HOME or a system folder — only the general rules apply there.
+    pinRoots: {
+      roots: pinRoots().roots.length, bad: pinRoots().bad.length,
+      home: (({ on, why }) => ({ on, why }))(homeRule(process.env)),
+      recordedNoGrant: [...sessions.values()].filter((x) => !x.archived && x.recordedCwd && !under(canonicalRealpath(x.recordedCwd), canonicalRealpath(WORKSPACE)) && !cwdGrants(x.recordedCwd)).map((x) => x.id),
+    },
     // Errors the process guard absorbed (a bug the operator should read about
     // in server.log) and the server's own view of tmux's responsiveness.
     guard: { ...crashGuard },
@@ -1566,10 +1575,16 @@ async function changesFor(s) {
 function changesRootReadable(root) {
   const real = canonicalRealpath(root);
   if (under(real, canonicalRealpath(WORKSPACE))) return true;
-  return !outsideRoot(root, real) && !identityDenied(real, { workspace: WORKSPACE });
+  if (identityDenied(real, { workspace: WORKSPACE })) return false;
+  if (jailAgents().some((a) => a.recordedCwd && cwdGrants(a.recordedCwd) && under(real, canonicalRealpath(a.recordedCwd)))) return true;
+  return !outsideRoot(root, real);
 }
+// A row the Changes list never shows and never diffs: a token, a credential or
+// secret store, anything under a .hadron folder (agent records, logs, tokens).
 function changeDenied(abs, ids) {
-  return !!(hardDenied(abs) || identityDenied(canonicalRealpath(abs), { workspace: WORKSPACE, ids }));
+  const real = canonicalRealpath(abs);
+  if ([abs, real].some((p) => p.split("/").some((c) => c.toLowerCase() === ".hadron"))) return true;
+  return !!(hardDenied(abs, real) || identityDenied(real, { workspace: WORKSPACE, ids }));
 }
 app.get("/api/sessions/:id/changes", async (req, res) => {
   if (!tokenPresent(req)) return res.status(401).json({ error: "invalid or missing token" });
@@ -1796,6 +1811,7 @@ app.post("/api/sessions/:id/restore", (req, res) => {
   agent.tmuxSession = tmuxSessionName(id);
   canonicalizeArtifactsOn(agent); // an archived record missed the boot-time passes
   migrateFolderPinsOn(agent);
+  agent.recordedCwd = agent.cwd || null; // the record's folder (runtime-only; see createAgentSession)
   sessions.set(id, agent);
   saveAgent(agent);
   startMonitorSafe(id);
@@ -2060,6 +2076,7 @@ function adoptOrphanId(id) {
   delete session.archived;
   delete session.archivedAt;
   if (existing) console.log(`[orphans] adopted ${id}: restored existing record${existing.archived ? " (was archived)" : ""}`);
+  session.recordedCwd = session.cwd || null; // the record's folder (runtime-only; see createAgentSession)
   sessions.set(id, session);
   saveAgent(session);
   startMonitorSafe(id);
@@ -2148,6 +2165,9 @@ async function createAgentSession({ id, name, group, task, cwd, launchCommand, l
   }
   // A new creation re-arms autostart.
   if (!existing) delete session.autostartedAt;
+  // The folder on the record — the detector moves session.cwd with the pane,
+  // the jail grants writes only inside this one (runtime-only, never saved).
+  if (cwd !== undefined) session.recordedCwd = cwd || null; else if (session.recordedCwd === undefined) session.recordedCwd = session.cwd || null;
 
   sessions.set(id, session);
   saveAgent(session);
@@ -3192,6 +3212,8 @@ function validateAndCanonicalizeArtifact(entry, agentCwd, { stored = null } = {}
   // record stays: the whole-array PATCH must not 400 on it, and the jail grants
   // it nothing once it no longer qualifies (the tab shows why).
   if (type !== "url" && !(stored && stored.has(item.value))) {
+    // A control character in a name is a keystroke in a terminal: never pinned.
+    if (CONTROL_CHARS_RE.test(value)) return { error: `${JSON.stringify(value)} has a control character in its name — rename it in the terminal to pin it` };
     const why = pinVerdict(resolve(resolveFilePath(item.value)), { workspace: WORKSPACE, raw: value });
     if (why) return { error: why };
   }
@@ -3286,6 +3308,7 @@ function jailAgents() {
     if (s.archived) continue;
     out.push({
       cwd: s.cwd,
+      recordedCwd: s.recordedCwd || null,
       pins: (s.artifacts || []).filter((a) => (a.type === "file" || a.type === "dir") && typeof a.value === "string")
         .map((a) => ({ type: a.type, abs: /^[/~]/.test(a.value) ? resolve(resolveFilePath(a.value)) : a.value === "." ? root : join(root, a.value) })),
       written: () => writtenCanonical.get(s.id)?.values() || [],
@@ -3759,6 +3782,7 @@ app.head("/api/file", (req, res) => {
   const filePath = jail.canonical;
   try {
     const stat = statSync(filePath);
+    if (!stat.isFile()) return res.status(400).end(); // a folder, FIFO, socket or device
     if (linkDenied(stat, WORKSPACE)) return res.status(403).end();
     readOnlyHeader(res, jail);
     res.set("Cache-Control", "no-store");
@@ -3813,11 +3837,20 @@ app.get("/api/file", (req, res) => {
   try {
     // Read from one open descriptor whose device + inode match the file the
     // jail judged: a name swapped between the judgement and the open is
-    // refused, and the bytes come from the file that was checked.
+    // refused, and the bytes come from the file that was checked. openRegular
+    // refuses anything but a regular file before it opens (a FIFO would block
+    // the event loop), opens non-blocking with O_NOFOLLOW, and caps the size.
     const judged = statSync(filePath);
-    fd = openSync(filePath, "r");
-    const stat = fstatSync(fd);
-    if (stat.dev !== judged.dev || stat.ino !== judged.ino) {
+    let stat;
+    try { ({ fd, stat } = openRegular(filePath)); } catch (e) {
+      if (e.code === "ENOTREG") return res.status(400).json({ error: refusalText(raw, "notfile", "read") });
+      if (e.code === "ETOOBIG") return res.status(413).json({ error: `${raw} is ${Math.round(e.size / 1048576)} MB — the panel opens files up to ${FILE_READ_MAX / 1048576} MB; open it in the terminal`, size: e.size });
+      throw e;
+    }
+    // Linux: the descriptor's own path must be the path the jail judged.
+    let fdPath = null;
+    if (process.platform === "linux") { try { fdPath = realpathSync(`/proc/self/fd/${fd}`); } catch {} }
+    if (stat.dev !== judged.dev || stat.ino !== judged.ino || (fdPath !== null && fdPath !== filePath)) {
       console.warn(`[file] a path changed between the jail's check and the open — answered 403`);
       return res.status(403).json({ error: refusalText(raw, "changed", "read") });
     }
@@ -3891,7 +3924,7 @@ app.post("/api/file", (req, res) => {
   if (canonical !== jail.canonical) return res.status(409).json({ error: "the file's folder changed during the write" });
   if (baseRevision !== undefined && fileRevision(stat) !== baseRevision) {
     let currentContent = null;
-    try { currentContent = readFileSync(filePath, "utf-8"); } catch {}
+    try { currentContent = readRegular(canonical, { encoding: "utf-8" }); } catch {}
     return res.status(409).json({
       error: "revision_conflict",
       currentRevision: fileRevision(stat),
@@ -4800,13 +4833,43 @@ server.on("upgrade", (request, socket, head) => {
     socket.destroy();
     return;
   }
+  // An editor pane (vim-<ts>) names its file on the URL; the server starts vim
+  // on it from an argv (handleTerminalConnection) — nothing is ever typed into
+  // a shell, so a file name is never a command line.
+  let editorFile = null;
+  if (shellParam && shellParam.startsWith("vim-")) {
+    const v = editorFileFor(url.searchParams.get("file"));
+    if (v.status) {
+      console.warn(`[ws] refusing editor upgrade: ${v.why}`);
+      socket.write(`HTTP/1.1 ${v.status} ${{ 400: "Bad Request", 403: "Forbidden", 404: "Not Found" }[v.status]}\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+    editorFile = v.path;
+  }
   wss.handleUpgrade(request, socket, head, (ws) => {
     ws.sessionId = url.searchParams.get("session") || "planner";
     ws.shellName = shellParam;
+    ws.editorFile = editorFile;
     ws.ptySize = ptySizeFromQuery(url.searchParams);
     wss.emit("connection", ws, request);
   });
 });
+
+// The file an editor WS opens: a name without control characters (C0, DEL,
+// C1 — a readline key or a terminal escape in a name), readable through the
+// jail, an existing regular file. Returns { path } (the canonical absolute
+// path) or { status, why }.
+function editorFileFor(raw) {
+  if (typeof raw !== "string" || !raw) return { status: 400, why: "no file named" };
+  if (CONTROL_CHARS_RE.test(raw)) return { status: 400, why: "a control character in the file name" };
+  const jail = fileJail(raw, "read");
+  if (!jail.ok) return { status: 403, why: "the jail refuses the file" };
+  let st;
+  try { st = statSync(jail.canonical); } catch { return { status: 404, why: "no such file" }; }
+  if (!st.isFile()) return { status: 400, why: "not a regular file" };
+  return { path: jail.canonical };
+}
 
 // Initial pty size for a terminal WS, from the client's fitted xterm. Bounded
 // integers only; anything else is the historical 80x24 (the client's first
@@ -4965,6 +5028,20 @@ async function handleTerminalConnection(ws) {
     try { ws.close(WS_CLOSE_AGENT_GONE, "unknown"); } catch {}
     refuse();
     return;
+  }
+  // A new editor pane runs vim on the file from an argv: the path is "$1" of a
+  // fixed sh script, after `--` (a name like "+!cmd" is a file, never an ex
+  // command). The loop reopens vim after :q, as the typed line used to.
+  if (isEditor && created && ws.editorFile) {
+    try {
+      await tmuxAsync(["respawn-pane", "-k", "-t", effectiveTmuxName, "sh", "-c", 'while :; do vim -n -- "$1"; done', "sh", ws.editorFile]);
+    } catch (e) {
+      console.warn(`[ws] could not start the editor for ${sessionId} (${e.message})`);
+      await tmuxSafeAsync(["kill-session", "-t", effectiveTmuxName]);
+      try { ws.close(WS_CLOSE_TMUX_BUSY, "editor failed"); } catch {}
+      refuse();
+      return;
+    }
   }
 
   let pty;
@@ -5198,7 +5275,7 @@ server.listen(PORT, HADRON_HOST, () => {
   writeServerRecord();
   // Silent-failure rule: a HADRON_PIN_ROOTS entry that is not an absolute,
   // existing folder other than `/` opens nothing — say so, and doctor shows it.
-  if (pinRoots().bad.length) warnOnce("pin-roots:-", `[file] ${pinRoots().bad.length} HADRON_PIN_ROOTS entr${pinRoots().bad.length === 1 ? "y is" : "ies are"} not an absolute existing folder (or is /) — ignored; files there stay closed to the panel`);
+  if (pinRoots().bad.length) warnOnce("pin-roots:-", `[file] ${pinRoots().bad.length} HADRON_PIN_ROOTS entr${pinRoots().bad.length === 1 ? "y is" : "ies are"} not usable (relative, missing, /, HOME or a folder above it, or a system folder) — ignored; files there stay closed to the panel`);
   // A previous server that was SIGKILLed (by the watchdog, say) left its last
   // beat on disk; drop it so it can't be judged against THIS pid while we boot.
   try { unlinkSync(join(getWorkspaceDir(), ".hadron", "heartbeat")); } catch {}
@@ -5229,6 +5306,7 @@ server.listen(PORT, HADRON_HOST, () => {
     // A `sending` entry at boot is the restart case: the paste may have landed.
     const ob = safeOutbox(agent.outbox, { boot: true });
     if (ob.length) agent.outbox = ob; else delete agent.outbox;
+    agent.recordedCwd = agent.cwd || null; // the record's folder (runtime-only; see createAgentSession)
     sessions.set(id, agent);
     activeCount++;
   }

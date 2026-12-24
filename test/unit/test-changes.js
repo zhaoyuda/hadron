@@ -21,7 +21,7 @@
  */
 import "./hadron-home.js"; // private HADRON_HOME before any server spawns
 import { spawn, execFileSync, spawnSync } from "child_process";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, renameSync, unlinkSync, symlinkSync } from "fs";
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, renameSync, unlinkSync, symlinkSync, readdirSync, openSync, closeSync, constants as fsConstants } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -45,6 +45,9 @@ const SCRATCH = join(tmpdir(), `hadron-chgtest-scratch-${process.pid}.png`); // 
 const SCRATCH_READ = join(tmpdir(), `hadron-chgtest-read-${process.pid}.txt`); // outside, only READ by the session
 const SWAPROOT = join(tmpdir(), `hadron-chgtest-swap-${process.pid}`); // outside: the transcript WROTE d/secret.txt here
 const SWAPPED = join(SWAPROOT, "d", "secret.txt");
+const EVIL = join(WS, "evil");                                       // a repo whose .git/config tries to run things
+const MARK = mkdtempSync(join(tmpdir(), "hadron-chgmark-"));         // outside the workspace: a file here = git ran repo config
+const GLOBNAME = ":(glob)**";
 let server, TOKEN;
 const req = (p, auth = true) => fetch(`${BASE}${p}`, { headers: auth ? { "x-hadron-token": TOKEN, "Origin": BASE } : {} });
 const git = (...a) => execFileSync("git", ["-C", GIT, ...a], { encoding: "utf-8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"] });
@@ -100,6 +103,35 @@ function seedAgents() {
   writeFileSync(join(FRESH, "hello.txt"), "hello\n");
   execFileSync("git", ["-C", FRESH, "add", "-A"]);
   writeFileSync(join(dir, "fresh.json"), JSON.stringify({ id: "fresh", name: "Fresh", group: "Workers", cwd: FRESH }));
+  seedEvil();
+  writeFileSync(join(dir, "evil.json"), JSON.stringify({ id: "evil", name: "Evil", group: "Workers", cwd: EVIL }));
+}
+// A repo that tries to make Hadron's own git run commands: fsmonitor, a clean /
+// process filter and a diff driver named by .gitattributes, an external diff.
+// Also a tracked .hadron/ (a token, an agent record) and a file literally named
+// ":(glob)**" — a pathspec that matches everything unless pathspecs are literal.
+function seedEvil() {
+  mkdirSync(join(EVIL, ".hadron", "agents"), { recursive: true });
+  execFileSync("git", ["-c", "init.defaultBranch=main", "init", "-q", EVIL]);
+  const g = (...a) => execFileSync("git", ["-C", EVIL, ...a], { env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, stdio: "ignore" });
+  writeFileSync(join(EVIL, "t.txt"), "one\n");
+  writeFileSync(join(EVIL, ".gitattributes"), "*.txt filter=x diff=y\n");
+  writeFileSync(join(EVIL, ".hadron", "token"), "FAKE-EVIL-TOKEN-0\n");
+  writeFileSync(join(EVIL, ".hadron", "agents", "x.json"), "{}\n");
+  writeFileSync(join(EVIL, GLOBNAME), "glob\n");
+  g("add", "-A"); g("commit", "-q", "-m", "base");
+  writeFileSync(join(EVIL, "t.txt"), "one\ntwo\n");
+  writeFileSync(join(EVIL, ".hadron", "token"), "FAKE-EVIL-TOKEN-1\n");
+  writeFileSync(join(EVIL, ".hadron", "agents", "x.json"), "{\"sessionId\":\"FAKE-EVIL-SESSION\"}\n");
+  writeFileSync(join(EVIL, GLOBNAME), "glob\nglob2\n");
+  writeFileSync(join(EVIL, "u.txt"), "untracked\n");
+  const m = (n) => `touch ${join(MARK, n)}`;
+  writeFileSync(join(EVIL, ".git", "config"), readFileSync(join(EVIL, ".git", "config"), "utf-8") + [
+    "[core]", `\tfsmonitor = "${m("fsmonitor")}; false"`, `\thooksPath = ${MARK}`, `\tpager = "${m("pager")}; cat"`,
+    "[filter \"x\"]", `\tclean = "${m("clean")}; cat"`, `\tprocess = "${m("process")}; false"`, `\tsmudge = "${m("smudge")}; cat"`,
+    "[diff \"y\"]", `\ttextconv = "${m("textconv")}; cat"`, `\tcommand = "${m("command")}; true"`,
+    "[diff]", `\texternal = "${m("external")}; true"`, "",
+  ].join("\n"));
 }
 async function waitForServer() {
   for (let i = 0; i < 50; i++) { try { if ((await fetch(`${BASE}/api/sessions`)).ok) return; } catch {} await sleep(200); }
@@ -211,6 +243,44 @@ async function main() {
   const fresh = await (await req("/api/sessions/gitter/changes")).json();
   ok(fresh.total === 7 && fresh.truncated === false, `after the cache window the picture is current again (${fresh.total})`);
 
+  console.log("\n[changes: git runs no repo config]");
+  {
+    let ev = null;
+    for (let i = 0; i < 10 && !(ev && ev.files); i++) { ev = await (await req("/api/sessions/evil/changes")).json(); if (!ev.files) await sleep(300); }
+    const paths = (ev.files || []).map((f) => f.path).sort();
+    ok(paths.includes("t.txt") && paths.includes("u.txt") && paths.includes(GLOBNAME), `the repo is listed (${paths.join(",")})`);
+    ok(!paths.some((p) => p.startsWith(".hadron/")), `no .hadron/ rows — a token or an agent record is never a row (${paths.filter((p) => p.startsWith(".hadron")).join(",")})`);
+    const dt = await (await req(`/api/sessions/evil/changes/diff?path=t.txt`)).json();
+    ok(typeof dt.diff === "string" && dt.diff.includes("+two"), `a .txt with filter=x diff=y diffs as plain text (${JSON.stringify(dt).slice(0, 120)})`);
+    await req(`/api/sessions/evil/changes/diff?path=u.txt`);
+    const dg = await req(`/api/sessions/evil/changes/diff?path=${encodeURIComponent(GLOBNAME)}`);
+    const dgb = await dg.text();
+    ok(dg.status === 200 && dgb.includes("+glob2") && !dgb.includes("FAKE-EVIL") && !dgb.includes(".hadron"), `"${GLOBNAME}" is a literal path, never a pathspec that diffs everything (${dg.status}, token ${dgb.includes("FAKE-EVIL")})`);
+    const dx = await req(`/api/sessions/evil/changes/diff?path=${encodeURIComponent(".hadron/agents/x.json")}`);
+    ok(dx.status !== 200 && !(await dx.text()).includes("FAKE-EVIL"), `.hadron/agents/x.json is never diffed (${dx.status})`);
+    const ran = readdirSync(MARK);
+    ok(ran.length === 0, `no repo-config command ran: fsmonitor, hooks, pager, filter clean/process, textconv, diff command, external (${ran.join(",") || "none"})`);
+    // A FIFO in the work tree: listing and diffing it never wedges the server.
+    const fifo = join(EVIL, "pipe.fifo");
+    execFileSync("mkfifo", [fifo]);
+    await sleep(3200);
+    const unwedge = setTimeout(() => { try { closeSync(openSync(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)); } catch {} }, 4000);
+    let t0 = Date.now();
+    const lf = await req("/api/sessions/evil/changes").then((r) => r.json(), () => null);
+    const listMs = Date.now() - t0;
+    ok(lf && lf.files && listMs < 3000, `a FIFO in the work tree: the list answers (${listMs} ms)`);
+    t0 = Date.now();
+    const [df, hf] = await Promise.all([
+      fetch(`${BASE}/api/sessions/evil/changes/diff?path=pipe.fifo`, { headers: { "x-hadron-token": TOKEN, "Origin": BASE }, signal: AbortSignal.timeout(3500) }).then((r) => r.status, () => "timeout"),
+      sleep(200).then(() => fetch(`${BASE}/api/health`, { signal: AbortSignal.timeout(3000) })).then((r) => r.status, () => "timeout"),
+    ]);
+    ok(typeof df === "number" && df >= 400 && df < 500 && Date.now() - t0 < 3500, `…its diff → a quick 4xx (${df}, ${Date.now() - t0} ms)`);
+    ok(hf === 200, `…and /api/health answers meanwhile (${hf})`);
+    clearTimeout(unwedge);
+    try { closeSync(openSync(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)); } catch {}
+    unlinkSync(fifo);
+  }
+
   console.log("\n[changes: the token never shows]");
   {
     // A workspace that is a git repo without .hadron in .gitignore: git lists
@@ -218,7 +288,7 @@ async function main() {
     execFileSync("git", ["-c", "init.defaultBranch=main", "init", "-q", WS]);
     await sleep(3200);
     const p = await (await req("/api/sessions/plain/changes")).json();
-    ok(p.root === WS && Array.isArray(p.files) && p.files.some((f) => f.path.startsWith(".hadron/agents/")), `the workspace repo is listed (${p.root === WS}, ${p.files?.length} rows)`);
+    ok(p.root === WS && Array.isArray(p.files) && p.files.length > 0 && !p.files.some((f) => f.path.startsWith(".hadron/")), `the workspace repo is listed, nothing under .hadron/ (${p.root === WS}, ${p.files?.length} rows)`);
     ok(!p.files.some((f) => f.path === ".hadron/token"), "….hadron/token is not on the list");
     const d = await req(`/api/sessions/plain/changes/diff?path=${encodeURIComponent(".hadron/token")}`);
     const body = await d.text();
@@ -233,7 +303,7 @@ async function main() {
 main().catch((e) => { console.error(e); failed++; }).finally(() => {
   try { server?.kill("SIGKILL"); } catch {}
   try { spawnSync("tmux", ["-S", join(WS, "tmux.sock"), "kill-server"], { env: { ...process.env, TMUX: "" } }); } catch {}
-  try { rmSync(WS, { recursive: true, force: true }); rmSync(CONFIG, { recursive: true, force: true }); rmSync(SCRATCH, { force: true }); rmSync(SCRATCH_READ, { force: true }); rmSync(SWAPROOT, { recursive: true, force: true }); } catch {}
+  try { rmSync(WS, { recursive: true, force: true }); rmSync(CONFIG, { recursive: true, force: true }); rmSync(SCRATCH, { force: true }); rmSync(SCRATCH_READ, { force: true }); rmSync(SWAPROOT, { recursive: true, force: true }); rmSync(MARK, { recursive: true, force: true }); } catch {}
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 });

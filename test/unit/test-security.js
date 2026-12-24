@@ -9,7 +9,7 @@
  */
 import "./hadron-home.js"; // private HADRON_HOME before any server spawns
 import { spawn, execFileSync } from "child_process";
-import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync, chmodSync, statSync, lstatSync, symlinkSync, readdirSync, linkSync, unlinkSync } from "fs";
+import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync, chmodSync, statSync, lstatSync, symlinkSync, readdirSync, linkSync, unlinkSync, openSync, closeSync, realpathSync, constants as fsConstants } from "fs";
 import { createServer as netServer } from "net";
 import { request as httpRequest } from "http";
 import { tmpdir, networkInterfaces } from "os";
@@ -908,6 +908,161 @@ async function main() {
     ok((await get("pair-a.md")).status === 200, "the pad files gone, one link again: served");
   }
 
+  console.log("\n[file jail: what runs later, secrets in odd places, special files]");
+  {
+    const J = await import("../../server/file-jail.js");
+    const get = (p, method = "GET", signal) => fetch(`${BASE}/api/file?path=${encodeURIComponent(p)}`, { method, headers: authHeaders(), signal });
+    const post = (p, content) => fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: p, content }) });
+    const pin = (value) => fetch(`${BASE}/api/sessions/vimmer/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value }) });
+    const errOf = async (r) => (await r.json().catch(() => ({}))).error || "";
+    const put = (rel, body = "x\n") => { mkdirSync(dirname(join(WS, rel)), { recursive: true }); writeFileSync(join(WS, rel), body); };
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "vimmer", launchCommand: "shell" }) });
+
+    // (1) git config, agent hooks: never written through the file API.
+    for (const rel of ["sub/.git/config", "sub/.GIT/hooks/pre-commit", "deep/a/.git/info/attributes", ".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/on-stop.sh"]) {
+      put(rel, "orig\n");
+      const r = await post(rel, "[core]\n\tfsmonitor = \"touch pwned; false\"\n");
+      const e = await errOf(r);
+      ok(r.status === 403 && (/\.git\//i.test(rel) ? /git/i.test(e) : /agent/i.test(e)) && readFileSync(join(WS, rel), "utf-8") === "orig\n", `write ${rel} → 403 naming the class (${r.status}: ${e})`);
+    }
+    for (const rel of [".claude/notes.md", ".envrc", "package.json", "src/gitlike.git.md"]) {
+      put(rel, "orig\n");
+      ok((await post(rel, "edited\n")).status === 200, `write ${rel} → 200 (editing the workspace is the product)`);
+    }
+    ok((await get(".claude/settings.json")).status === 200, "….claude/settings.json still reads");
+
+    // (2) browser profiles, keychains, ~/snap: a hard deny wherever they are.
+    for (const rel of ["chrome-profile/Default/Preferences", "work/Cookies", "work/COOKIES", "work/Login Data", "b/Google/Chrome/Default/History", "login.keychain-db", "ff/firefox/Profiles/x.default/key4.db", "u/User Data/Default/Web Data"]) {
+      put(rel);
+      const r = await get(rel);
+      ok(r.status === 403 && /browser profile|keychain|secret/i.test(await errOf(r)), `read ${rel} → 403 secret store (${r.status})`);
+    }
+    put("work/cookies.js");
+    ok((await get("work/cookies.js")).status === 200, "work/cookies.js (a source file) → 200");
+    mkdirSync(join(CRED, "snap", "app"), { recursive: true }); writeFileSync(join(CRED, "snap", "app", "notes.txt"), "x\n");
+    mkdirSync(join(CRED, "chrome-profile", "Default"), { recursive: true }); writeFileSync(join(CRED, "chrome-profile", "Default", "Cookies"), "x\n");
+    for (const p of [join(CRED, "snap", "app", "notes.txt"), join(CRED, "chrome-profile", "Default", "Cookies"), join(WS, "work", "Cookies")]) {
+      const r = await pin(p);
+      ok(r.status === 400, `pin ${p.slice(CRED.length)} → 400 (${r.status})`);
+    }
+    {
+      const H = mkdtempSync(join(tmpdir(), "hadron-jailhome-"));
+      const X = mkdtempSync(join(tmpdir(), "hadron-jailws-"));
+      mkdirSync(join(H, "Library", "Keychains"), { recursive: true }); writeFileSync(join(H, "Library", "Keychains", "login.db"), "x");
+      const env = { HADRON_CREDENTIAL_HOME: H, HADRON_HOME: mkdtempSync(join(tmpdir(), "hadron-jailhh-")) };
+      const reason = (v) => (v.ok ? "ok" : v.reason);
+      let v = J.judge(join(H, "Library", "Keychains", "login.db"), { mode: "read", workspace: X, agents: () => [], env, platform: "darwin" });
+      ok(reason(v) === "secret", `darwin: ~/Library/… → secret (${reason(v)})`);
+      v = J.judge(join(H, "library", "keychains", "login.db"), { mode: "read", workspace: X, agents: () => [], env, platform: "darwin" });
+      ok(reason(v) === "secret", `darwin: ~/library/… (any case) → secret (${reason(v)})`);
+      ok(J.pinVerdict(join(H, "Library", "Keychains", "login.db"), { workspace: X, env, platform: "darwin" }) !== null, "darwin: ~/Library/… cannot be pinned");
+      // (2) HADRON_PIN_HOME=0 and a HOME that is no folder to open
+      ok(J.outsideRoot(join(H, "notes.txt"), undefined, { env }) === null, "home rule on: ~/notes.txt is in an allowed root");
+      ok(J.outsideRoot(join(H, "notes.txt"), undefined, { env: { ...env, HADRON_PIN_HOME: "0" } }) === "root", "HADRON_PIN_HOME=0: ~/notes.txt is in no allowed root");
+      ok(J.outsideRoot("/opt/x/y.txt", undefined, { env: { HADRON_CREDENTIAL_HOME: "/" } }) === "root", "HOME=/ → no home root (/opt/x/y.txt stays closed)");
+      ok(J.outsideRoot("/opt/x/y.txt", undefined, { env: { HADRON_CREDENTIAL_HOME: "rel/home" } }) === "root", "a relative HOME → no home root");
+      ok(typeof J.homeRule === "function" && J.homeRule({ ...env, HADRON_PIN_HOME: "0" }).on === false && J.homeRule(env).on === true && J.homeRule({ HADRON_CREDENTIAL_HOME: "/" }).on === false, "homeRule reports the rule in force");
+      // (7) HADRON_PIN_ROOTS entries at or above home, or in a system folder, are bad
+      mkdirSync(join(H, "pins"), { recursive: true });
+      const pr = J.pinRoots({ ...env, HADRON_PIN_ROOTS: [H, dirname(H), "/etc/ssl", "/", "rel/x", join(H, "pins")].join(":") });
+      ok(pr.bad.length === 5 && pr.roots.length === 1 && pr.roots[0] === realpathSync(join(H, "pins")), `pin roots: home, above home, /etc/ssl, /, relative → bad; a folder below home → used (${pr.bad.length} bad, ${pr.roots.length} used)`);
+      // (8) workspace == home: credential stores and shell startup files
+      const env8 = { HADRON_CREDENTIAL_HOME: X, HADRON_HOME: env.HADRON_HOME };
+      for (const rel of [".git-credentials", ".config/gh/hosts.yml", ".docker/config.json", ".kube/config", ".npmrc", ".pypirc", ".aws/credentials", ".gnupg/pubring.kbx", ".netrc"]) {
+        mkdirSync(dirname(join(X, rel)), { recursive: true }); writeFileSync(join(X, rel), "x");
+        v = J.judge(join(X, rel), { mode: "read", workspace: X, agents: () => [], env: env8 });
+        ok(reason(v) === "credential", `workspace == home: read ~/${rel} → credential (${reason(v)})`);
+      }
+      for (const rel of [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zshenv", ".zprofile", ".config/fish/config.fish"]) {
+        mkdirSync(dirname(join(X, rel)), { recursive: true }); writeFileSync(join(X, rel), "x");
+        v = J.judge(join(X, rel), { mode: "write", workspace: X, agents: () => [], env: env8 });
+        ok(reason(v) === "startup", `workspace == home: write ~/${rel} → startup (${reason(v)})`);
+      }
+      ok(reason(J.judge(join(X, ".bashrc"), { mode: "read", workspace: X, agents: () => [], env: env8 })) === "ok", "…~/.bashrc still reads");
+      mkdirSync(join(X, "proj"), { recursive: true }); writeFileSync(join(X, "proj", ".bashrc"), "x"); writeFileSync(join(X, ".env"), "A=1\n");
+      ok(reason(J.judge(join(X, "proj", ".bashrc"), { mode: "write", workspace: X, agents: () => [], env: env8 })) === "ok", "…a .bashrc in a project folder is a file like any other");
+      ok(reason(J.judge(join(X, ".env"), { mode: "write", workspace: X, agents: () => [], env: env8 })) === "ok" && reason(J.judge(join(X, ".env"), { mode: "read", workspace: X, agents: () => [], env: env8 })) === "ok", "….env reads and writes");
+      // (9) an agent's RECORDED cwd outside the workspace: read + write inside it,
+      // the deny lists first; never `/`, home or above, a system folder.
+      const R = mkdtempSync(join(tmpdir(), "hadron-jailrec-"));
+      mkdirSync(join(R, ".git"), { recursive: true }); writeFileSync(join(R, ".git", "config"), "x"); writeFileSync(join(R, "a.md"), "x");
+      const ag = (rec, cwd = rec) => () => [{ cwd, recordedCwd: rec, pins: [], written: () => [] }];
+      ok(reason(J.judge(join(R, "a.md"), { mode: "write", workspace: X, agents: ag(R), env })) === "ok", "recorded cwd outside the workspace: write inside it → ok");
+      ok(reason(J.judge(join(R, ".git", "config"), { mode: "write", workspace: X, agents: ag(R), env })) === "git", "….git/config inside it → git");
+      ok(reason(J.judge(join(R, "a.md"), { mode: "write", workspace: X, agents: ag(null, R), env })) === "readonly", "a LIVE cwd outside the workspace stays read-only");
+      writeFileSync(join(H, "h.md"), "x");
+      ok(reason(J.judge(join(H, "h.md"), { mode: "write", workspace: X, agents: ag(H), env })) === "readonly", "a recorded cwd of home grants no write");
+      ok(reason(J.judge(join(H, "h.md"), { mode: "write", workspace: X, agents: ag("/"), env })) === "readonly", "a recorded cwd of / grants no write");
+      ok(reason(J.judge("/etc/hostname", { mode: "write", workspace: X, agents: ag("/etc"), env })) !== "ok", "a recorded cwd of /etc grants nothing");
+      for (const d of [H, X, R, env.HADRON_HOME]) rmSync(d, { recursive: true, force: true });
+    }
+
+    // (3) special files: a FIFO never wedges the server; a file over 20 MB → 413.
+    const fifo = join(WS, "pipe.md");
+    execFileSync("mkfifo", [fifo]);
+    const t0 = Date.now();
+    const [fr, hr] = await Promise.all([
+      get("pipe.md", "GET", AbortSignal.timeout(3000)).then((r) => r.status, () => "timeout"),
+      new Promise((res) => setTimeout(res, 300)).then(() => fetch(`${BASE}/api/health`, { signal: AbortSignal.timeout(2500) })).then((r) => r.status, () => "timeout"),
+    ]);
+    ok(typeof fr === "number" && fr >= 400 && fr < 500 && Date.now() - t0 < 2500, `GET of a FIFO → quick 4xx (${fr}, ${Date.now() - t0} ms)`);
+    ok(hr === 200, `/api/health answers while it is asked (${hr})`);
+    const hd = await get("pipe.md", "HEAD", AbortSignal.timeout(3000)).then((r) => r.status, () => "timeout");
+    ok(typeof hd === "number" && hd >= 400 && hd < 500, `HEAD of a FIFO → 4xx (${hd})`);
+    // unwedge a server that blocked on it (the pre-fix code), then drop it
+    try { const fd = openSync(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK); closeSync(fd); } catch {}
+    unlinkSync(fifo);
+    writeFileSync(join(WS, "big.md"), Buffer.alloc(21 * 1024 * 1024, 0x61));
+    {
+      const r = await get("big.md");
+      const j = await r.json().catch(() => ({}));
+      ok(r.status === 413 && j.size === 21 * 1024 * 1024, `a 21 MB file → 413 with its size (${r.status}, ${j.size})`);
+      unlinkSync(join(WS, "big.md"));
+    }
+
+    // (6) .hadron is closed to reads, except the pasted images under uploads/.
+    for (const rel of [".hadron/agents/vimmer.json", ".hadron/server.log", ".hadron/config.json"]) {
+      const r = await get(rel);
+      ok(r.status === 403 && /\.hadron/.test(await errOf(r)), `read ${rel} → 403 (${r.status})`);
+    }
+    put(".hadron/uploads/vimmer/p.png", Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    ok((await get(".hadron/uploads/vimmer/p.png")).status === 200, ".hadron/uploads/<agent>/p.png (a pasted image) → 200");
+    ok((await post(".hadron/uploads/vimmer/p.png", "x")).status === 403, "…but never written");
+    put("sub/.git-credentials");
+    ok((await get("sub/.git-credentials")).status === 403, "a .git-credentials anywhere → 403");
+
+    // (4) the editor: vim gets the file as an argument, nothing is typed.
+    const tmuxEnv = { ...process.env, TMUX: "" };
+    const vimSess = (n) => `hadron-${WS.split("/").pop()}-vimmer-${n}`;
+    const paneCmd = (n) => { try { return execFileSync("tmux", ["-S", SOCK, "list-panes", "-t", vimSess(n), "-F", "#{pane_current_command}"], { env: tmuxEnv, encoding: "utf-8" }).trim(); } catch { return null; } };
+    const evil = "+!touch pwned-vim";
+    writeFileSync(join(WS, evil), "vim-sees-this\n");
+    const { default: WebSocket } = await import("ws");
+    const wsv = new WebSocket(`ws://127.0.0.1:${PORT}/ws?session=vimmer&shell=vim-101&file=${encodeURIComponent(evil)}&token=${TOKEN}`, { headers: { Origin: ORIGIN } });
+    await new Promise((res) => { wsv.once("open", res); wsv.once("error", res); setTimeout(res, 3000); });
+    let cmd = null;
+    // The pane runs `sh -c 'while :; do vim -n -- "$1"; done'`: tmux names the
+    // foreground group's leader (sh); the screen shows vim's buffer.
+    for (let i = 0; i < 30 && cmd !== "vim" && cmd !== "sh"; i++) { await new Promise((res) => setTimeout(res, 200)); cmd = paneCmd("vim-101"); }
+    await new Promise((res) => setTimeout(res, 600));
+    let screen = "";
+    try { screen = execFileSync("tmux", ["-S", SOCK, "capture-pane", "-p", "-t", vimSess("vim-101")], { env: tmuxEnv, encoding: "utf-8" }); } catch {}
+    ok((cmd === "vim" || cmd === "sh") && screen.includes("vim-sees-this"), `a file named "${evil}" opens in vim as a file (${cmd}; ${screen.includes("vim-sees-this")})`);
+    ok(!existsSync(join(WS, "pwned-vim")), "…and runs nothing");
+    wsv.close();
+    const ctl = "ctl\x15x.md";
+    writeFileSync(join(WS, ctl), "x\n");
+    const up = (file, n) => rawUpgrade(`/ws?session=vimmer&shell=vim-${n}&file=${encodeURIComponent(file)}&token=${TOKEN}`, { Origin: ORIGIN });
+    ok((await up(ctl, 102)) === 400 && paneCmd("vim-102") === null, "an editor for a name with Ctrl-U → upgrade 400, no tmux session");
+    ok((await up("a\u0085b.md", 103)) === 400, "…a C1 control → 400");
+    writeFileSync(join(OUT, "doc.md"), "x\n");
+    ok((await up(join(OUT, "doc.md"), 104)) === 403 && paneCmd("vim-104") === null, "an editor for a file outside the jail → 403");
+    ok((await up("no-such-file.md", 105)) === 404, "an editor for a missing file → 404");
+    ok((await pin("ctl\x0fx.md")).status === 400, "pinning a name with Ctrl-O → 400");
+    ok((await pin("del\x7fx.md")).status === 400, "pinning a name with DEL → 400");
+    await fetch(`${BASE}/api/sessions/vimmer?force=true`, { method: "DELETE", headers: authHeaders() });
+  }
+
   console.log("\n[the cookie rotates on restart]");
   {
     const fp = "/api/file?path=notes.txt";
@@ -924,6 +1079,44 @@ async function main() {
     ok(r.status === 200 && /^[0-9a-f]{64}$/.test(CV) && CV !== oldCv, "one header-token GET → 200 + Set-Cookie with a new value");
     r = await rawGet(fp, { Cookie: `hadron_token_${PORT}=${CV}` });
     ok(r.status === 200, `then a cookie GET → 200 (${r.status})`);
+  }
+
+  // (9) An agent whose RECORDED folder is outside the workspace reads and
+  // writes inside it; the pane's live folder outside the workspace stays
+  // read-only. The record is seeded on disk before a restart (agents are
+  // never created outside the workspace over HTTP).
+  console.log("\n[an agent's recorded folder outside the workspace]");
+  {
+    const REC = join(OUT, "rec"), LIVE = join(OUT, "live");
+    mkdirSync(join(REC, ".git"), { recursive: true }); mkdirSync(LIVE, { recursive: true });
+    writeFileSync(join(REC, "a.md"), "orig\n"); writeFileSync(join(REC, ".git", "config"), "orig\n"); writeFileSync(join(LIVE, "b.md"), "orig\n");
+    writeFileSync(join(WS, ".hadron", "agents", "outsider.json"), JSON.stringify({ id: "outsider", name: "outsider", group: "Workers", artifacts: [], relatedAgents: [], notes: "", cwd: REC, launchCommand: "shell" }));
+    server.kill("SIGKILL");
+    await new Promise((res) => server.once("exit", res));
+    startServer();
+    await waitForServer();
+    const post = (p, content) => fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: p, content }) });
+    let r = await post(join(REC, "a.md"), "edited\n");
+    ok(r.status === 200 && readFileSync(join(REC, "a.md"), "utf-8") === "edited\n", `write inside the recorded folder → 200 (${r.status})`);
+    r = await post(join(REC, ".git", "config"), "[core]\n\tfsmonitor = x\n");
+    ok(r.status === 403 && readFileSync(join(REC, ".git", "config"), "utf-8") === "orig\n", `…its .git/config → 403 (${r.status})`);
+    // Move the pane to another outside folder: its live cwd, not its record.
+    const sess = `hadron-${WS.split("/").pop()}-outsider`;
+    const tmuxEnv = { ...process.env, TMUX: "" };
+    let live = false;
+    for (let i = 0; i < 50 && !live; i++) {
+      if (i % 10 === 0) try { execFileSync("tmux", ["-S", SOCK, "send-keys", "-t", sess, `cd ${LIVE}`, "Enter"], { env: tmuxEnv, stdio: "ignore" }); } catch {}
+      await new Promise((res) => setTimeout(res, 200));
+      const list = await (await fetch(`${BASE}/api/sessions`, { headers: authHeaders() })).json();
+      const a = (Array.isArray(list) ? list : list.sessions || []).find((x) => x.id === "outsider");
+      live = !!(a && a.cwd && realpathSync(a.cwd) === realpathSync(LIVE));
+    }
+    ok(live, "the pane's live folder moved to another outside folder");
+    r = await post(join(LIVE, "b.md"), "edited\n");
+    ok(r.status === 403 && readFileSync(join(LIVE, "b.md"), "utf-8") === "orig\n", `write in the live-only folder → 403 (${r.status})`);
+    ok((await rawGet(`/api/file?path=${encodeURIComponent(join(LIVE, "b.md"))}`, { "x-hadron-token": TOKEN })).status === 200, "…which still reads");
+    r = await post(join(REC, "a.md"), "again\n");
+    ok(r.status === 200, `the recorded folder stays writable after the pane moved (${r.status})`);
   }
 
   console.log(`\n${failed === 0 ? "PASS" : "FAIL"}: ${passed} passed, ${failed} failed`);

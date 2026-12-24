@@ -193,7 +193,19 @@ npm test
 #                            2000-entry budget — 2100 files in .ssh no longer hide a hard link to .netrc, and a linked file a
 #                            walk cannot finish is 403 "could not be checked against the credential stores"; annotation create + list on a jailed file → 403; server.log says "[file]
 #                            refused a read of a path in the temp folder (outside)" once per kind, reason and agent (" for <id>"
-#                            when the route has one), credential/token refusals likewise, never the path or the token)
+#                            when the route has one), credential/token refusals likewise, never the path or the token;
+#                            the file-jail round 4: writes under any .git component (any depth/case), .claude/settings(.local).json and
+#                            under .claude/hooks → 403 naming the class, .claude/notes.md/.envrc/package.json stay writable; browser profiles
+#                            and keychains (SECRET_STORES: Cookies, Login Data, key4.db, *.keychain-db, chrome-profile, ~/snap, ~/Library
+#                            on darwin) never read or pinned, case-folded; homeRule (HADRON_PIN_HOME=0, HOME empty/relative/"/" → off);
+#                            pinRoots refuses /, HOME, above HOME and system folders; workspace == HOME: .git-credentials, .config/gh,
+#                            .docker/config.json, .kube, .npmrc, .pypirc refused, the 7 shell startup files unwritable, .env writable;
+#                            a FIFO → quick 400 with /api/health answering meanwhile, HEAD too, a 21 MB file → 413 with its size; .hadron
+#                            reads 403 except .hadron/uploads/** (read-only); the vim editor: a file named "+!touch X" opens in vim from
+#                            an argv (screen shows the file, nothing runs), an editor upgrade naming a C0/C1 name → 400 with no tmux
+#                            session, outside the jail → 403, missing → 404; pins with Ctrl-O / DEL → 400; an agent's RECORDED folder
+#                            outside the workspace (record seeded before a restart) is writable, its .git/config is not, and a live
+#                            pane folder elsewhere outside stays read-only)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
 #                            bare-shell pane is refused 409 unless force — no paste into zsh; an annotation on a file
 #                            outside the workspace is 403 until the file is pinned, then scope external, stored absolute)
@@ -403,7 +415,11 @@ npm test
 #                            manual" — transcript-verified unless force, 400 malformed / 404 unverifiable,
 #                            never demoted by a later scrape, survives a restart; a launchd-managed server
 #                            (XPC_SERVICE_NAME) is green like systemd; CLI exits 1 on any red row (incl.
-#                            hand-started server) and reports "server unreachable" first)
+#                            hand-started server) and reports "server unreachable" first;
+#                            file jail rows: the home rule in force is an info row ("home folder rule on" / "off (HADRON_PIN_HOME=0)"),
+#                            payload pinRoots {roots, bad, home {on, why}, recordedNoGrant}; HADRON_PIN_ROOTS with a relative entry, /,
+#                            HOME, a folder above HOME and /etc/ssl → 5 bad, 1 used, one "[file] 5 HADRON_PIN_ROOTS entries" log line
+#                            and a yellow "file jail: 5 HADRON_PIN_ROOTS entries ignored" row)
 #   + test-watchdog.js      (`hadron watchdog`: heartbeat file + exit-code contract 0/1/2/3; SIGSTOP'd server
 #                            → wedged, --restart SIGKILLs it; every kill guard has a not-killed case)
 #   + test-cli-flags.js     (unknown --flags exit 1 with `unknown option: --x`; `hadron <cmd> --help` prints
@@ -482,7 +498,11 @@ npm test
 #                            written path whose parent was swapped for a symlink elsewhere afterwards → 403; with the workspace
 #                            a git repo that does not ignore .hadron, /changes lists .hadron/agents/ but never .hadron/token and
 #                            its diff is refused (judge(read) + linkDenied on the real path before gitDiffFile, hard-denied rows
-#                            dropped from the list, a repo root the jail would not let be read → 403))
+#                            dropped from the list, a repo root the jail would not let be read → 403);
+#                            server/safe-git.js: a repo whose config plants core.fsmonitor, diff.external, a diff driver command +
+#                            textconv, core.pager and filter.x.clean/smudge/process (with .gitattributes naming them) runs none of
+#                            them on /changes or /changes/diff; ?path=:(glob)** is a literal path (404); no .hadron/ row is listed
+#                            and a .hadron diff is 404; a FIFO in the tree neither hangs the count nor the diff)
 #   + test-checkpoint.js    (`hadron checkpoint` + claude's SessionStart hook — server/checkpoint.js: (A) the agent's
 #                            own handoff {goal,next,blocked,outputs,at} — strings ≤ 500 chars, control chars rejected,
 #                            ≤ 20 output paths, `at` is the server clock, all-empty clears; POST /api/sessions/:id/checkpoint

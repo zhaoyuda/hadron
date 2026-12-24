@@ -379,8 +379,16 @@ function openVimEditor(container, filePath, showToggle = true) {
   editorTerm.loadAddon(editorFit);
   editorTerm.open(termDiv);
 
+  // The server starts vim on the file from an argv (nothing is typed into a
+  // shell). A name with a control character is never sent: in a terminal it is
+  // a keystroke, and the server refuses it too.
+  if (/[\x00-\x1f\x7f-\x9f]/.test(filePath)) {
+    editorTerm.write("\r\nThis file name has a control character in it — open it from the agent's terminal.\r\n");
+    activeEditors.set(container, { term: editorTerm, fitAddon: editorFit, ws: null, shellName, resizeObserver: null });
+    return;
+  }
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const editorWs = new WebSocket(`${protocol}//${location.host}/ws?session=${encodeURIComponent(activeSessionId)}&shell=${encodeURIComponent(shellName)}${wsTokenParam()}`);
+  const editorWs = new WebSocket(`${protocol}//${location.host}/ws?session=${encodeURIComponent(activeSessionId)}&shell=${encodeURIComponent(shellName)}&file=${encodeURIComponent(filePath)}${wsTokenParam()}`);
 
   editorTerm.onData((data) => {
     if (editorWs.readyState === WebSocket.OPEN) {
@@ -393,18 +401,6 @@ function openVimEditor(container, filePath, showToggle = true) {
       editorFit.fit();
       if (editorWs.readyState === WebSocket.OPEN) {
         editorWs.send(JSON.stringify({ type: "resize", cols: editorTerm.cols, rows: editorTerm.rows }));
-        // Send vim command after a short delay for shell to be ready
-        setTimeout(() => {
-          // The path is ONE single-quoted shell word: $(…), backticks and
-          // quotes in a file name are text. A name with a NUL or a line
-          // break cannot be typed as one word and is never typed at all.
-          if (/[\0\n\r]/.test(filePath)) {
-            editorTerm.write("\r\nThis file name has a line break or NUL in it — open it from the agent's terminal.\r\n");
-            return;
-          }
-          const word = "'" + filePath.replace(/'/g, "'\\''") + "'";
-          editorWs.send(JSON.stringify({ type: "input", data: `while true; do vim -n ${word}; done\r` }));
-        }, 300);
       }
     });
   };

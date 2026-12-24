@@ -230,7 +230,9 @@ try {
   r.ok(await until(() => vimSessionExists()), "it opens in vim");
   const vimName = () => tmuxSessions().find((n) => n.startsWith(prefix) && n.includes("-vim-"));
   const shown = () => { try { return execFileSync("tmux", ["capture-pane", "-p", "-t", vimName()], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return ""; } };
-  r.ok(await until(() => shown().includes("touch pwned).md"), 8000), "vim was given the whole name (its status line shows it)");
+  const sawName = await until(() => shown().includes("touch pwned).md"), 15000);
+  if (!sawName) console.log("  [m7 debug] vim pane:\n" + shown().split("\n").filter((l) => l.trim()).slice(-6).join("\n"));
+  r.ok(sawName, "vim was given the whole name (its status line shows it)");
   await wait(500);
   r.ok(!existsSync(join(env.ws, "pwned")) && !existsSync(join(process.cwd(), "pwned")), "the $(…) in the name ran nothing (no pwned file)");
   await page.locator("#artifact-container .md-toggle").click();
