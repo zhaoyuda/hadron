@@ -475,6 +475,18 @@ function truncatedLimitHead(line) {
   const head = m[1].toLowerCase();
   return LIMIT_HEADS.some((h) => h.startsWith(head));
 }
+// The usage-limit heads that describe the SUBSCRIPTION window (the one claude's
+// statusline receipt reports, server/quota.js) on a message claude does not retry
+// itself: "/goal paused · usage limit reached" and a "<Session|Weekly|Opus|Sonnet|
+// Fable> limit reached" message head. Credits, spend caps, organisation / team
+// budgets, a 429 / rate limit, "Usage credit limit" and every ✻ retry banner are
+// "Usage limit" too but not this: the receipt says nothing about them. Only
+// the outbox's timed send reads it (usageWindow on the 5d verdict).
+const USAGE_WINDOW_RE = /^(?:[●⏺⚠∴∷∵]\uFE0F? ?| {0,2})(?:Goal paused · usage limit reached|(?:Session|Weekly|Opus|Sonnet|Fable) limit reached)\b/;
+export const usageWindowHead = (line) => typeof line === "string" && USAGE_WINDOW_RE.test(line) && apiErrorReason(line) === "Usage limit";
+// claude's own retry banner on a line (the anchored forms of 3b'), for callers
+// that must tell "claude is retrying" from a line that merely says so.
+export const retryBannerLine = (line) => RETRYING_RE.test(String(line ?? ""));
 export function apiErrorReason(line) {
   if (typeof line !== "string") return "API error";
   // before the quota bucket on purpose: "Context limit reached" carries "limit
@@ -768,7 +780,8 @@ export function detectState(rawLines, opts = {}) {
   for (let i = promptIdx - 1; i >= 0 && hasPrompt; i--) if (/^❯/.test(rawLines[i].trim()) && !/^❯\s+\d+\./.test(rawLines[i].trim())) { lastAsked = i; break; }
   const apiErr = findApiError(lastAsked >= 0 ? liveFrom(lastAsked) : tail);
   if (apiErr !== null) {
-    return { state: "blocked", blockReason: apiErrorReason(apiErr), substatus: null };
+    const blockReason = apiErrorReason(apiErr);
+    return { state: "blocked", blockReason, substatus: null, ...(blockReason === "Usage limit" && usageWindowHead(apiErr) ? { usageWindow: true } : {}) };
   }
 
   // ── Step 6: Final state ──
@@ -1365,6 +1378,10 @@ export class StateDetector {
       }
     }
     this._applyDialog(snap);
+    // Runtime-only: the error on screen is a subscription-window head (the
+    // outbox's timed send arms only for that — server/outbox.js usageArmed).
+    if (this.session.state === "blocked" && snap.state === "blocked" && snap.usageWindow) this.session.usageWindow = true;
+    else if (this.session.usageWindow) delete this.session.usageWindow;
   }
 
   // The dialog card (chat view, G4) follows every CAPTURE, not just state

@@ -1281,6 +1281,14 @@ function chatCap(s) { return s === "xhigh" ? "XHigh" : s.charAt(0).toUpperCase()
 // a label claude printed ("Opus 5.5 (1M context)") is shown as it is.
 // Mirrors server/outbox.js SWITCH_BLOCKS.
 const CHAT_HANDOFF_LABEL = { claude: "Claude", cursor: "Cursor", codex: "Codex" };
+// "09:00" today, "Fri 09:00" within the week ahead, "Dec 31 09:00" beyond it.
+function chatWhen(t, now = new Date()) {
+  const hm = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+  if (t.toDateString() === now.toDateString()) return hm;
+  const days = (t - now) / 86400000;
+  if (days > -1 && days < 6) return `${t.toLocaleDateString("en-US", { weekday: "short" })} ${hm}`;
+  return `${t.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${hm}`;
+}
 const CHAT_SWITCH_BLOCKS = new Set(["Model unavailable", "Usage limit", "Context full", "Login needed"]);
 function chatModelLabel(model) {
   if (!model) return "";
@@ -1485,20 +1493,26 @@ function chatComposer(el, m, sessionId, { list }) {
   if (!m.outbox) m.outbox = new Map();
   if (!m.outboxGone) m.outboxGone = new Map();
   let obSig = "";
-  // Blocked on claude's usage limit: the server sends the queue once the reset
-  // it read from claude's statusline receipt has passed (usageLimit.resetsAt).
-  const usageLabel = () => {
+  // Blocked on claude's usage limit: the server sends the head of the queue
+  // once the reset it read from claude's statusline receipt has passed
+  // (usageLimit: resetsAt, sendAt, retry, gaveUp, holdReason); the rows behind
+  // it follow it as usual.
+  const usageLabel = (row) => {
     const u = sess()?.usageLimit;
     if (!u) return "";
-    const t = u.resetsAt ? new Date(u.resetsAt) : null;
-    return t && Number.isFinite(t.getTime())
-      ? `Send when the limit resets · ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`
-      : "Waiting for the usage limit — reset time unknown";
+    const head = [...m.outbox.values()].sort((a, b) => Date.parse(a.at || 0) - Date.parse(b.at || 0))
+      .find((r) => r.state === "queued" && !r.stale && !r.idleOnly);
+    if (head && head.id !== row.id) return "Follows the first queued message";
+    if (u.holdReason) return `Limit reset · waiting for claude's prompt — ${u.holdReason}`;
+    if (u.gaveUp) return "Still on the usage limit after two tries — send it yourself";
+    const t = u.retry ? (u.sendAt ? new Date(u.sendAt) : null) : (u.resetsAt ? new Date(u.resetsAt) : null);
+    if (!t || !Number.isFinite(t.getTime())) return "Waiting for the usage limit — reset time unknown";
+    return u.retry ? `Still on the limit · trying once more at ${chatWhen(t)}` : `Send when the limit resets · ${chatWhen(t)}`;
   };
   const label = (row) => {
     switch (row.state) {
       case "pending": case "sending": return "Sending…";
-      case "queued": return row.stale ? "Written for an earlier conversation — held" : row.idleOnly ? (row.text.startsWith("!") ? "Runs once claude is at its prompt" : /^\/(model|effort)\b/.test(row.text) ? "Switches once claude is at its prompt" : row.text.startsWith("/") ? "Runs once claude is at its prompt" : "Sends once claude is at its prompt") : usageLabel() || "Send after this turn";
+      case "queued": return row.stale ? "Written for an earlier conversation — held" : row.idleOnly ? (row.text.startsWith("!") ? "Runs once claude is at its prompt" : /^\/(model|effort)\b/.test(row.text) ? "Switches once claude is at its prompt" : row.text.startsWith("/") ? "Runs once claude is at its prompt" : "Sends once claude is at its prompt") : usageLabel(row) || "Send after this turn";
       case "handed":
         if (terminalOnly(row)) return "Handed to the terminal"; // no transcript to see it recorded in
         // Pasted while claude was working: claude takes it with its next step and

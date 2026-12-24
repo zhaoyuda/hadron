@@ -11,7 +11,7 @@ import { connect as netConnect } from "net";
 import { networkInterfaces, hostname, tmpdir, homedir } from "os";
 import { URL } from "url";
 import { randomBytes, createHash } from "crypto";
-import { StateDetector, detectState, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend } from "./state-detector.js";
+import { StateDetector, detectState, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend, retryBannerLine } from "./state-detector.js";
 import { probeClaudeCaps, RuntimeTracker, performResume, BOOT, isClaudeCmd, decideResume, verifyAdoption, UUID_RE, PINNED_CONFIDENCE, sessionFileExists, claudeProjectDir } from "./resume.js";
 import { randomUUID } from "crypto";
 import { loadAgents, loadAgent, saveAgent, saveAgentLocked, archiveAgent, deleteAgent, initWorkspace, getWorkspaceDir, appendAgentField, removeAgentArtifact, isSelfWrite } from "./agent-store.js";
@@ -31,12 +31,12 @@ import { createTmuxHealth, sendNtfy, readNtfyTopic } from "./tmux-health.js";
 import { createPerfLog, validateClientPerf } from "./perf-log.js";
 import { gitChanges, gitDiffFile } from "./changes.js";
 import { startHeartbeat } from "./heartbeat.js";
-import { readQuota, readClaudeQuota } from "./quota.js";
+import { readQuota, readClaudeQuota, receiptPath as quotaReceiptPath } from "./quota.js";
 import { CursorRuntimeTracker, cursorIsUp, cursorStore, cursorTranscriptFor } from "./cursor-resume.js";
 import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, exchangesFromGrokExport, grokExport } from "./handoff.js";
 import { validateCheckpoint, safeCheckpoint, verifyHookClaim, applyHookClaim } from "./checkpoint.js";
 import { createConversation, readConversation, backfillBefore, conversationWire, conversationIdFor, validateDraftPatch, safeDraft, draftEmpty, PAGE_MAX, PAGE_DEFAULT, MAX_LINE } from "./conversation.js";
-import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX, usageLimitBlock, trackUsageLimit, usageReady, usageWire } from "./outbox.js";
+import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX, usageLimitBlock, trackUsageLimit, usageReady, usageWire, usageDueAt, markUsageTry, clearUsage, USAGE_HOLD_WARN_MS } from "./outbox.js";
 import {
   listAnnotations, createAnnotation, updateAnnotation, deleteAnnotation,
   sendAnnotations, resolveAnnotation, reopenAnnotations, retryDispatch,
@@ -411,6 +411,20 @@ function getLaunchers() {
     }
   } catch {}
   return table;
+}
+// The agent runs the builtin `claude` launcher (argv exactly ["claude"], not a
+// workspace launcher of that name pointing elsewhere): only then is the
+// statusline receipt — written by the claude on this machine's config — about
+// this agent's account. A wrapper (cc-kimi, another config dir) is not.
+function builtinClaude(s) {
+  if ((s.launchCommand || "claude") !== "claude") return false;
+  const l = getLaunchers().claude;
+  return Boolean(l && l.kind === "claude" && l.argv.length === 1 && l.argv[0] === "claude");
+}
+// The screen shows a subscription-window usage limit (state-detector.js usageWindow).
+function usageScreen(lines) {
+  const v = detectState(lines);
+  return v.state === "blocked" && v.blockReason === "Usage limit" && v.usageWindow === true;
 }
 const launchLocks = new Set(); // ids currently autostarting (TOCTOU guard)
 
@@ -1080,6 +1094,20 @@ app.get("/api/doctor", async (req, res) => {
       finding.message += ` · handoff not delivered: ${session.handoff.error}`;
       if (finding.level !== "red") finding.level = "yellow";
     }
+    // Blocked on the subscription's usage limit: the timed send after the reset
+    // needs claude's statusline receipt — without it messages wait for good
+    // (silent-failure rule); and a due send held for long is said.
+    if (usageLimitBlock(session) && session.usageWindow && builtinClaude(session) && !existsSync(quotaReceiptPath())) {
+      finding.message += " · waiting on a usage limit, and no quota receipt exists — queued messages are not sent at the reset (`hadron quota --install` installs the statusline sink)";
+      if (finding.level !== "red") finding.level = "yellow";
+    }
+    if (usageLimitBlock(session) && session.usageHold) {
+      const due = usageDueAt(session);
+      if (due !== null && Date.now() - due > USAGE_HOLD_WARN_MS) {
+        finding.message += ` · the usage limit has reset but the queued message is still held — ${session.usageHold.reason}`;
+        if (finding.level !== "red") finding.level = "yellow";
+      }
+    }
     if (session.outboxCaptureFails) {
       finding.message += ` · the pane could not be captured ${session.outboxCaptureFails}× in a row — queued chat messages are held until it can (tmux busy? see the tmux row)`;
       if (finding.level !== "red") finding.level = "yellow";
@@ -1494,7 +1522,7 @@ function piControlWire(id) {
   return { connected: true, models: info.models, model: info.model, thinking: info.thinking, levels: PI_THINKING_LEVELS };
 }
 function resolvedSession(s, { authenticated = false } = {}) {
-  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, usageResetAt, usageTriedFor, ...rest } = s;
+  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, usageResetAt, usageTry, usageArmed, usageHold, usageWindow, ...rest } = s;
   const dr = authenticated ? draftOut(s) : null;
   if (recoveredFrom) rest.recoveredFrom = safeRecoveredFrom(recoveredFrom);
   const context = contextWire(s);
@@ -1533,10 +1561,13 @@ function resolvedSession(s, { authenticated = false } = {}) {
     // agent; null = no handoff — shell, Pi, another kind): the context menu.
     handoffFrom: backendOf(s),
     // Where the handoff route would accept it to (handoffLauncher finds a
-    // launcher): the context menu and the chat's usage-limit buttons.
-    handoffTo: handoffTargets(backendOf(s)),
+    // launcher): the context menu and the chat's usage-limit buttons. Which
+    // launchers this workspace has is its own business: token-bearing readers
+    // only (the dashboard always sends the token; absent = every label offered).
+    ...(authenticated ? { handoffTo: handoffTargets(backendOf(s)) } : {}),
     // Blocked on claude's usage limit: when Hadron will send the queued
-    // messages (the reset from the statusline receipt; null = not known).
+    // messages (the reset from the statusline receipt + grace; resetsAt null =
+    // not known), and why a due send is still held once that has lasted.
     ...(authenticated && usageLimitBlock(s) ? { usageLimit: usageWire(s) } : {}),
     ...(dr ? { draft: { revision: dr.revision, deviceId: dr.deviceId, updatedAt: dr.updatedAt, conversationId: dr.conversationId, chars: dr.text.length, attachments: dr.attachments.length, ...(dr.stale ? { stale: true } : {}) } } : {}),
     // `files` (what the session edited — file paths, not conversation, but
@@ -2468,7 +2499,7 @@ async function turnOnScreen(tmuxName, lines) {
   const snap = detectState(lines);
   // claude's refusal at its empty prompt (Model unavailable, …) is no turn —
   // unless a retry banner says claude is still trying on its own.
-  if (snap.state === "blocked") return !OUTBOX_SWITCH_BLOCKS.has(snap.blockReason) || lines.some((l) => /Retrying in\b/.test(l));
+  if (snap.state === "blocked") return !OUTBOX_SWITCH_BLOCKS.has(snap.blockReason) || lines.some(retryBannerLine);
   if (snap.state !== "working") return false;
   if (!snap.stale) return true;
   await new Promise((r) => setTimeout(r, 1100));
@@ -2618,10 +2649,19 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
     const cursor = isScreenBackend(s.backend);
     // cursor-agent (and Pi) is re-read on EVERY path, "Send now" included: Enter on its
     // approval box answers it (runs the command) and the text is lost.
-    // `usage`: the dispatcher's one attempt after a usage-limit reset — the pane
+    // `usage`: the dispatcher's attempt after a usage-limit reset — the pane
     // still reads blocked, so it is judged like an idleOnly entry: claude's
-    // empty ❯ prompt on screen, no dialog, no draft, no editor, no retry banner.
+    // empty ❯ prompt on screen, no dialog, no draft, no editor, no retry banner,
+    // and the FRESH screen still shows a subscription-window usage limit. The
+    // dispatcher picked it before the lock wait; a block that changed meanwhile
+    // (Login needed, Context full, an API error) puts it back, nothing typed.
+    const wantedUsage = usage;
     usage = usage && !cursor && usageReady(s);
+    if (wantedUsage && !usage) {
+      entry.state = "queued";
+      try { await saveAgentLocked(s); } catch (e) { entry.saveError = e; }
+      return entry;
+    }
     if (auto || entry.idleOnly || cursor) {
       // The detector's verdict is a tick behind and a quiet pane is captured only
       // every 5th tick: read the screen now. A dialog holds the entry — and so
@@ -2641,9 +2681,24 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
       }
       if (lines) { delete s.outboxCaptureFails; delete s.outboxCaptureRetryAt; }
       const cursorHold = cursor && lines ? screenPasteHold(cursorSnap, s.backend) : null;
-      if (!lines || idleHold || behind || (cursor ? cursorHold : parseDialog(lines)) || (!cursor && (entry.idleOnly || usage) && (!(await atClaudePrompt(tmuxName)) || await turnOnScreen(tmuxName, lines)))) {
+      let usageHold = null;
+      if (usage) usageHold = !lines ? "the pane could not be captured"
+        : behind ? "an earlier message is still queued"
+        : parseDialog(lines) ? "a dialog is on screen"
+        : !usageScreen(lines) ? "the pane no longer shows the usage limit"
+        : !(await atClaudePrompt(tmuxName)) ? "claude's empty prompt is not on screen (a draft in its box, an editor, or the prompt off screen)"
+        : await turnOnScreen(tmuxName, lines) ? "a turn or a retry is running"
+        : null;
+      if (usage ? usageHold : (!lines || idleHold || behind || (cursor ? cursorHold : parseDialog(lines)) || (!cursor && entry.idleOnly && (!(await atClaudePrompt(tmuxName)) || await turnOnScreen(tmuxName, lines))))) {
         entry.state = "queued";
-        if (usage) s.outboxHoldRetryAt = Date.now() + 2000;
+        if (usage) {
+          s.outboxHoldRetryAt = Date.now() + 2000;
+          if (!s.usageHold || s.usageHold.reason !== usageHold) s.usageHold = { reason: usageHold, since: Date.now() };
+          const due = usageDueAt(s);
+          if (due !== null && Date.now() - due > USAGE_HOLD_WARN_MS) {
+            warnOnce(`usage-hold:${s.id}`, `[outbox] ${s.id}: the usage limit has reset but the queued message is still held — ${usageHold}; \`hadron doctor\` has the note`);
+          }
+        }
         // A cursor screen can hold for long (a draft, an unknown screen) while the
         // detector reads idle: the dispatcher asks again in 2 s, not every second.
         if (cursorHold) s.outboxHoldRetryAt = Date.now() + 2000;
@@ -2660,14 +2715,23 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
     // records it as a prompt then (staging 2026-11-08) — the chat view words
     // the wait by this.
     entry.handedWhile = s.state === "working" ? "working" : "prompt";
-    // One attempt per reset: landing back on the limit waits for a later one.
-    if (usage) s.usageTriedFor = s.usageResetAt;
+    // An attempt made (server/outbox.js: at most USAGE_ATTEMPTS per reset).
+    if (usage) markUsageTry(s);
   } catch (e) {
+    if (usage && e.pasted) markUsageTry(s);
     if (e.pasted) { entry.state = "uncertain"; entry.error = e.enterHeld ? e.message : "the text was pasted but Enter may not have landed — the terminal (Primary) shows whether it went"; }
     else { entry.state = "failed"; entry.error = e.shell ? `agent is not running — its pane is at a ${e.shell} prompt` : e.message; }
   }
   try { await saveAgentLocked(s); } catch (e) { console.error(`[outbox] ${s.id}: could not save: ${e.message}`); }
   return entry;
+}
+
+// Tests only: while the file HADRON_TEST_USAGE_PICK_HOLD names exists, a
+// usage-limit delivery the dispatcher picked waits INSIDE the pane lock (≤ 15 s)
+// — the window in which the pane's block can change under it, made deterministic.
+async function usagePickHold() {
+  const f = process.env.HADRON_TEST_USAGE_PICK_HOLD;
+  for (let t = 0; f && t < 150 && existsSync(f); t++) await new Promise((r) => setTimeout(r, 100));
 }
 
 // Queued entries go out, oldest first, once the agent is at its prompt; handed
@@ -2678,10 +2742,9 @@ function startOutboxDispatcher() {
     // tick, and only while some claude agent is blocked on its usage limit.
     let quota;
     for (const s of sessions.values()) {
-      if (usageLimitBlock(s)) {
-        if (quota === undefined) quota = readClaudeQuota();
-        trackUsageLimit(s, quota);
-      } else if (s.usageResetAt) delete s.usageResetAt;
+      const armed = usageLimitBlock(s) && Boolean(s.usageWindow) && builtinClaude(s);
+      if (armed && quota === undefined) quota = readClaudeQuota();
+      trackUsageLimit(s, armed ? quota : null, Date.now(), { armed });
     }
     for (const s of sessions.values()) {
       if (!Array.isArray(s.outbox) || !s.outbox.length) continue;
@@ -2706,7 +2769,7 @@ function startOutboxDispatcher() {
       if (s.outboxCaptureRetryAt && Date.now() < s.outboxCaptureRetryAt) continue; // capture failing: backed off
       if (s.outboxHoldRetryAt && Date.now() < s.outboxHoldRetryAt) continue;       // cursor screen held it: backed off
       next.state = "sending";
-      withPaneLock(s.id, () => deliverOutboxEntry(s, next, { auto: true, usage }))
+      withPaneLock(s.id, async () => { if (usage) await usagePickHold(); return deliverOutboxEntry(s, next, { auto: true, usage }); })
         .then((e) => { if (e?.saveError) { console.error(`[outbox] ${s.id}: held entry not saved: ${e.saveError.message}`); delete e.saveError; } }) // still queued in memory and on disk from before — retried next tick
         .catch((e) => console.error(`[outbox] ${s.id}: ${e.message}`));
     }
@@ -4225,7 +4288,8 @@ function followBackend(sessionId, detector, prog) {
   if (Array.isArray(s.outbox) && s.outbox.some((e) => e.state === "queued")) dropped.push(`${s.outbox.filter((e) => e.state === "queued").length} queued message(s)`);
   if (s.draft?.text) dropped.push("the composer draft");
   delete s.runtime; delete s.draft; delete s.outbox; delete s.backendFollowError;
-  for (const k of ["cursorProc", "cursorUnknownSince", "piEvent", "piEventMismatch", "piEventsMissing", "dialog", "dialogMisses", "contextPct", "substatus", "usageResetAt", "usageTriedFor"]) delete s[k];
+  for (const k of ["cursorProc", "cursorUnknownSince", "piEvent", "piEventMismatch", "piEventsMissing", "dialog", "dialogMisses", "contextPct", "substatus", "usageWindow"]) delete s[k];
+  clearUsage(s);
   if (from === "pi") piControl.drop(sessionId);
   piControlMissingSince.delete(sessionId);
   console.log(`[backend] ${sessionId}: the pane now runs ${prog === "cursor" ? "cursor-agent" : prog} — the agent follows (${from} → ${prog}), launcher ${prevLauncher} → ${s.launchCommand}${dropped.length ? `; dropped ${dropped.join(" and ")} of the ${from} conversation` : ""}; not launched by Hadron, so no resume id until one is seen`);

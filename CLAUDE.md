@@ -553,18 +553,30 @@ npm test
 #                            (202 still queued), and anything posted after a queued entry queues behind it, re-checked under the
 #                            lock so a message cannot overtake a pick being judged (order kept); POST /interrupt sends Escape
 #                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else);
-#                            no tmux buffers / temp files / token left behind; usage limit (0 pure + 2g live): a claude agent blocked
-#                            "Usage limit" with no dialog (usageLimitBlock) holds ordinary entries until claude's statusline receipt
-#                            (<CLAUDE_CONFIG_DIR>/hadron-quota.json) shows a window at 100 % whose resets_at is ahead (quotaResetAt: the
-#                            LATEST such reset; under 100 % or none → unknown, nothing sent, no warning); once it passes the dispatcher sends
-#                            the head entry ONCE (usageReady; usageTriedFor = that reset) under the idleOnly screen checks — claude's empty ❯,
-#                            no dialog, no "Retrying in" banner (held, retried every 2 s) — the rest follow once claude took it, in order; landing
-#                            back on the limit waits for a LATER reset; usageResetAt/usageTriedFor are runtime-only (not on the record, dropped
-#                            on backend follow); wire `usageLimit: {resetsAt: ISO|null}` while so blocked, token-bearing list only; `handoffTo`
-#                            = the backends the handoff route would accept (handoffLauncher, memoised 2 s) on every list form, beside
-#                            handoffFrom — chat.js: queued row "Send when the limit resets · HH:MM" / "Waiting for the usage limit — reset time
-#                            unknown", live line "Continue in Codex / Cursor / Claude" buttons on a Usage limit block; app.js context menu
-#                            offers handoffTo)
+#                            no tmux buffers / temp files / token left behind; usage limit (0 / 0b pure + 2g live): the timed send is ARMED
+#                            only for a claude agent on the builtin `claude` launcher (argv exactly ["claude"]; a wrapper's account may not be
+#                            the receipt's) whose block head names the subscription window (state-detector usageWindowHead: "Goal paused · usage
+#                            limit reached" or a message head "Session|Weekly|Opus|Sonnet|Fable limit reached"; never out of credits / credit balance /
+#                            org or team budget / monthly spend / API 429 / rate limited / any ✻ retry banner) — the detector carries it as
+#                            session.usageWindow (runtime); unarmed → wire resetsAt null, nothing sent, a reset learned earlier in the same block kept;
+#                            the reset is the LATEST resets_at of a receipt window at 100 % (<CLAUDE_CONFIG_DIR>/hadron-quota.json, quotaResetAt);
+#                            first attempt at reset + USAGE_GRACE_MS (90 s, HADRON_USAGE_GRACE_MS); a paste that landed (handed, or uncertain —
+#                            e.pasted) back on the limit with no later reset → ONE more attempt USAGE_RETRY_MS (15 min, HADRON_USAGE_RETRY_MS)
+#                            after the first, then none for that reset (wire gaveUp); a later reset restarts the count; idle/done forgets it all; a
+#                            held attempt never counts. Under the pane lock the attempt is re-judged: usageReady again (a block that changed while
+#                            it waited for the lock → back to queued, nothing typed — proven with HADRON_TEST_USAGE_PICK_HOLD, a file whose
+#                            existence holds the picked delivery inside the lock while the test flips the pane to Login needed), then the FRESH
+#                            capture: still a usage-window screen, no dialog, claude's empty ❯ (a draft holds it, nothing joined), no turn or
+#                            "Retrying in" banner (the anchored RETRYING_RE, retryBannerLine), nothing queued ahead; a hold is s.usageHold
+#                            {reason, since} (runtime), retried every 2 s, and once more than USAGE_HOLD_WARN_MS (5 min, HADRON_USAGE_HOLD_WARN_MS)
+#                            past due → wire holdReason + warnOnce usage-hold:<id> + a yellow doctor note; armed with no receipt file → a yellow
+#                            doctor note "no quota receipt exists"; usage* fields are runtime-only (not on the record, dropped on backend follow);
+#                            wire `usageLimit: {resetsAt, sendAt, retry?, gaveUp?, holdReason?}` while so blocked and `handoffTo` (the backends
+#                            the handoff route would accept, handoffLauncher memoised 2 s), both on the token-bearing list only; the server's paste
+#                            temp dirs land in a TMPDIR of the run, so "no hadron-msg-* temp dirs" never counts another process's — chat.js:
+#                            the HEAD queued row "Send when the limit resets · HH:MM" ("Fri 09:00" when not today), later rows "Follows the first
+#                            queued message", retry / gaveUp / holdReason / "reset time unknown" rows; live line "Continue in Codex / Cursor /
+#                            Claude" buttons on a Usage limit block; app.js context menu offers handoffTo)
 #   + test-dialog.js        (permission cards — server/dialog.js parseDialog over the pane: the dialog claude shows
 #                            (fixtures blocked-dialog-*-v2 from claude 2.1.304: Bash / Write / WebFetch permission, the
 #                            amend line after Tab, AskUserQuestion, plan approval, folder trust) → {kind permission|plan|
@@ -1184,12 +1196,13 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            the bar shows "gpt-6.1-sol" / "High", pickers off with "switch … in its terminal", the menu has no
 #                            rows, the composer says "Message codex"; a codex agent whose rollout is not there yet says "waiting
 #                            for codex's first turn")
-#   + test/e2e/m39-usage-limit.js (a usage-limit block in the chat view, client half — the sessions poll rewritten in the page
-#                            (page.route) to a claude-style block: state blocked "Usage limit", usageLimit {resetsAt}, handoffTo, a queued
-#                            entry → the row reads "Send when the limit resets · HH:MM" (local time) with Send now kept, resetsAt null →
-#                            "Waiting for the usage limit — reset time unknown"; the live line has one "Continue in …" button per handoffTo
-#                            entry, a click POSTs /handoff {to} and a refusal shows "Handoff not done — …"; the context menu offers exactly
-#                            handoffTo; the server half is test-outbox.js 0 + 2g)
+#   + test/e2e/m40-usage-limit.js (a usage-limit block in the chat view, client half — the sessions poll rewritten in the page
+#                            (page.route) to a claude-style block: state blocked "Usage limit", usageLimit, handoffTo, two queued entries → the
+#                            head row reads "Send when the limit resets · HH:MM" (local time; "Fri 09:00" for a reset three days out) with Send now
+#                            kept, the second "Follows the first queued message"; retry / gaveUp / holdReason rows; resetsAt null → "Waiting for
+#                            the usage limit — reset time unknown"; the live line has one "Continue in …" button per handoffTo entry, a click POSTs
+#                            /handoff {to}, every button disabled while it is in flight (stub answers after 1.5 s), a refusal shows "Handoff not
+#                            done — …" and the buttons come back; the context menu offers exactly handoffTo; the server half is test-outbox.js 0 + 2g)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`
