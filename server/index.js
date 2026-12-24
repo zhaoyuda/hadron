@@ -3458,7 +3458,7 @@ app.delete("/api/sessions/:id/shells/:shellName", (req, res) => {
     return res.status(400).json({ error: "invalid id or shell name" });
   }
   const tmuxName = `${TMUX_PREFIX}-${id}-${shellName}`;
-  tmuxSafe(["kill-session", "-t", tmuxName]);
+  tmuxSafe(["kill-session", "-t", `=${tmuxName}`]); // exact: never a longer name that starts with it
   if (RUN_SHELL_NAME_RE.test(shellName)) dropRunTab(id, shellName);
   res.json({ ok: true });
 });
@@ -3531,6 +3531,21 @@ function sweepRunDirs() {
   }
 }
 sweepRunDirs();
+// Boot: a run tab that outlived the previous server still has its pipe-pane
+// watcher writing into a removed directory. Every leftover sh<N> of this
+// workspace with a pipe open gets it turned off (pipe-pane with no command,
+// by pane id); the session itself is left alone — the operator may use it.
+// Hadron opens a pipe only on run tabs, and none is known at boot.
+function stopLeftoverRunWatchers() {
+  const out = tmuxSafe(["list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pipe}"]) || "";
+  for (const ln of out.split("\n")) {
+    const [name, pane, pipe] = ln.split("\t");
+    if (pipe !== "1" || !name || !/^%\d+$/.test(pane || "") || !name.startsWith(`${TMUX_PREFIX}-`)) continue;
+    const rest = name.slice(TMUX_PREFIX.length + 1);
+    if (!/-sh\d+$/.test(rest) || agentIdTaken(rest)) continue;
+    if (tmuxSafe(["pipe-pane", "-t", pane]) !== null) console.log(`[shell-run] ${name}: watcher of a previous server stopped (the tab stays)`);
+  }
+}
 function dropRunTab(id, shell) {
   const tabs = runTabs.get(id);
   const t = tabs && tabs.get(shell);
@@ -3560,10 +3575,16 @@ const sameDir = (a, b) => {
 // One look at the tab: { prompt, row, x, line, cwd, paste, mark, child } or
 // { busy: reason } (+ gone: the session is not the run tab, or its watcher
 // stopped — forget it; + watch: that was the watcher).
+// Once the tab's identity is recorded every tmux call targets its pane id (%N
+// — never reused within a tmux server), so a look, the paste and the Enter can
+// only ever reach the pane Run opened; before that, the exact session name.
+const runTarget = (tmuxName, tab) => (tab.ident ? tab.ident.paneId : tmuxName);
+const RUN_MARK_LOST_MS = 2000;
 async function runTabLook(tmuxName, tab) {
+  const target = runTarget(tmuxName, tab);
   let f;
   try {
-    f = (await tmuxAsync(["display-message", "-t", tmuxName, "-p", "#{pane_pid}\t#{pane_current_command}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_in_mode}\t#{history_size}\t#{pane_current_path}\t#{session_id}\t#{pane_id}\t#{pane_pipe}"], { timeout: 2000 })).replace(/\n$/, "").split("\t");
+    f = (await tmuxAsync(["display-message", "-t", target, "-p", "#{pane_pid}\t#{pane_current_command}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_in_mode}\t#{history_size}\t#{pane_current_path}\t#{session_id}\t#{pane_id}\t#{pane_pipe}"], { timeout: 2000 })).replace(/\n$/, "").split("\t");
   } catch { return { busy: "the tab could not be read" }; }
   const [pid, cmd, cx, cy, alt, mode, hist, cwd, sid, paneId, pipe] = f;
   if (tab.ident && (sid !== tab.ident.sid || paneId !== tab.ident.paneId || pid !== tab.ident.pid)) return { busy: "it is not the tab Run opened", gone: true };
@@ -3580,25 +3601,48 @@ async function runTabLook(tmuxName, tab) {
     return { busy: `${basename(prog) || "a program"} is reading the terminal` };
   }
   let row = "";
-  try { row = (await tmuxAsync(["capture-pane", "-p", "-t", tmuxName, "-S", cy, "-E", cy], { timeout: 2000 })).replace(/\n$/, ""); }
+  try { row = (await tmuxAsync(["capture-pane", "-p", "-t", target, "-S", cy, "-E", cy], { timeout: 2000 })).replace(/\n$/, ""); }
   catch { return { busy: "the tab could not be read" }; }
   const x = Number(cx);
   const prompt = promptRowOk(row, x, tab.prompts);
   let st = watchStateOf("");
   try { st = watchStateOf(readFileSync(tab.stateFile, "utf-8")); } catch {}
-  if (tab.learning && st.mark === "prompt") tab.integrated = true;
-  let child = false;
-  if (!tab.integrated) {
-    try { child = (await execPs("ps", ["-A", "-o", "ppid="])).split("\n").some((l) => l.trim() === pid); }
-    catch { return { busy: "the tab could not be read" }; }
+  // child: the shell has a child process; fgChild: one in the shell's own
+  // process group (the terminal's foreground group — terminalOwner above).
+  let child = false, fgChild = false;
+  try {
+    for (const ln of (await execPs("ps", ["-A", "-o", "ppid=,pgid="])).split("\n")) {
+      const [pp, pg] = ln.trim().split(/\s+/);
+      if (pp !== pid) continue;
+      child = true;
+      if (pg === pid) fgChild = true;
+    }
+  } catch { return { busy: "the tab could not be read" }; }
+  // Integration: the nonce prompt marker (re)integrates a tab Hadron's rcfile
+  // started. The watcher rewrites the state file only on a change, so its
+  // mtime is when the state last moved: a tab whose last marker says
+  // "command" while its line editor is back (paste on), its shell has no
+  // foreground child and owns the terminal, unchanged for RUN_MARK_LOST_MS,
+  // has stopped printing the marker (PROMPT_COMMAND replaced). It falls back
+  // to the gate of a tab without integration (one line, no child) — never
+  // busy for good.
+  if (tab.rcFile && st.mark === "prompt" && !tab.integrated) { tab.integrated = true; tab.markLost = false; }
+  if (tab.integrated && st.mark === "command" && st.paste === "on" && !fgChild) {
+    let since = Infinity;
+    try { since = Date.now() - statSync(tab.stateFile).mtimeMs; } catch {}
+    if (since > RUN_MARK_LOST_MS && since !== Infinity) {
+      tab.integrated = false;
+      tab.markLost = true;
+      warnOnce(`shell-run-mark:${tab.agentId}:${tab.shell}`, `[shell-run] ${tab.agentId}: run tab ${tab.shell} stopped printing Hadron's prompt marker (PROMPT_COMMAND replaced?) — single lines only from now on`);
+    }
   }
-  return { prompt, row, x, line: Number(hist) + Number(cy), cwd, paste: st.paste, mark: st.mark, child };
+  return { prompt, row, x, line: Number(hist) + Number(cy), cwd, paste: st.paste, mark: st.mark, child, fgChild };
 }
 // cwdWant: the cwd the tab must be in (the confirmed one), or null.
 function runTabVerdict(l, tab, multiline, cwdWant) {
   if (l.busy) return l;
   if (!l.prompt) return { busy: "not at an empty prompt" };
-  if (tab.integrated ? l.mark !== "prompt" : l.child) return { busy: "a command is running in it" };
+  if (tab.integrated ? l.mark !== "prompt" || l.fgChild : l.child) return { busy: "a command is running in it" };
   if (l.paste === "off") return { busy: "the shell is not at its line editor" };
   if (multiline && !(tab.integrated && l.paste === "on")) return { multiline: true, cwd: l.cwd };
   if (cwdWant && !sameDir(cwdWant, l.cwd)) return { cwdDiffers: true, cwd: l.cwd };
@@ -3657,6 +3701,7 @@ app.post("/api/sessions/:id/shell-run", async (req, res) => {
       const l = await runTabLook(tmuxName, tab);
       if (l.watch) watchDown = true;
       const v = runTabVerdict(l, tab, multiline, cwdWant);
+      if (v.ok && process.env.HADRON_TEST_RUN_GAP === "1") await tmuxSafeAsync(["kill-session", "-t", tmuxName]); // tests: the tab dies after the check
       return v.ok ? null : v.busy || (v.multiline ? "several lines need the shell's line editor" : `its cwd is now ${v.cwd}`);
     };
     // Re-read before Enter: still the same pane, the same shell at its line
@@ -3664,10 +3709,10 @@ app.post("/api/sessions/:id/shell-run", async (req, res) => {
     const beforeEnter = async () => {
       const l = await runTabLook(tmuxName, tab);
       if (l.busy) return l.busy;
-      if (tab.integrated ? l.mark !== "prompt" || l.paste !== "on" : l.child || l.paste === "off") return "the shell left its prompt";
+      if (tab.integrated ? l.mark !== "prompt" || l.fgChild || l.paste !== "on" : l.child || l.paste === "off") return "the shell left its prompt";
       return null;
     };
-    try { await deliverToPane(tmuxName, text, true, guard, beforeEnter); }
+    try { await deliverToPane(runTarget(tmuxName, tab), text, true, guard, beforeEnter); }
     catch (e) {
       if (e.shell) return { busy: e.shell, watch: watchDown, gone: watchDown };
       if (e.enterHeld) return { unsent: true, why: String(e.message).replace(/^the text was pasted but Enter was not sent: /, "").replace(/ — Primary shows.*$/, "") };
@@ -3681,8 +3726,10 @@ app.post("/api/sessions/:id/shell-run", async (req, res) => {
     res.json({ ok: true, shell: sh, created, cwd: r.cwd || agentCwd, ...(dryRun ? { dryRun: true } : {}) });
   };
   const multilineRefusal = (sh) => {
-    console.log(`[shell-run] ${id}: ${sh} is not a bash with Hadron's prompt marker and bracketed paste — several lines refused`);
-    res.status(409).json({ error: "multi-line runs only in a run tab whose bash Hadron started (bracketed paste + prompt marker) — run the lines one at a time", multiline: true, shell: sh });
+    const lost = !!runTabs.get(id)?.get(sh)?.markLost;
+    console.log(`[shell-run] ${id}: ${sh} is not a bash with Hadron's prompt marker and bracketed paste${lost ? " (its marker stopped)" : ""} — several lines refused`);
+    const why = lost ? `${sh}'s bash stopped printing Hadron's prompt marker (PROMPT_COMMAND was replaced?) — it takes single lines only; run the lines one at a time` : "multi-line runs only in a run tab whose bash Hadron started (bash 4.4 or later, bracketed paste + prompt marker) — run the lines one at a time";
+    res.status(409).json({ error: why, multiline: true, shell: sh });
   };
   const unsentAnswer = (sh, why) => {
     console.log(`[shell-run] ${id}: pasted into ${sh}, Enter held (${why})`);
@@ -3756,7 +3803,7 @@ app.post("/api/sessions/:id/shell-run", async (req, res) => {
       const tmuxName = nameOf(sh);
       const dir = runTabFiles();
       const stem = join(dir, `${id}-${sh}-${randomBytes(4).toString("hex")}`);
-      const tab = { stateFile: stem, nonceFile: `${stem}.n`, rcFile: integrate ? `${stem}.rc` : null, prompts: new Set(), creating: true, integrated: false, ident: null };
+      const tab = { agentId: id, shell: sh, stateFile: stem, nonceFile: `${stem}.n`, rcFile: integrate ? `${stem}.rc` : null, prompts: new Set(), creating: true, integrated: false, ident: null };
       if (!runTabs.has(id)) runTabs.set(id, new Map());
       runTabs.get(id).set(sh, tab);
       const r = await withPaneLock(tmuxName, async () => {
@@ -5214,6 +5261,7 @@ server.listen(PORT, HADRON_HOST, () => {
   migrateFolderPins();
   ensureDefaults();
   detectOrphanedTmuxSessions();
+  stopLeftoverRunWatchers();
   bootMonitors().then(() => bootStage2(), (e) => { console.error(`[boot] ${e.message}`); bootStage2(); }).finally(() => resumeHandoffDeliveries());
 });
 

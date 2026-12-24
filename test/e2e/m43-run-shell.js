@@ -105,7 +105,7 @@ try {
   r.ok(!capture(`hadron-${env.wsName}-alpha`).includes("M43_"), "nothing was typed into the agent's own pane");
   r.ok(capture(`hadron-${env.wsName}-alpha-sh1`).split("M43_43_OUT").length - 1 === 1, "the shell tab ran it exactly once (tmux capture)");
   const note0 = await blocks.nth(0).locator(".ci-code-err.ci-code-ok").textContent().catch(() => "");
-  r.ok(note0 === `Ran in sh1 · ${WS}`, `the note under the block names the tab and the cwd it ran in (${note0})`);
+  r.ok(note0 === `Typed into sh1 · ${WS}`, `the note under the block names the tab and the cwd it ran in (${note0})`);
 
   // back to the chat, run the two-line block: same tab, both lines
   await page.locator(`.dk[data-sid="alpha"]`).first().click();
@@ -140,7 +140,7 @@ try {
   await oconf.locator(".ci-cc-run").click();
   r.ok(await until(() => capture(`hadron-${env.wsName}-alpha-sh1`).split("M43_43_OUT").length - 1 === 2), "confirmed → it runs there");
   const onote = await blocks.nth(0).locator(".ci-code-err.ci-code-ok").textContent().catch(() => "");
-  r.ok(onote === "Ran in sh1 · /tmp", `the note names /tmp (${onote})`);
+  r.ok(onote === "Typed into sh1 · /tmp", `the note names /tmp (${onote})`);
 
   // ── ▾ Run in claude's session ──
   await page.evaluate(() => switchTab("chat"));

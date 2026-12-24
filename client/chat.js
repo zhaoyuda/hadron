@@ -1155,8 +1155,8 @@ function chatWireRun(wrap, hd, plan) {
     if (r && r.changed) { note(`Not run — ${r.error}`); askAgain(); return; }
     if (r && r.error) note(`Not run — ${r.error}`);
     else if (r) {
-      note(`Ran in ${r.shell} · ${r.cwd || "the agent's folder"}`, true);
-      runBtn.title = `Ran in ${r.shell} · ${r.cwd || "the agent's folder"} — click to run again`;
+      note(`Typed into ${r.shell} · ${r.cwd || "the agent's folder"}`, true);
+      runBtn.title = `Typed into ${r.shell} · ${r.cwd || "the agent's folder"} — the tab shows the result; click to type it again`;
     }
   };
   if (runBtn) runBtn.addEventListener("click", async () => {

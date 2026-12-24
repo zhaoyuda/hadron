@@ -21,7 +21,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
-import { RUN_CHAR, shellRunError, SHELL_RUN_MAX_CHARS, SHELL_RUN_MAX_LINES, paneOwnsTerminal, promptRowOk, watchStateOf, PASTE_WATCH_PERL, bashRunRc } from "../../server/shell-run.js";
+import { RUN_CHAR, shellRunError, SHELL_RUN_MAX_CHARS, SHELL_RUN_MAX_LINES, paneOwnsTerminal, promptRowOk, watchStateOf, PASTE_WATCH_PERL, bashRunRc, BASH_OK_FN } from "../../server/shell-run.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -56,6 +56,13 @@ console.log("1. the rule — server and client agree");
     ["ls \u1100\u1161", "a conjoining vowel jamo U+1161"], ["ls \u11a8", "a trailing jamo U+11A8"], ["ls \ud7b0", "U+D7B0 (jamo extended-B)"], ["ls \ud7fb", "U+D7FB"]]) {
     ok(typeof shellRunError(bad) === "string", `refused: ${why}`);
   }
+  // one line is one command LINE — and it must be complete
+  ok(shellRunError("cd /tmp && ls; echo $(pwd)") === null && shellRunError("cat <<< hi") === null, "a full command line (`&&`, `;`, `$(…)`) and a `<<<` here-string pass");
+  for (const [bad, why] of [["echo a \\", "a trailing backslash"], ["cat <<EOF", "a heredoc start"], ["cat <<-EOF > x", "a `<<-` heredoc start"], ["cat<<'X'", "a quoted heredoc start"]]) {
+    const e = shellRunError(bad);
+    ok(typeof e === "string" && /not a complete command line/.test(e), `refused as not a complete command line: ${why} (${e})`);
+  }
+  ok(shellRunError("cat <<EOF\nhi\nEOF") === null, "…a heredoc as several lines goes the confirmed multi-line path");
 }
 
 console.log("\n1b. the pane's own shell owns the terminal (ps tpgid == pid), injectable exec");
@@ -105,8 +112,13 @@ console.log("\n1e. the watcher itself (perl): current state only, markers count 
     ok(r.state === "hA", `prompt marker + paste on → "hA" (${JSON.stringify(r.state)})`);
     ok(!r.nonceLeft, "the nonce file is unlinked once read");
     ok(feed(`${A}\x1b[?2004h$ ls\x1b[?2004l${C}`).state === "lC", "Enter: paste off, command marker → \"lC\"");
-    ok(feed(`${A}\x1b[?2004h\x1b]133;A;ffffffffffffffffffffffffffffffff\x07`).state === "hC", "a prompt marker with another nonce counts as a command, never a prompt");
-    ok(feed(`${C}\x1b]133;A\x07\x1b[?2004h`).state === "hC", "…and one with no nonce");
+    ok(feed(`${C}\x1b[?2004h\x1b]133;A;ffffffffffffffffffffffffffffffff\x07`).state === "hC", "a prompt marker with another nonce is never a prompt");
+    ok(feed(`${C}\x1b]133;A\x07\x1b[?2004h`).state === "hC", "…nor one with no nonce");
+    // a terminal's own shell integration in ~/.bashrc (VS Code, WezTerm, iTerm2,
+    // kitty): bare 133;A/B/C/D around the prompt and the command move nothing
+    ok(feed(`${A}\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07\x1b[?2004h`).state === "hA", "bare 133;A/B/D after the tab's prompt marker leave it at the prompt");
+    ok(feed(`${A}\x1b[?2004h\x1b]133;C\x07`).state === "hA", "…and a bare 133;C is no command start");
+    ok(feed(`${A}\x1b]133;B;${nonce}\x07`).state === "-A", "only A and C carry a meaning, with the nonce too");
     ok(feed(`${C}${"x".repeat(4086)}${A}\x1b[?2004h`).state === "hA" && feed(`${A}${"x".repeat(4090)}${C}`).state === "-C", "a marker split across two 4096-byte reads is seen");
     const big = "\x1b[?2004h\x1b[?2004l".repeat(150000) + `${A}\x1b[?2004h`;
     r = feed(big);
@@ -118,9 +130,34 @@ console.log("\n1f. the run tab's bash rcfile");
 {
   const rc = bashRunRc("0123456789abcdef0123456789abcdef", "/tmp/hadron-run-1-abc/rc-x");
   ok(rc.startsWith("command rm -f -- '/tmp/hadron-run-1-abc/rc-x'"), "deletes itself first");
-  ok(/\. ~\/\.bashrc/.test(rc) && /PROMPT_COMMAND/.test(rc) && /PS0/.test(rc) && /export -n/.test(rc), "sources ~/.bashrc, then adds the prompt + command markers, unexported");
+  ok(/PROMPT_COMMAND/.test(rc) && /PS0/.test(rc) && /export -n/.test(rc), "adds the prompt + command markers, unexported");
   let threw = false; try { bashRunRc("not-a-nonce", "/tmp/x"); } catch { threw = true; }
   ok(threw, "a nonce that is not 32 hex digits is refused");
+  // the version gate (PS0 is bash 4.4's): the predicate with faked versions
+  const okFor = (a, b) => execFileSync("bash", ["-c", `${BASH_OK_FN}; __hadron_bash_ok ${a} ${b} && echo yes || echo no`], { encoding: "utf-8" }).trim();
+  ok(okFor(3, 2) === "no" && okFor(4, 3) === "no" && okFor(4, 4) === "yes" && okFor(5, 2) === "yes" && okFor(10, 0) === "yes", "markers only on bash ≥ 4.4 (3.2 no, 4.3 no, 4.4 / 5.2 / 10.0 yes)");
+  ok(rc.includes(BASH_OK_FN) && /\nif __hadron_bash_ok; then\n[\s\S]*PS0[\s\S]*\nfi\n/.test(rc), "the marker setup sits inside the version gate");
+  // the rcfile run by this box's bash with a fake HOME: login files as a login
+  // bash reads them, and the gate faked shut → no markers at all
+  const D = mkdtempSync(join(tmpdir(), "hadron-rc-"));
+  try {
+    const H = join(D, "home"); mkdirSync(H);
+    writeFileSync(join(H, ".profile"), "PATH=/x/from-profile:$PATH\n[ -f ~/.bashrc ] && . ~/.bashrc\n");
+    writeFileSync(join(H, ".bashrc"), "BRC=$((${BRC:-0}+1))\n");
+    const shot = (text) => {
+      const f = join(D, "rc"); writeFileSync(f, text);
+      return execFileSync("bash", ["-c", `. ${f}; printf '%s|%s|%s|%s' "$PATH" "$BRC" "$(declare -p PROMPT_COMMAND 2>/dev/null)" "$(type -t __hadron_bash_ok)"`], { encoding: "utf-8", env: { HOME: H, PATH: "/usr/bin:/bin" }, stdio: ["ignore", "pipe", "pipe"] });  // stdin a socket → bash reads ~/.bashrc itself (its rshd rule)
+    };
+    let [path, brc, pc, fn] = shot(bashRunRc("0123456789abcdef0123456789abcdef", join(D, "rc"))).split("|");
+    ok(path.split(":")[0] === "/x/from-profile", `~/.profile's PATH entry is there (${path.split(":")[0]})`);
+    ok(brc === "1", `~/.bashrc read once, through ~/.profile (${brc})`);
+    ok(/__hadron_prompt/.test(pc) && fn === "", "this bash (≥ 4.4) gets the prompt marker; the gate function is gone afterwards");
+    ok(!existsSync(join(D, "rc")), "the rcfile deleted itself");
+    writeFileSync(join(H, ".bash_profile"), "PATH=/x/from-bash-profile:$PATH\n");
+    [path, brc, pc] = shot(bashRunRc("0123456789abcdef0123456789abcdef", join(D, "rc")).replace("\nif __hadron_bash_ok; then\n", "\nif false; then\n")).split("|");
+    ok(path.split(":")[0] === "/x/from-bash-profile" && !path.includes("/x/from-profile"), `~/.bash_profile first, then nothing else (${path})`);
+    ok(!/__hadron_prompt/.test(pc), `gate shut (bash < 4.4) → no prompt marker (${pc || "PROMPT_COMMAND unset"})`);
+  } finally { rmSync(D, { recursive: true, force: true }); }
 }
 
 // ── the real boundary ──
@@ -137,7 +174,10 @@ const WS = join(T, "ws");
 const KEYLOG = join(T, "paste.log");
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
 for (const d of [HOME, FIX, WS, join(WS, "a1"), join(WS, ".hadron")]) mkdirSync(d, { recursive: true });
-writeFileSync(join(HOME, ".bashrc"), "PS1='$ '\n");
+// a login bash's files, as Ubuntu's: ~/.profile reads ~/.bashrc and adds PATH.
+// ~/foreign133 switches on a terminal's own shell integration (bare 133 marks).
+writeFileSync(join(HOME, ".bashrc"), "PS1='$ '\n[ -f ~/foreign133 ] && PS1='\\[\\e]133;A\\a\\]$ \\[\\e]133;B\\a\\]'\n");
+writeFileSync(join(HOME, ".profile"), "[ -f ~/.bashrc ] && . ~/.bashrc\nPATH=/x/hadron-profile-bin:$PATH\n");
 // Logs the raw bytes it is typed, with bracketed paste switched on (what bash's
 // readline asks for); run as `exec -a bash` so tmux names it a shell.
 const RAWFIX = join(FIX, "rawlog.py");
@@ -228,7 +268,7 @@ async function main() {
     ok(noTok.status === 401, `no token → 401 (${noTok.status})`);
     ok((await run("no-such-agent", { text: "ls" })).status === 404, "unknown agent → 404");
     for (const [text, why] of [["ls\u001b[2J", "a control character"], ["ls\u2028rm -rf x", "U+2028"], ["x".repeat(SHELL_RUN_MAX_CHARS + 1), "over the length cap"],
-      [Array.from({ length: SHELL_RUN_MAX_LINES + 1 }, (_, i) => `echo ${i}`).join("\n"), "over the line cap"], ["echo X!!", "a `!`"], ["$ ls\nrm -rf build", "a line starting \"$ \""]]) {
+      [Array.from({ length: SHELL_RUN_MAX_LINES + 1 }, (_, i) => `echo ${i}`).join("\n"), "over the line cap"], ["echo X!!", "a `!`"], ["$ ls\nrm -rf build", "a line starting \"$ \""], ["cat <<EOF", "an unterminated heredoc start"], ["echo a \\", "a trailing backslash"]]) {
       const b = await run(id, { text });
       ok(b.status === 400 && typeof b.json?.error === "string", `${why} → 400 (${b.status})`);
     }
@@ -534,6 +574,65 @@ async function main() {
   ok(/\[shell-run\] sr-a1: /.test(serverLog), "the route logs what it did, naming the agent");
   ok(!/RUN_\$|SECOND_|BUSY_|第二行|LEAK_|JOINED|OPERATOR_TAB|COLLIDE_|CONC_|DASH_/.test(serverLog) && !serverLog.includes(TOKEN), "no command text and no token in the server log");
 
+  console.log("\n13b. a terminal's own shell integration in ~/.bashrc (bare 133;A/B) does not stop the tab integrating");
+  {
+    writeFileSync(join(HOME, "foreign133"), "");
+    const xid = await mkAgent("sr-foreign");
+    const d = await run(xid, { text: "echo FOREIGN_1\necho FOREIGN_$((1+1))", dryRun: true });
+    const m = await run(xid, { text: "echo FOREIGN_1\necho FOREIGN_$((1+1))", expectNew: true, cwd: d.json?.cwd });
+    rmSync(join(HOME, "foreign133"));
+    ok(m.status === 200 && m.json.created === true, `two lines into a tab whose PS1 carries bare 133;A/B → 200 (${m.status} ${JSON.stringify(m.json)})`);
+    ok(await until(() => count(cap(sessOf(xid, m.json?.shell)), "FOREIGN_2") === 1, 6000), "…both lines ran");
+    await atPrompt(sessOf(xid, m.json?.shell)); await sleep(300);
+    const again = await run(xid, { text: "echo FOREIGN_AGAIN", shell: m.json?.shell, cwd: m.json?.cwd });
+    ok(again.status === 200 && again.json.shell === m.json?.shell, `…and the tab is at its prompt again, not "busy" (${again.status} ${JSON.stringify(again.json)})`);
+  }
+
+  console.log("\n13c. PROMPT_COMMAND replaced by a block: the tab falls back to single lines, never busy for good");
+  {
+    const pid0 = await mkAgent("sr-pcmd");
+    const a = await run(pid0, { text: "PROMPT_COMMAND=" });
+    ok(a.status === 200 && a.json.created === true, `a block clears PROMPT_COMMAND in ${a.json?.shell} (${a.status})`);
+    const name = sessOf(pid0, a.json?.shell);
+    await atPrompt(name); await sleep(2600);
+    const one = await run(pid0, { text: "echo PC_FALLBACK_$((1+1))", shell: a.json?.shell });
+    ok(one.status === 200 && one.json.shell === a.json?.shell, `a later single line goes to that tab through the fallback gate (${one.status} ${JSON.stringify(one.json)})`);
+    ok(await until(() => count(cap(name), "PC_FALLBACK_2") === 1, 6000), "…and ran");
+    await atPrompt(name); await sleep(300);
+    const two = await run(pid0, { text: "echo PC_A\necho PC_B", shell: a.json?.shell, cwd: a.json?.cwd });
+    ok(two.status === 409 && two.json?.multiline === true && /stopped printing Hadron's prompt marker/.test(two.json.error || ""), `several lines → 409 saying the marker stopped (${two.status} ${JSON.stringify(two.json)})`);
+    ok(/stopped printing Hadron's prompt marker/.test(serverLog), "…and the server log says so");
+  }
+
+  console.log("\n13d. a forged prompt marker over a running child is refused (integrated tabs check children too)");
+  {
+    const gid = await mkAgent("sr-forge");
+    const a = await run(gid, { text: "echo FORGE_FIRST" });
+    const name = sessOf(gid, a.json?.shell);
+    await atPrompt(name);
+    // the tab's own function prints the nonce prompt marker; bracketed paste
+    // on and a "$ " row; then a child in the shell's own process group (set +m)
+    tmuxS(["send-keys", "-t", name, "-l", "set +m; __hadron_prompt; printf '\\033[?2004h$ '; sleep 30"]);
+    tmuxS(["send-keys", "-t", name, "Enter"]);
+    // set +m keeps sleep in the shell's own process group: the pane's foreground stays "bash"
+    const shellPid = tmuxSafe(["display-message", "-t", name, "-p", "#{pane_pid}"]);
+    ok(await until(() => { try { return execFileSync("ps", ["-o", "comm=", "--ppid", shellPid], { encoding: "utf-8" }).includes("sleep"); } catch { return false; } }, 5000), "sleep runs under a forged prompt");
+    await sleep(400);
+    const r = await run(gid, { text: "echo FORGE_LEAK", shell: a.json?.shell, cwd: a.json?.cwd });
+    ok(r.status !== 200 || r.json.shell !== a.json?.shell, `not typed into the tab (${r.status} ${JSON.stringify(r.json)})`);
+    await sleep(400);
+    ok(!/FORGE_LEAK/.test(cap(name)), "…nothing typed as typeahead behind sleep");
+    tmuxS(["send-keys", "-t", name, "C-c", ""]);
+  }
+
+  console.log("\n13e. a run tab reads the login files (PATH from ~/.profile)");
+  {
+    const lid = await mkAgent("sr-login");
+    const a = await run(lid, { text: "echo LOGIN_PATH=$PATH" });
+    ok(a.status === 200, `200 (${a.status})`);
+    ok(await until(() => /LOGIN_PATH=\/x\/hadron-profile-bin:/.test(cap(sessOf(lid, a.json?.shell))), 6000), "~/.profile's PATH entry is first in the run tab's PATH");
+  }
+
   console.log("\n14. after a restart a leftover tab is not a run tab");
   {
     const archId = await mkAgent("sr-arch-run");
@@ -551,6 +650,9 @@ async function main() {
     await waitForServer();
     ok(!existsSync(join(T, mine[0])), "a dead server's run dir is swept at boot");
     ok(existsSync(join(T, "hadron-run-notapid-abcdef")), "…a dir whose name does not parse is left alone");
+    ok(await until(() => tmuxSafe(["display-message", "-t", `=${sessOf(id, RT)}:`, "-p", "#{pane_pipe}"]) === "0", 3000), "the leftover run tab's watcher pipe is turned off at boot");
+    ok(live(sessOf(id, RT)), "…and the tab itself is left running");
+    ok(/watcher of a previous server stopped/.test(serverLog), "…said in the server log");
     await atPrompt(sessOf(id, RT));
     const r = await run(id, { text: "echo AFTER_RESTART", shell: RT });
     ok(r.status === 200 && r.json.shell !== RT && r.json.created === true, `a new run tab is made (${r.status} ${r.json?.shell}, leftover ${RT})`);
@@ -571,6 +673,25 @@ async function main() {
     const doc = await api("GET", "/api/doctor");
     const row = (doc.json?.agents || []).find((a) => a.id === fid)?.finding;
     ok(row && row.level === "yellow" && /watcher/.test(row.message || ""), `…and a yellow doctor row (${row && row.level}: ${row && row.message})`);
+  }
+
+  console.log("\n16. the run tab dies after its check: nothing reaches a session whose name starts with it");
+  {
+    await killServer();
+    bootServer({ HADRON_TEST_RUN_GAP: "1" });
+    await waitForServer();
+    const gid = await mkAgent("sr-gap");
+    // raw tmux would resolve a bare "…-sh1" to one of these once sh1 is gone
+    for (const n of ["sh1x", "sh10"]) tmuxS(["new-session", "-d", "-s", sessOf(gid, n), "-c", join(WS, "a1")]);
+    await atPrompt(sessOf(gid, "sh1x")); await atPrompt(sessOf(gid, "sh10"));
+    const r = await run(gid, { text: "echo GAP_LEAK_$((2+2))" });
+    ok(r.status !== 200, `the paste fails once the tab is gone (${r.status} ${JSON.stringify(r.json)})`);
+    ok(!live(sessOf(gid, "sh1")), "…the run tab sh1 is gone (the test hook killed it between the check and the paste)");
+    await sleep(600);
+    ok(!/GAP_LEAK/.test(cap(sessOf(gid, "sh1x"))) && !/GAP_LEAK/.test(cap(sessOf(gid, "sh10"))) && !/GAP_LEAK/.test(cap(sessOf(gid))), "…nothing typed into …-sh1x, …-sh10 or the agent's pane");
+    // DELETE /shells/sh1 with sh1 absent: the longer names survive
+    ok((await api("DELETE", `/api/sessions/${gid}/shells/sh1`)).status === 200, "DELETE /shells/sh1 with no sh1 → 200");
+    ok(live(sessOf(gid, "sh1x")) && live(sessOf(gid, "sh10")), "……-sh1x and …-sh10 survive");
   }
 }
 

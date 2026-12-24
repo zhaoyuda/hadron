@@ -23,6 +23,15 @@ export const SHELL_RUN_MAX_LINES = 20;
 // The shell tabs Run may type into: sh<N> only (never an editor's vim-<ts>).
 export const RUN_SHELL_NAME_RE = /^sh([1-9]\d{0,2})$/;
 
+// A single line is one command LINE (`;`, `&&`, `$(…)` included), and it must
+// be complete: a trailing backslash or a heredoc start (`<<`, `<<-`; the
+// `<<<` here-string is complete) leaves the shell waiting for more input,
+// and whatever is typed next would join it. Such a line is refused; as part
+// of several lines it goes through the confirmed multi-line path.
+export function incompleteLine(line) {
+  return /\\$/.test(line) || /(^|[^<])<<(?!<)/.test(line);
+}
+
 // null = typeable, else the reason it is not.
 export function shellRunError(text) {
   if (typeof text !== "string" || !text.trim()) return "text (non-empty string) required";
@@ -32,6 +41,7 @@ export function shellRunError(text) {
   if (!lines.every((l) => LINE_RE.test(l))) return "only visible characters with single spaces between words can be run";
   if (text.includes("!")) return "a `!` is history expansion in a shell — not run";
   if (lines.some((l) => l.startsWith("$ "))) return "a line starts with \"$ \" (a console prompt): its other lines are output — not run";
+  if (lines.length === 1 && incompleteLine(text)) return "not a complete command line (a trailing \\ or a << heredoc waits for more lines) — run it as a block of several lines";
   return null;
 }
 
@@ -86,8 +96,10 @@ export function promptRowOk(row, x, learned) {
 //     on again (a command is running); "unknown" = never seen (dash, bash < 5.1).
 //   mark — the last shell-integration marker of a run tab's bash (bashRunRc):
 //     "prompt" = OSC 133;A carrying the tab's nonce (PROMPT_COMMAND, the prompt
-//     is being drawn); "command" = any other 133 marker (PS0: a command
-//     started; a marker without the nonce counts here too); "none" = never seen.
+//     is being drawn); "command" = OSC 133;C carrying the nonce (PS0: a
+//     command started); "none" = never seen. Markers without the nonce (a
+//     terminal's own shell integration in ~/.bashrc: VS Code, WezTerm,
+//     iTerm2, kitty) move nothing.
 export function watchStateOf(state) {
   const [p, m] = String(state || "");
   return {
@@ -101,24 +113,37 @@ export function watchStateOf(state) {
 // kept, so the file never grows. 80 bytes are carried between reads so a
 // sequence split across two reads is seen; matching the carry again is
 // harmless, the last sequence wins.
-export const PASTE_WATCH_PERL = String.raw`my ($sf, $nf) = @ARGV; my $n = ""; if (defined $nf && open(my $N, "<", $nf)) { local $/; $n = <$N> // ""; close $N; unlink $nf } $n =~ s/\s+//g; open(F, "+<", $sf) or exit 1; select F; $| = 1; my ($p, $m, $cur, $b) = ("-", "-", "", ""); sub put { my $s = "$p$m"; return if $s eq $cur; seek(F, 0, 0); print F $s; truncate(F, 2); $cur = $s } put(); while (sysread(STDIN, my $c, 4096)) { $b .= $c; while ($b =~ /\e\[\?2004([hl])|\e\]133;([A-Z])(?:;([^\a\e]*))?(?:\a|\e\\)/g) { if (defined $1) { $p = $1 } else { $m = ($2 eq "A" && length($n) && defined $3 && $3 eq $n) ? "A" : "C" } } put(); $b = substr($b, -80) }`;
+export const PASTE_WATCH_PERL = String.raw`my ($sf, $nf) = @ARGV; my $n = ""; if (defined $nf && open(my $N, "<", $nf)) { local $/; $n = <$N> // ""; close $N; unlink $nf } $n =~ s/\s+//g; open(F, "+<", $sf) or exit 1; select F; $| = 1; my ($p, $m, $cur, $b) = ("-", "-", "", ""); sub put { my $s = "$p$m"; return if $s eq $cur; seek(F, 0, 0); print F $s; truncate(F, 2); $cur = $s } put(); while (sysread(STDIN, my $c, 4096)) { $b .= $c; while ($b =~ /\e\[\?2004([hl])|\e\]133;([A-Z])(?:;([^\a\e]*))?(?:\a|\e\\)/g) { if (defined $1) { $p = $1 } elsif (length($n) && defined $3 && $3 eq $n && ($2 eq "A" || $2 eq "C")) { $m = $2 } } put(); $b = substr($b, -80) }`;
 
-// The --rcfile of a run tab's bash: delete itself, source ~/.bashrc as an
-// interactive bash would, then mark the prompt (PROMPT_COMMAND → OSC 133;A;
-// <nonce>) and the start of every command (PS0 → OSC 133;C;<nonce>). Both
-// are unexported, so a child bash draws neither. The nonce stays readable to
-// the tab's own shell (`declare -f`, `echo "$PS0"`) — never on its command
-// line or in its environment.
+// The --rcfile of a run tab's bash. tmux starts its default-shell as a login
+// shell (no default-command set — the only case a run tab gets this rcfile),
+// so the rcfile does what a login bash does: /etc/profile, then the first of
+// ~/.bash_profile, ~/.bash_login, ~/.profile (Ubuntu's ~/.profile sources
+// ~/.bashrc itself, exactly as in the operator's own tabs). Then, on bash 4.4
+// and later only (PS0 is 4.4's), it marks the prompt (PROMPT_COMMAND → OSC
+// 133;A;<nonce>) and the start of every command (PS0 → OSC 133;C;<nonce>);
+// an older bash gets no markers and its tab never integrates. Both are
+// unexported, so a child bash draws neither. The nonce is readable to the
+// tab's own shell (`declare -f`, `echo "$PS0"`): a block already run in the
+// tab can forge the prompt marker — the server's terminal and child checks
+// catch a forged prompt over a running program, not one over a builtin
+// `read`. The rcfile deletes itself first.
+export const BASH_OK_FN = "__hadron_bash_ok() { local a=${1:-${BASH_VERSINFO[0]}} b=${2:-${BASH_VERSINFO[1]}}; (( a > 4 || (a == 4 && b >= 4) )); }";
 export function bashRunRc(nonce, rcPath) {
   if (!/^[0-9a-f]{32}$/.test(nonce)) throw new Error("bad nonce");
   const q = `'${String(rcPath).replace(/'/g, "'\\''")}'`;
   return [
     `command rm -f -- ${q}`,
-    `[ -f ~/.bashrc ] && . ~/.bashrc`,
+    `[ -r /etc/profile ] && . /etc/profile`,
+    `if [ -r ~/.bash_profile ]; then . ~/.bash_profile; elif [ -r ~/.bash_login ]; then . ~/.bash_login; elif [ -r ~/.profile ]; then . ~/.profile; fi`,
+    BASH_OK_FN,
+    `if __hadron_bash_ok; then`,
     `__hadron_prompt() { local s=$?; printf '\\033]133;A;${nonce}\\007'; [[ $PS0 == *'133;C;${nonce}'* ]] || PS0+='\\e]133;C;${nonce}\\a'; return $s; }`,
     `PS0+='\\e]133;C;${nonce}\\a'`,
     `if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMPT_COMMAND+=(__hadron_prompt); else PROMPT_COMMAND="\${PROMPT_COMMAND:+$PROMPT_COMMAND$'\\n'}__hadron_prompt"; fi`,
     `export -n PS0 PROMPT_COMMAND`,
+    `fi`,
+    `unset -f __hadron_bash_ok`,
     "",
   ].join("\n");
 }
