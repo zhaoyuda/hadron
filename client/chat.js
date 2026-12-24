@@ -295,6 +295,7 @@ function renderChatView(el, s) {
     const sess = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
     const state = sess ? sess.state : null;
     root.classList.toggle("chat-working", state === "working" && !m.offline);
+    root.classList.toggle("chat-claude", chatIsClaude(sess)); // ▾ "Run in claude's session" only here
     if (m.offline || !sess || (state !== "working" && state !== "blocked")) { live.hidden = true; return; }
     live.hidden = false;
     if (state === "blocked") {
@@ -1022,12 +1023,44 @@ function chatToolHtml(m, b, it, sess) {
 // printable ASCII, single spaces between words, and CJK letters / punctuation
 // (Han, Hiragana, Katakana, Hangul without its blank fillers, CJK symbols
 // U+3001-U+303E without the combining tone marks, fullwidth forms). No run of
-// two spaces (a tail pushed off-screen), at most CHAT_RUN_MAX chars.
+// two spaces (a tail pushed off-screen), no leading space, no tab.
+// CHAT_RUN_CHAR is server/shell-run.js RUN_CHAR character for character (the
+// server checks the text again; test-shell-run.js fails when the two differ).
 const CHAT_RUN_CHAR = "(?![\\u115f\\u1160\\u3164\\uffa0])[\\x21-\\x7e\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u3001-\\u3029\\u3030-\\u303e\\uff01-\\uff5e]";
 const CHAT_RUN_OK = new RegExp(`^!(?:${CHAT_RUN_CHAR})*(?: (?:${CHAT_RUN_CHAR})+)*$`, "u");
-const CHAT_RUN_MAX = 300;
+const CHAT_RUN_LINE = new RegExp(`^(?:(?:${CHAT_RUN_CHAR})+(?: (?:${CHAT_RUN_CHAR})+)*)?$`, "u");
+const CHAT_RUN_MAX = 300; // a `!cmd` line for claude's bash mode
+const CHAT_SHELL_RUN_MAX = 2000, CHAT_SHELL_RUN_LINES = 20; // server/shell-run.js limits
+const CHAT_SHELL_LANGS = new Set(["bash", "sh", "zsh", "shell", "console"]);
 function chatRunnable(text) {
   return text.length <= CHAT_RUN_MAX && text.length > 1 && CHAT_RUN_OK.test(text);
+}
+// What ▷ Run may do with a block: `shell` = the text typed into a shell tab,
+// `bang` = the `!cmd` line for claude's session (single line only), or null.
+// A single `!cmd` line (unlabelled or shell-language) runs as cmd; a
+// shell-language block runs whole when every line passes the rule (≤ 20 lines,
+// ≤ 2000 chars; a console block whose lines all start "$ " loses the prompt).
+function chatRunPlan(lang, raw) {
+  const l = (lang || "").toLowerCase();
+  if ((!l || CHAT_SHELL_LANGS.has(l)) && chatRunnable(raw)) return { shell: raw.slice(1), bang: raw };
+  if (!CHAT_SHELL_LANGS.has(l) || !raw) return null;
+  let lines = raw.split("\n");
+  if (l === "console" && lines.every((x) => !x || x.startsWith("$ "))) lines = lines.map((x) => x.slice(2));
+  const text = lines.join("\n").trim();
+  if (!text || text.length > CHAT_SHELL_RUN_MAX || lines.length > CHAT_SHELL_RUN_LINES || !text.split("\n").every((x) => CHAT_RUN_LINE.test(x))) return null;
+  const single = !text.includes("\n");
+  return { shell: text, bang: single && chatRunnable(`!${text}`) ? `!${text}` : null };
+}
+const chatSessOf = (sid) => (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sid);
+// The `!` path is claude's bash mode: claude backends only.
+const chatIsClaude = (s) => !!s && (s.handoffFrom === "claude" || (s.handoffFrom === undefined && !s.backend));
+// The ▾ item's state right now: hidden (not claude), disabled with a reason
+// (a dialog is up), queued (claude is mid-turn) or ready.
+function chatBangState(s) {
+  if (!chatIsClaude(s)) return { hidden: true };
+  if (s.dialog || s.state === "blocked") return { disabled: `claude is waiting on ${s.dialog ? "a permission dialog" : s.blockReason || "a dialog"} — answer it first` };
+  if (s.state === "working") return { queued: true };
+  return {};
 }
 function chatDecorateCode(root) {
   root.querySelectorAll("pre").forEach((pre) => {
@@ -1039,24 +1072,20 @@ function chatDecorateCode(root) {
     wrap.className = "ci-code";
     const hd = document.createElement("div");
     hd.className = "ci-code-hd";
-    // A block that is one `! command` line is claude telling the person to run
-    // it in this session: ▷ Run sends it through the outbox exactly as typed —
-    // when claude is at its prompt. Claude's bash mode gives the command no
-    // input, so a password prompt cannot be answered there (Primary can).
+    // ▷ Run types the block into a shell tab of the agent (cwd = the agent's)
+    // and shows that tab — never into the agent's pane; it works for every
+    // backend. ▾ → "Run in claude's session (!)" sends a single `!cmd` line
+    // through the outbox after an inline confirm (claude's bash mode: the
+    // output enters the conversation; it gives the command no input, so a
+    // password prompt cannot be answered there).
     // mdSanitize rebuilds every <pre> as plain text, so the text drawn is the
     // text Copy and Run read; Run is offered only when the whole command is
-    // visible (chatRunnable) and its <pre> wraps, so no part sits off-screen.
+    // visible (chatRunPlan) and its <pre> wraps, so no part sits off-screen.
     const raw = (code || pre).textContent.trim();
-    const bang = chatRunnable(raw) ? raw : null;
-    if (bang) wrap.classList.add("ci-code-runnable");
-    hd.innerHTML = `<span class="ci-code-lang">${esc(lang || "text")}</span><span class="ci-code-acts">${bang ? `<span class="ci-code-run" title="${esc(`Run in this session: ${bang}`)}">▷ Run</span>` : ""}<span class="ci-code-copy" title="Copy code">Copy</span></span>`;
-    if (bang) hd.querySelector(".ci-code-run").addEventListener("click", (e) => {
-      const comp = chatComposerOf.get(e.target.closest(".chat"));
-      if (!comp) return;
-      comp.run(bang);
-      e.target.textContent = "Sent ▷";
-      setTimeout(() => { e.target.textContent = "▷ Run"; }, 2000);
-    });
+    const plan = chatRunPlan(lang, raw);
+    if (plan) wrap.classList.add("ci-code-runnable");
+    hd.innerHTML = `<span class="ci-code-lang">${esc(lang || "text")}</span><span class="ci-code-acts">${plan ? `<span class="ci-code-run" title="${esc(`Run in a shell tab: ${plan.shell}`)}">▷ Run</span>${plan.bang ? `<span class="ci-code-more" title="More ways to run it">▾</span>` : ""}` : ""}<span class="ci-code-copy" title="Copy code">Copy</span></span>`;
+    if (plan) chatWireRun(wrap, hd, plan);
     hd.querySelector(".ci-code-copy").addEventListener("click", async (e) => {
       const text = (code || pre).textContent;
       let ok = false;
@@ -1068,6 +1097,83 @@ function chatDecorateCode(root) {
     wrap.appendChild(hd);
     wrap.appendChild(pre);
   });
+}
+function chatWireRun(wrap, hd, plan) {
+  const runBtn = hd.querySelector(".ci-code-run"), more = hd.querySelector(".ci-code-more");
+  const compOf = () => chatComposerOf.get(wrap.closest(".chat"));
+  const note = (text) => {
+    let n = wrap.querySelector(".ci-code-err");
+    if (!text) { if (n) n.remove(); return; }
+    if (!n) { n = document.createElement("div"); n.className = "ci-code-err"; hd.after(n); }
+    n.textContent = text;
+  };
+  runBtn.addEventListener("click", async () => {
+    const comp = compOf();
+    if (!comp || runBtn.dataset.busy || typeof runInShellTab !== "function") return;
+    note(null);
+    runBtn.dataset.busy = "1";
+    runBtn.classList.add("ci-code-running");
+    runBtn.textContent = "◌ Run";
+    let r;
+    try { r = await runInShellTab(comp.sessionId, plan.shell); } catch { r = { error: "could not open the shell tab" }; }
+    delete runBtn.dataset.busy;
+    runBtn.classList.remove("ci-code-running");
+    runBtn.textContent = "▷ Run";
+    if (r && r.error) note(`Not run — ${r.error}`);
+  });
+  if (!more) return;
+  more.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = hd.querySelector(".ci-code-menu");
+    if (open) { open.remove(); return; }
+    const comp = compOf();
+    const st = chatBangState(comp && chatSessOf(comp.sessionId));
+    if (st.hidden) return;
+    const menu = document.createElement("div");
+    menu.className = "ci-code-menu";
+    const item = document.createElement("div");
+    item.className = `ci-code-menu-item${st.disabled ? " disabled" : ""}`;
+    item.textContent = `Run in claude's session (!)${st.queued ? " — queued until the turn ends" : ""}`;
+    item.title = st.disabled || `Types ${plan.bang} at claude's prompt — claude runs it in its bash mode and the output enters the conversation`;
+    menu.appendChild(item);
+    more.after(menu);
+    const close = (ev) => { if (!menu.contains(ev.target)) { menu.remove(); document.removeEventListener("pointerdown", close, true); } };
+    document.addEventListener("pointerdown", close, true);
+    item.addEventListener("click", () => {
+      if (st.disabled) return;
+      menu.remove(); document.removeEventListener("pointerdown", close, true);
+      chatBangConfirm(wrap, plan.bang, compOf);
+    });
+  });
+}
+// The inline confirm under a block before a `!cmd` goes to claude's session:
+// the exact line and the cwd claude runs it in. Enter runs, Esc cancels.
+function chatBangConfirm(wrap, bang, compOf) {
+  wrap.querySelector(".ci-code-confirm")?.remove();
+  const comp = compOf();
+  const s = comp && chatSessOf(comp.sessionId);
+  const row = document.createElement("div");
+  row.className = "ci-code-confirm";
+  row.innerHTML = `<div class="ci-cc-text">Run in claude's session: <code class="ci-cc-cmd"></code> in <code class="ci-cc-cwd"></code></div><div class="ci-cc-acts"><button class="ci-cc-run" title="Enter">Run</button><button class="ci-cc-cancel" title="Esc">Cancel</button></div>`;
+  row.querySelector(".ci-cc-cmd").textContent = bang;
+  row.querySelector(".ci-cc-cwd").textContent = (s && s.cwd) || "the agent's folder";
+  wrap.appendChild(row);
+  const runB = row.querySelector(".ci-cc-run");
+  const done = () => row.remove();
+  const go = () => {
+    const c = compOf(), now = c && chatSessOf(c.sessionId);
+    const st = chatBangState(now);
+    if (!c || st.hidden || st.disabled) { row.querySelector(".ci-cc-text").textContent = st.disabled ? `Not sent — ${st.disabled}` : "Not sent — this agent is not running claude"; runB.remove(); return; }
+    c.run(bang);
+    done();
+  };
+  runB.addEventListener("click", go);
+  row.querySelector(".ci-cc-cancel").addEventListener("click", done);
+  row.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); go(); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(); }
+  });
+  runB.focus();
 }
 
 // ── The composer: drafts, sending, the outbox ─────────────────────────────
@@ -1856,10 +1962,10 @@ function chatComposer(el, m, sessionId, { list }) {
   const focus = () => { try { if (!matchMedia("(pointer: coarse)").matches) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } } catch {} };
   drawOutbox();
   const dispose = () => document.removeEventListener("pointerdown", onDocDown, true);
-  // ▷ Run: an idle-only entry — the server holds it until claude is at its
+  // ▾ Run in claude's session: an idle-only entry — the server holds it until claude is at its
   // prompt with an empty box (a `!` line typed mid-turn would be a message).
   const run = (text) => choose(text);
-  const c = { tick, flush, focus, dispose, run };
+  const c = { tick, flush, focus, dispose, run, sessionId };
   chatActiveComposer = c;
   chatComposerOf.set(root, c);
   return c;

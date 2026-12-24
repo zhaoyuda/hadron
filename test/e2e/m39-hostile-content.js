@@ -229,7 +229,7 @@ try {
   const hiddenPre = page.locator(".chat .ci-code", { hasText: "!echo visible" }).first();
   const drawn = (await hiddenPre.locator("pre").innerText()).trim();
   const runTitle = await hiddenPre.locator(".ci-code-run").getAttribute("title");
-  r.ok(drawn === "!echo visible; touch HIDDEN" && runTitle === `Run in this session: ${drawn}`, `chat: a <pre> with hidden text draws all of it and ▷ Run names exactly that (drawn ${JSON.stringify(drawn)}, run ${JSON.stringify(runTitle)})`);
+  r.ok(drawn === "!echo visible; touch HIDDEN" && runTitle === `Run in a shell tab: ${drawn.slice(1)}`, `chat: a <pre> with hidden text draws all of it and ▷ Run names exactly that (drawn ${JSON.stringify(drawn)}, run ${JSON.stringify(runTitle)})`);
   const bidi = page.locator(".chat .ci-code", { hasText: "!echo bidi" }).first();
   r.ok((await bidi.count()) === 1 && (await bidi.locator(".ci-code-run").count()) === 0, "chat: a `!` line with a bidi override is offered no ▷ Run");
   // Legit markdown in the chat.

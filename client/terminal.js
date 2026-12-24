@@ -377,6 +377,46 @@ function createShellTab() {
   connectShellWs(inst, activeSessionId, shellId);
 }
 
+// ▷ Run from the chat view: type a shell-language code block into the agent's
+// "run" shell tab (POST /shell-run — the server types it only when the tab's
+// foreground is a shell at its prompt) and show that tab. One run tab per agent,
+// remembered across reloads; when the server says it is busy (a command still
+// running there) a fresh tab is tried instead. Resolves { shell } or { error }.
+async function runInShellTab(sid, text) {
+  if (!openTabsPerSession[sid]) openTabsPerSession[sid] = new Set();
+  const open = openTabsPerSession[sid];
+  const memKey = `hadron-run-tab-${sid}`;
+  let remembered = null;
+  try { remembered = parseInt(localStorage.getItem(memKey), 10); } catch {}
+  const tried = new Set();
+  const fresh = () => { let n = 1; while (open.has(`shell:${n}`) || tried.has(n)) n++; return n; };
+  let n = Number.isInteger(remembered) && remembered > 0 && open.has(`shell:${remembered}`) ? remembered : null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (n === null) n = fresh();
+    tried.add(n);
+    let r, j = {};
+    try {
+      r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/shell-run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, shell: `sh${n}` }) });
+      j = await r.json().catch(() => ({}));
+    } catch { return { error: "the server did not answer — nothing was typed" }; }
+    if (r.status === 409 && j.busy) { n = null; continue; }
+    if (!r.ok) return { error: j.error || `HTTP ${r.status}` };
+    try { localStorage.setItem(memKey, String(n)); } catch {}
+    const shellId = `shell:${n}`;
+    open.add(shellId);
+    if (sid === activeSessionId) {
+      if (!shellInstances.has(`${sid}:${shellId}`)) {
+        const inst = makeShellInstance(sid, shellId, `sh${n}`, { connect: false });
+        switchTab(shellId);
+        connectShellWs(inst, sid, shellId);
+      } else switchTab(shellId);
+    } else if (!shellInstances.has(`${sid}:${shellId}`)) makeShellInstance(sid, shellId, `sh${n}`);
+    saveUIState();
+    return { shell: j.shell };
+  }
+  return { error: "every shell tab tried is running a command — nothing was typed" };
+}
+
 // One shell tab: xterm + container + its WebSocket. Shared by createShellTab
 // (a new tab) and restoreShellTabs (tabs remembered in the UI state on reload) —
 // the two used to be copies, and only the primary terminal had reconnect logic.

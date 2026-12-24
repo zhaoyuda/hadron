@@ -34,6 +34,7 @@ import { startHeartbeat } from "./heartbeat.js";
 import { readQuota } from "./quota.js";
 import { CursorRuntimeTracker, cursorIsUp, cursorStore, cursorTranscriptFor } from "./cursor-resume.js";
 import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, exchangesFromGrokExport, grokExport } from "./handoff.js";
+import { shellRunError, RUN_SHELL_NAME_RE } from "./shell-run.js";
 import { validateCheckpoint, safeCheckpoint, verifyHookClaim, applyHookClaim } from "./checkpoint.js";
 import { createConversation, readConversation, backfillBefore, conversationWire, conversationIdFor, validateDraftPatch, safeDraft, draftEmpty, PAGE_MAX, PAGE_DEFAULT, MAX_LINE } from "./conversation.js";
 import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX } from "./outbox.js";
@@ -3447,6 +3448,75 @@ app.delete("/api/sessions/:id/shells/:shellName", (req, res) => {
   const tmuxName = `${TMUX_PREFIX}-${id}-${shellName}`;
   tmuxSafe(["kill-session", "-t", tmuxName]);
   res.json({ ok: true });
+});
+
+// ▷ Run from the chat view (server/shell-run.js): type a shell-language code
+// block into one of the agent's shell tabs (sh<N>, created in the agent's cwd
+// when missing) and press Enter — never into the agent's own pane. Typed only
+// when the tab's foreground process is a shell; anything else there (a `sleep`,
+// vim, a REPL) → 409 busy, and the client opens a fresh tab. The text goes
+// through the same buffer + bracketed paste as /message, so a multi-line block
+// is one paste. Logs name the agent and the tab, never the text.
+app.post("/api/sessions/:id/shell-run", async (req, res) => {
+  const { id } = req.params;
+  if (!isValidId(id)) return res.status(400).json({ error: "invalid id" });
+  const s = sessions.get(id);
+  if (!s) return res.status(404).json({ error: "session not found" });
+  const { text } = req.body || {};
+  let { shell } = req.body || {};
+  const bad = shellRunError(text);
+  if (bad) return res.status(400).json({ error: bad });
+  if (shell === undefined) {
+    // No tab named: the lowest sh<N> with no tmux session — a new tab.
+    const names = new Set(((await tmuxSafeAsync(["ls", "-F", "#{session_name}"])) || "").split("\n"));
+    let n = 1;
+    while (names.has(`${TMUX_PREFIX}-${id}-sh${n}`)) n++;
+    shell = `sh${n}`;
+  }
+  if (typeof shell !== "string" || !RUN_SHELL_NAME_RE.test(shell)) return res.status(400).json({ error: "shell must be a shell tab name (sh1, sh2, …)" });
+  const tmuxName = `${TMUX_PREFIX}-${id}-${shell}`;
+  let created;
+  try { created = await ensureTmuxSessionByName(tmuxName, resolveAgentCwd(s)); }
+  catch (e) { return res.status(503).json({ error: isTmuxTimeout(e) ? "tmux is busy — try again" : "the shell tab could not be opened" }); }
+  const fgOf = async () => {
+    try { return (await tmuxAsync(["display-message", "-t", tmuxName, "-p", "#{pane_current_command}"], { timeout: 2000 })).trim(); }
+    catch { return ""; }
+  };
+  if (created) {
+    // A fresh shell: wait (bounded) for its prompt so the paste meets a line
+    // editor that is reading, not the rc files still running.
+    for (let t0 = Date.now(); Date.now() - t0 < 3000;) {
+      let out = "";
+      try { out = await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 }); } catch {}
+      if (out.trim()) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  try {
+    const result = await withPaneLock(tmuxName, async () => {
+      const fg = await fgOf();
+      if (!isShellCmd(fg)) return { busy: fg || "(unknown)" };
+      // Re-read right before the paste: a command started from the tab between
+      // the check and the buffer landing gets nothing typed into it.
+      let latest = fg;
+      const guard = () => {
+        latest = (tmuxSafe(["display-message", "-t", tmuxName, "-p", "#{pane_current_command}"]) || "").trim();
+        return isShellCmd(latest) ? null : latest || "(unknown)";
+      };
+      try { await deliverToPane(tmuxName, text, true, guard); }
+      catch (e) { if (e.shell) return { busy: e.shell }; throw e; }
+      return { ok: true };
+    });
+    if (result.busy) {
+      console.log(`[shell-run] ${id}: ${shell} is busy (${result.busy}) — nothing typed`);
+      return res.status(409).json({ error: `${shell} is running ${result.busy}`, busy: true, shell, command: result.busy });
+    }
+    console.log(`[shell-run] ${id}: typed ${text.split("\n").length} line(s) into ${shell}${created ? " (new tab)" : ""}`);
+    res.json({ ok: true, shell, created });
+  } catch (e) {
+    console.warn(`[shell-run] ${id}: typing into ${shell} failed (${e.pasted ? "after the paste" : "before the paste"})`);
+    res.status(500).json({ error: e.pasted ? "the command was pasted but Enter may not have landed — the shell tab shows where it is" : "the command could not be typed", ...(e.pasted ? { pasted: true } : {}) });
+  }
 });
 
 // ═══ FILE READ API ═══
