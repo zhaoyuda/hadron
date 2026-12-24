@@ -173,6 +173,33 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
     }
   }
   ok(bad.length === 0, `every dialog fixture × appended footer (with and without a rule) parses as before${bad.length ? ` — ${bad.join("; ")}` : ""}`);
+  // Re-check of f905bda #1 #2: a list is in the input box only when the box
+  // ENCLOSES it — a rule alone above "1." is a dialog's top border, and a picker
+  // under a "❯ /x" row and the box's lower rule is a dialog
+  const seven = (sel) => Array.from({ length: 7 }, (_, k) => `${k + 1 === sel ? " ❯ " : "   "}${k + 1}. option ${k + 1}`);
+  const nOpt = (L) => parseDialog(L)?.options.length ?? null;
+  ok(nOpt(["● Bash(make)", "  ⎿  Waiting…", R, ...seven(1), "", " Esc to cancel"]) === 7, "a top border rule directly above \"1.\" (⎿ Waiting… above) → the 7-option dialog");
+  ok(nOpt(["● Bash(make)", "  ⎿  Waiting…", R, ...seven(2), "", " Esc to cancel"]) === 7, "…❯ on option 2");
+  ok(nOpt(["● Bash(make)", "  ⎿  Waiting…", R, " ❯ 1. Yes", "   2. Yes, and don't ask again for: make", "      build all", "   3. No", "", " Esc to cancel · Tab to amend"]) === 3, "…3 options + amend + a continuation row");
+  ok(nOpt([R, "❯ /x", R, ...seven(3), " Enter to select · ↑/↓ to navigate"]) === 7, "a picker right under a \"❯ /x\" row and the box's lower rule → the 7-option dialog");
+  ok(nOpt([R, "❯ 1. Yes", "  2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === 2, "a col-0 \"❯ 1.\" under a rule with a hint row (AskUserQuestion's shape) → the dialog");
+  ok(nOpt([R, "❯ which one?", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === null, "a menu + hint under the composer's own row, the box closed below → the draft");
+  ok(nOpt([R, "! cat menu", "  ❯ 1. Yes", "    2. No", R, "  ! for bash mode"]) === null, "a menu under a \"!\" composer row → the draft");
+  ok(nOpt([R, "❯ which one?", "  ❯ 1. Yes", "    2. No"]) === 2, "a menu under the composer's row with nothing closing the box → the dialog");
+  ok(nOpt([R, "❯ which one?", "  ❯ 1. Yes", "    2. No", R, " Esc to cancel"]) === 2, "…closed by a rule with a hint row under it → the dialog");
+  ok(nOpt([R, "❯ which one?", "", "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === 2, "a blank row between the composer's row and the menu → the dialog");
+  bad = [];
+  const firstOpt = (L, d) => { for (let i = L.length - 1; i >= 0; i--) if (/^\s*(❯\s+)?1\.\s/.test(L[i])) return i; return L.findIndex((l) => l.replace(/^\s*❯?\s*/, "") === d.options[0].label); };
+  for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options", "blocked-plan-approval"]) {
+    const base = fixture(n); while (base.length && !base[base.length - 1].trim()) base.pop();
+    const want = parseDialog(base); const f = firstOpt(base, want);
+    const shapes = { "rule above the first option": [...base.slice(0, f), R, ...base.slice(f)], "rule in place of the row above it": [...base.slice(0, f - 1), R, ...base.slice(f)], "picker under a ❯ /x row": [...base.slice(0, f), R, "❯ /x", R, ...base.slice(f)] };
+    for (const [sn, L] of Object.entries(shapes)) {
+      if (nOpt(L) !== want.options.length) bad.push(`${n}: ${sn}`);
+      if (nOpt([...L, R, footers[1][0]]) !== want.options.length && !(n === "blocked-selection-4options" && sn !== "picker under a ❯ /x row")) bad.push(`${n}: ${sn} + a rule + the mode line`);
+    }
+  }
+  ok(bad.length === 0, `every dialog fixture × rule above its first option / rule replacing the row above / picker under a "❯ /x" row, bare and over a rule + the mode line, parses with its options${bad.length ? ` — ${bad.join("; ")}` : ""}`);
 }
 
 // ── the real boundary ──

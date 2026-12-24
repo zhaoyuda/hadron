@@ -42,19 +42,57 @@ function isBoxRule(l) {
   const t = (l ?? "").trim();
   return t.length >= 6 && t.startsWith("──") && t.endsWith("──");
 }
-// Is the option block typed into the input box? Its first row sits directly
-// under a box rule, or under the composer's own ❯ row (reached over the draft's
-// other rows, none a rule) that sits directly under one. claude draws a dialog
-// in place of the composer, its options under a question or a blank row — a
-// draft quoting a menu ("❯ explain this menu" / "  ❯ 1. Yes" …) is never one.
-function inInputBox(lines, first) {
-  if (isBoxRule(lines[first - 1])) return true;
-  for (let k = first - 1; k >= Math.max(0, first - 10); k--) {
+// Rows claude draws under its input box: the mode line, the statusline, bash
+// mode's "! for bash mode". The task HUD's "↑/↓ to select · Enter to view" row
+// sits under them and is no dialog hint.
+const BOX_FOOTER_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|\s\|\s|^\s*! for bash mode/;
+const HUD_RE = /^\s*↑\/↓ to select · Enter to view/;
+const isRuleLike = (l) => isBoxRule(l) || SOLID_RULE_RE.test(l) || DASHED_RULE_RE.test(l);
+const DRAFT_ROWS = 40;
+// Is the option block (rows first..last, continuation rows included) typed into
+// claude's input box? Only when the box ENCLOSES it:
+//   - above: the composer's row — "❯ " or bash mode's "!" at column 0 — directly
+//     under a box rule, reached from the first option over draft rows that are
+//     neither blank nor a rule (a rule there is a dialog's top border, so a list
+//     under a box's lower rule — a picker under a "❯ /x" row — is a dialog), and
+//     that rule is no other box's lower rule;
+//   - below: a box rule or claude's footer, reached over rows that are not blank
+//     (claude puts a blank row between a dialog's options and its hint row);
+//   - under that closure: no dialog hint row.
+// The first option row may itself be the composer's ❯ row. An unnumbered run
+// headed by it is the draft (claude indents its select lists); a numbered one
+// is AskUserQuestion's shape ("❯ 1. Red" at column 0), so any hint row in it or
+// between it and the closure makes it the dialog. Anything less is a dialog:
+// a missed dialog gets a queued message pasted into it. state-detector reads
+// the same verdict through optionBlock, so the card and the state agree.
+function listInInputBox(lines, first, last, numbered) {
+  let c = -1;
+  for (let k = first; k >= Math.max(0, first - DRAFT_ROWS); k--) {
     const l = lines[k] ?? "";
-    if (!l.trim() || isBoxRule(l) || SOLID_RULE_RE.test(l)) return false;
-    if (/^❯\s/.test(l) && !NUMBERED_RE.test(l)) return isBoxRule(lines[k - 1]);
+    if (k < first && (!l.trim() || isRuleLike(l))) return false;
+    if ((k === first ? /^❯\s/ : /^(?:❯\s|!)/).test(l) && isBoxRule(lines[k - 1])) { c = k; break; }
   }
-  return false;
+  if (c < 0) return false;
+  // the rule over the composer's row is not another box's lower rule (a picker
+  // under "❯ /x" and its box)
+  for (let k = c - 2; k >= Math.max(0, c - 2 - DRAFT_ROWS); k--) {
+    const l = lines[k] ?? "";
+    if (!l.trim() || isRuleLike(l)) break;
+    if (/^(?:❯\s|!)/.test(l) && !NUMBERED_RE.test(l) && isBoxRule(lines[k - 1])) return false;
+  }
+  if (c === first && !numbered) return true;
+  const strict = c === first;
+  if (strict && lines.slice(first + 1, last + 1).some(isHint)) return false;
+  let b = -1;
+  for (let j = last + 1; j < Math.min(lines.length, last + 1 + DRAFT_ROWS); j++) {
+    const l = lines[j] ?? "";
+    if (!l.trim()) return false;
+    if (isBoxRule(l) || BOX_FOOTER_RE.test(l)) { b = j; break; }
+    if (strict && isHint(l)) return false;
+  }
+  if (b < 0) return false;
+  for (let j = b + 1; j < Math.min(lines.length, b + 5); j++) if (isHint(lines[j]) && !HUD_RE.test(lines[j])) return false;
+  return true;
 }
 // Where a dialog's body ends going upwards: claude's own transcript bullets.
 const TRANSCRIPT_MARK_RE = /^(\s*⎿|[●⏺✻]\s|❯\s(?!\d{1,2}\.\s))/;
@@ -107,7 +145,6 @@ function findOptions(lines) {
     if (!rows.length || rows[0].n !== 1) return null;
     for (let k = 1; k < rows.length; k++) if (rows[k].n !== rows[k - 1].n + 1) return null;
     if (!rows.some((r) => r.selected)) return null;
-    if (inInputBox(lines, rows[0].i)) return null;
     // continuation lines BELOW the last numbered line (… "from this project")
     let end = rows[rows.length - 1].i;
     for (let j = end + 1; j < lines.length; j++) {
@@ -116,7 +153,7 @@ function findOptions(lines) {
       if (l.trim() && indent > numCol) { rows[rows.length - 1].detail.push(l.trim()); end = j; } else break; // deeper than the number: still the option
     }
     const options = rows.map((r) => ({ n: r.n, label: r.label, selected: r.selected, ...(r.detail.length ? { detail: r.detail.join(" ") } : {}), ...(r.sepAbove ? { sepAbove: true } : {}), ...(TEXT_OPTION_RE.test(r.label) ? { text: true } : {}), ...(DISABLED_RE.test(r.label) ? { disabled: true } : {}) }));
-    return { start: rows[0].i, end, options, numbered: true };
+    return { start: rows[0].i, end, options, numbered: true, inBox: listInInputBox(lines, rows[0].i, end, true) };
   }
   // unnumbered: a ❯ line with sibling lines at the same indent as its text
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i--) {
@@ -129,9 +166,6 @@ function findOptions(lines) {
     for (let j = i - 1; j >= 0; j--) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.unshift({ i: j, label: l.trim(), selected: false }); else break; }
     for (let j = i + 1; j < lines.length; j++) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.push({ i: j, label: l.trim(), selected: false }); else break; }
     if (rows.length < 2) return null;
-    // a ❯ row in claude's input box (a draft, its continuation rows aligned) is
-    // no list
-    if (inInputBox(lines, rows[0].i)) return null;
     // a quoted "❯ something" with aligned neighbours is not a dialog: the real
     // list has claude's hint row ("Enter to confirm · Esc to cancel") under it;
     // the first hint-shaped row decides — the composer's mode line is no hint,
@@ -139,9 +173,20 @@ function findOptions(lines) {
     const end = rows[rows.length - 1].i;
     const below = lines.slice(end + 1, end + 5).find((l) => HINT_RE.test(l));
     if (!below || !isHint(below)) return null;
-    return { start: rows[0].i, end, options: rows.map((r, idx) => ({ n: idx + 1, label: r.label, selected: r.selected })), numbered: false };
+    return { start: rows[0].i, end, options: rows.map((r, idx) => ({ n: idx + 1, label: r.label, selected: r.selected })), numbered: false, inBox: listInInputBox(lines, rows[0].i, end, false) };
   }
   return null;
+}
+
+// The bottom option block on the pane — {start, end, numbered, inBox} over row
+// indices of rawLines — or null. inBox is listInInputBox's verdict, the one
+// parseDialog drops a draft by: state-detector reads a selection row with it.
+export function optionBlock(rawLines) {
+  if (!Array.isArray(rawLines) || !rawLines.length) return null;
+  const lines = clipRows(rawLines).map((l) => l.trimEnd());
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  const opt = findOptions(lines);
+  return opt ? { start: opt.start, end: opt.end, numbered: opt.numbered, inBox: opt.inBox } : null;
 }
 
 /**
@@ -158,7 +203,7 @@ export function parseDialog(rawLines) {
   // the answer route must never type into the other one.
   const full = rawLines.slice(0, lines.length).map((l) => String(l ?? "").trimEnd());
   const opt = findOptions(lines);
-  if (!opt) return null;
+  if (!opt || opt.inBox) return null;   // a draft the input box encloses is no dialog
 
   // hints: the few non-empty lines right under the options
   const hints = [];

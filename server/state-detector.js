@@ -7,7 +7,7 @@
  * States: idle, working, done, blocked
  */
 
-import { parseDialog } from "./dialog.js";
+import { parseDialog, optionBlock } from "./dialog.js";
 import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
 import { clipRow, clipRows } from "./pane-rows.js";
@@ -623,9 +623,8 @@ const DIALOG_CHROME_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|
 // Is the parsed dialog the last thing on the pane? Its hint row or an option is
 // the bottom row, or the bottom rows are claude's chrome under it: up to 4 rows
 // under a solid rule (the statusline is the operator's own text), or
-// chrome-shaped rows with no rule. A ❯ or "!" row in that chrome is a composer, and a
-// numbered list whose "1." row sits right under a rule is a draft in the input
-// box, never a dialog.
+// chrome-shaped rows with no rule. A ❯ or "!" row in that chrome is a composer
+// (a draft the input box encloses never reaches here: parseDialog drops it).
 function dialogAtBottom(rawLines, dialog) {
   const isDialogRow = (t) => {
     if (dialog.hints.some((h) => h.trim() === t)) return true;
@@ -646,15 +645,7 @@ function dialogAtBottom(rawLines, dialog) {
     i--; t = up();
   }
   if (!rule && !chrome.every((c) => DIALOG_CHROME_RE.test(c))) return false;
-  if (t === null || !isDialogRow(t)) return false;
-  if (dialog.numbered) {
-    for (let k = i; k >= Math.max(0, i - 40); k--) {
-      if (!/^(?:❯\s+)?1\.\s/.test(rawLines[k].trim())) continue;
-      if (k > 0 && isRuleRow(rawLines[k - 1].trim())) return false;
-      break;
-    }
-  }
-  return true;
+  return t !== null && isDialogRow(t);
 }
 
 export function detectState(rawLines, opts = {}) {
@@ -757,10 +748,12 @@ export function detectState(rawLines, opts = {}) {
 
   // ── Step 4: A question claude is asking ──
   // 4a. Selection prompt (❯ 1. Option text) in the last 5 drawn rows.
-  // A selection row inside the input box (under the composer's ❯ row, above
-  // the footer) is a draft quoting a menu.
-  // One above the prompt row is transcript (the composer is gone while claude asks).
-  const inDraft = (i) => hasPrompt && box.top < promptIdx && i > promptIdx && i < box.chromeFrom;
+  // A selection row in a list the input box encloses is a draft quoting a menu
+  // — dialog.js listInInputBox, the verdict parseDialog drops it by, so the
+  // card and the state agree. One above the prompt row is transcript (the
+  // composer is gone while claude asks).
+  const blk = optionBlock(rawLines);
+  const inDraft = (i) => !!blk && blk.inBox && i >= blk.start && i <= blk.end;
   for (let i = Math.max(0, end - 5); i < end; i++) {
     const line = rawLines[i];
     if (SELECTION_PROMPT_RE.test(line.trim()) && !inDraft(i) && !(hasPrompt && i < promptIdx)) {
@@ -773,8 +766,11 @@ export function detectState(rawLines, opts = {}) {
   // it (the composer is gone while claude asks) — the same words above it are a
   // reply quoting them. Checked before the footer: a permission question over
   // claude's status footer ("· 2 shells · 1 local agent") is the question.
+  // A draft the input box encloses (a menu quoted under the composer's row, the
+  // hint row with it) is the box's text: only the rows under the box are read.
   const liveFrom = (i) => tail.slice(Math.max(0, i + 1 - tailBase));
-  if (WAITING_INPUT_RE.test((hasPrompt ? liveFrom(promptIdx) : tail).join("\n"))) {
+  const draftBox = hasPrompt && !!blk && blk.inBox && blk.start >= promptIdx && blk.end < box.chromeFrom;
+  if (WAITING_INPUT_RE.test((hasPrompt ? liveFrom(draftBox ? box.chromeFrom - 1 : promptIdx) : tail).join("\n"))) {
     return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: parseDialog(rawLines) };
   }
 
@@ -876,7 +872,8 @@ export function detectState(rawLines, opts = {}) {
 // settle's): the same text with every blank and a trailing ellipsis removed,
 // or one a prefix of the other — a narrower pane wraps the prompt row (its
 // first line is the start of the wide one) and cuts the spinner label short.
-// A row gone from this read (null — scrolled off) is no evidence; a row the
+// A row gone from this read (null — scrolled off) is no evidence: it counts as
+// the same row, so the rule holds while the row is off screen; a row the
 // settle did not see (then null, now drawn) is another one.
 function sameRowText(now, then) {
   if (now == null) return true;

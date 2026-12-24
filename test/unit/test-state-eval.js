@@ -494,6 +494,61 @@ for (const file of files) {
   }
 }
 
+// A list is typed into the input box only when the box ENCLOSES it (re-check of
+// f905bda #1-#4): a col-0 ❯/! composer row under a box rule above it, a box rule
+// or claude's footer below it, no dialog hint row under that closure — a rule
+// alone above "1." is a dialog's top border, and a picker drawn under a "❯ /x"
+// row and its lower rule is a dialog. Card and verdict come from one predicate.
+{
+  console.log("\n[input box encloses a draft, dialogs under a rule]");
+  const { parseDialog } = await import("../../server/dialog.js");
+  const R = "─".repeat(60);
+  const fx = (n) => { const a = readFileSync(join(FIXTURES_DIR, `${n}.txt`), "utf-8").split("\n"); while (a.length && !a[a.length - 1].trim()) a.pop(); return a; };
+  const seven = (sel) => Array.from({ length: 7 }, (_, k) => `${k + 1 === sel ? " ❯ " : "   "}${k + 1}. option ${k + 1}`);
+  const cases = [
+    // [lines, want state, want options (null = no card), label]
+    [["● Bash(make)", "  ⎿  Waiting…", R, ...seven(1), "", " Esc to cancel"], "blocked", 7, "#1a top border rule directly above \"1.\", 7 options + Esc to cancel"],
+    [["● Bash(make)", "  ⎿  Waiting…", R, " ❯ 1. Yes", "   2. Yes, and don't ask again for: make", "      build all", "   3. No", "", " Esc to cancel · Tab to amend"], "blocked", 3, "#1a rule above \"1.\", 3 options + amend + a continuation row"],
+    [["● Bash(make)", "  ⎿  Waiting…", R, ...seven(2), "", " Esc to cancel"], "blocked", 7, "#1a rule above \"1.\", ❯ on option 2"],
+    [["● Bash(make)", "  ⎿  Waiting…", R, ...seven(1), " Esc to cancel", R, "  Opus 5 | ctx [####] 40%"], "blocked", 7, "#1a rule above \"1.\", the hint, a rule and the statusline under it"],
+    [[R, "❯ /x", R, ...seven(3), " Enter to select · ↑/↓ to navigate"], "blocked", 7, "#2 a picker right under a \"❯ /x\" composer row and its lower rule"],
+    [["● done", "", R, "❯ /model", R, "  Select model", ...seven(2), "", " Enter to select · Esc to cancel"], "blocked", 7, "#2 a picker under the box's lower rule with a title row"],
+    // item 3: a draft the box encloses is the screen's own verdict, never a
+    // half-read block; a menu whose first row IS the col-0 ❯ row under a rule,
+    // or one under a rule inside the draft, is a dialog's shape (AskUserQuestion
+    // draws "❯ 1." at column 0) — read as the dialog, card included
+    [[R, "❯ which one?", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "#3 a draft: question + menu + a hint row, inside the box"],
+    [[R, "❯ which one?", "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "#3 a draft: question + menu, inside the box"],
+    [[R, "! cat menu", "  ❯ 1. Yes", "    2. No", R, "  ! for bash mode"], null, null, "#3 a \"!\" draft + a menu"],
+    [[R, "❯ explain", ...Array.from({ length: 11 }, (_, k) => `  line ${k + 2}`), "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "#3 a 12-row draft + a menu"],
+    [[R, "❯ 1. Yes", "  2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "#3 first row \"❯ 1. Yes / 2. No / Esc to cancel\" — the dialog's shape, read with its card"],
+    [[R, "❯ look", "  ────────", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "#3 a rule inside the draft above \"❯ 1.\" + a hint — the dialog's shape, read with its card"],
+  ];
+  // every dialog fixture: a rule inserted directly above its first option, a rule
+  // in place of the row above it, and a "❯ /x" composer + its lower rule above it
+  const firstOpt = (L, d) => {
+    for (let i = L.length - 1; i >= 0; i--) if (/^\s*(❯\s+)?1\.\s/.test(L[i])) return i;
+    return L.findIndex((l) => l.replace(/^\s*❯?\s*/, "") === d.options[0].label);
+  };
+  for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options", "blocked-plan-approval"]) {
+    const base = fx(n); const d = parseDialog(base); const f = firstOpt(base, d);
+    cases.push([[...base.slice(0, f), R, ...base.slice(f)], "blocked", d.options.length, `#4 ${n}: a rule directly above the first option`]);
+    cases.push([[...base.slice(0, f - 1), R, ...base.slice(f)], "blocked", d.options.length, `#4 ${n}: a rule in place of the row above the first option`]);
+    cases.push([[...base.slice(0, f), R, "❯ /x", R, ...base.slice(f)], "blocked", d.options.length, `#4 ${n}: a picker under a "❯ /x" row`]);
+  }
+  for (const [lines, want, nopt, label] of cases) {
+    for (const pad of [0, 30]) {
+      const L = [...lines, ...Array(pad).fill("")];
+      const r = detectState(L);
+      const card = parseDialog(L);
+      const gotN = r.dialog ? r.dialog.options.length : null;
+      const agree = want === "blocked" ? gotN === nopt && card?.options.length === nopt : card === null && !r.dialog;
+      if ((r.state ?? null) === want && agree) { console.log(`  ✓ ${label}${pad ? " + 30 blank rows" : ""} → ${r.state ?? "at prompt"}${gotN ? ` (${gotN} options)` : ""}`); passed++; }
+      else { console.log(`  ✗ FAIL: ${label}${pad ? " + 30 blank rows" : ""} → ${r.state} [${r.substatus?.type ?? null}] card ${card ? card.options.length : null} verdict-card ${gotN} (want ${want}, ${nopt})`); failed++; }
+    }
+  }
+}
+
 // apiErrorReason on heads the fixtures do not carry: the retry banner's status codes
 // and rate-limit metadata heads, and the generic / unknown fallbacks. The classifier
 // never decides `blocked` (detection is API_ERROR_LINE_RE / RETRY_ERROR_LINE_RE); it

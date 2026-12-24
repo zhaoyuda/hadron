@@ -122,10 +122,15 @@ npm test
 #                            above it (a labelled top border included) and one below — claude's "!" bash-mode composer row
 #                            counts as the ❯ row there only at column 0 and below any ❯ box whose lower rule is not drawn, or directly under a rule when
 #                            no lower rule is drawn ("! ls" over a quoted list reads at the prompt); a selection row ("❯ 1."
-#                            / "Enter to confirm") in the bottom 5 rows blocks only outside the input box — a draft's rows
-#                            (under the ❯ row, above claude's chrome) and rows above the prompt row are no dialog: a 2+ row
-#                            draft whose last row holds a hint token, or a pasted 3-option menu under the draft's first row
-#                            over status + mode footer rows, reads at the prompt (working under a spinner); footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
+#                            / "Enter to confirm") in the bottom 5 rows blocks unless it is in a list the input box ENCLOSES
+#                            (dialog.js listInInputBox via optionBlock — the verdict parseDialog drops a draft by, so card
+#                            and state agree) or above the prompt row: a 2+ row draft whose last row holds a hint token, or
+#                            a pasted menu (+ a hint row) under the draft's first row closed by the box's lower rule or
+#                            claude's footer, reads at the prompt (working under a spinner); a list under a bare rule
+#                            ("⎿ Waiting…", rule, 7 options, Esc to cancel) or under a "❯ /x" row and the box's lower rule
+#                            is the dialog, blocked with its card (fixture × "rule above the first option" / "picker under
+#                            ❯ /x" matrix); a col-0 "❯ 1." list under a rule with a hint row is AskUserQuestion's shape —
+#                            the dialog, even when it was typed; footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
 #                            done") only below its lower rule, and with the lower rule missing from the first footer-shaped row
 #                            (statusline / mode line / task row) under the prompt row when a rule sits above it (a draft's
 #                            continuation row is never footer); a mode line "(shift+tab to cycle)" under a draft is footer,
@@ -664,9 +669,14 @@ npm test
 #                            `at`) and the keystroke is recent (DIALOG_ANSWER_GRACE_MS 10 s, HADRON_DIALOG_ANSWER_GRACE_MS
 #                            in tests — a dialog claude never took the answer for is answerable again); an unnumbered
 #                            ❯ list without claude's hint row is not a dialog (quoted output), nor are ❯ rows between two box
-#                            rules (a multi-line draft in the composer) or under the ❯ row of claude's input box (inInputBox: a draft
-#                            quoting a numbered menu, a hint token on its last row — ctrl+g, "Enter to confirm" — whatever chrome
-#                            is under the box; draft × hint matrix), and claude's mode line "(shift+tab to cycle)" is
+#                            rules (a multi-line draft in the composer) or a list claude's input box ENCLOSES (listInInputBox: the
+#                            composer's ❯/"!" row at column 0 right under a box rule — no other box's lower rule — reached from
+#                            the list over non-blank, non-rule rows, AND a box rule or claude's footer under the list reached
+#                            over non-blank rows, AND no hint row under that closure; the list headed by the composer row
+#                            itself is the draft when unnumbered (draft × hint matrix), the dialog when numbered with a hint
+#                            row anywhere before the closure; anything less is the dialog — a missed dialog gets a queued
+#                            message pasted into it: a rule alone above "1." or a picker under a "❯ /x" row parses with
+#                            every option), and claude's mode line "(shift+tab to cycle)" is
 #                            never a hint row — it ends an unnumbered sibling run, so a draft over the mode line and the
 #                            task HUD's "↑/↓ to select" row is no select card (draft × footer matrix; every dialog fixture
 #                            with claude's footer appended, with and without a rule, parses as before); a "Needs input" screen the
