@@ -24,6 +24,20 @@
  *   - an open run's cards hang under its row: 14px indent, 2px rail, no card border
  *   - Copy on a code block copies without the trailing newline
  *   - the column stays 860px
+ * Batch 2, what to hide (appended turns):
+ *   - a finished turn folds its work before the final reply into one row
+ *     "Worked for 2m 14s · Ran a command, edited 2 files · +1 −1 · 1 failed";
+ *     a click opens it in place, the hand choice holds across polls, a density
+ *     switch resets it, Verbose folds nothing; an API-error turn, a plan turn
+ *     and a turn with no end recorded stay unfolded; the last one folds once it ends
+ *   - ExitPlanMode is an open plan card (markdown, code header), AskUserQuestion
+ *     an open question card with the answer marked, TodoWrite a checklist; an
+ *     unfinished list is pinned above the composer (one line, a click opens it)
+ *     and goes once every item is done
+ *   - the prompt above the view sticks as a one-line header; a click goes to
+ *     it; Alt+↓ / Alt+↑ jump between prompts
+ *   - a "New" divider above what arrived while the page was hidden, the view
+ *     unmoved; it clears when the reader scrolls to the bottom
  *
  * Run: node test/e2e/m42-chat-polish.js
  */
@@ -223,6 +237,125 @@ try {
   const jc = jb.x + jb.width / 2, vc = vb.x + vb.width / 2;
   r.ok(!overlap(jb, sb) && Math.abs(jc - vc) < 2 && jb.y + jb.height <= vb.y + vb.height, `the pill is centred over the scroll area and clear of the send button (pill ${JSON.stringify(jb)}, send ${JSON.stringify(sb)}, centre Δ ${(jc - vc).toFixed(1)})`);
   await page.screenshot({ path: join(screenshotDir(), "m42-pill.png") });
+
+  // ══ batch 2: what to hide ══
+  await chat.locator(".chat-jump").click();
+  await until(async () => !(await chat.locator(".chat-jump").isVisible()));
+  const sys = (o) => rec({ type: "system", ...o });
+  const f2 = join(ws, "src", "app.js");
+  // Turn A: finished, 2m 14s, a command + two edits (one failed) before the final reply.
+  appendFileSync(transcript,
+    user("请修复登录") +
+    asst("a1", { type: "thinking", thinking: "先看看。" }) +
+    asst("a1", { type: "tool_use", id: "t-a1", name: "Bash", input: { command: "grep -n login src" } }) + result("t-a1", "src/app.js:1") +
+    asst("a2", { type: "tool_use", id: "t-a2", name: "Edit", input: { file_path: f2, old_string: "one", new_string: "uno" } }) + result("t-a2", "ok") +
+    asst("a3", { type: "tool_use", id: "t-a3", name: "Edit", input: { file_path: join(ws, "src", "b.js"), old_string: "zzz", new_string: "y" } }) + result("t-a3", "not found", true) +
+    asst("a4", { type: "text", text: "修好了。" }, { stop_reason: "end_turn" }) +
+    sys({ subtype: "turn_duration", durationMs: 134000 }));
+  const foldA = chat.locator(".chat-turnfold").first();
+  r.ok(await until(async () => (await chat.locator(".chat-turnfold").count()) === 1 && (await chat.locator(".ci-md", { hasText: "修好了" }).isVisible())), `a finished turn folds into one row (${await chat.locator(".chat-turnfold").count()} rows)`);
+  const rowA = (await foldA.textContent()).trim();
+  r.ok(/^✓?✗?Worked for 2m 14s · Ran a command, edited 2 files/.test(rowA) && /\+1 −1/.test(rowA) && /· 1 failed/.test(rowA), `…"Worked for 2m 14s · Ran a command, edited 2 files · +1 −1 · 1 failed" (${rowA})`);
+  r.ok(!(await chat.locator('.ci-group[data-grp="t-a1"]').isVisible()) && !(await chat.locator(".ci-think", { hasText: "Thinking" }).last().isVisible()) && (await chat.locator(".ci-bubble", { hasText: "请修复登录" }).isVisible()) && (await chat.locator(".ci-md", { hasText: "修好了" }).isVisible()), "…the work is hidden, the prompt and the final reply stay");
+  // The row stays where the reader clicked it; opening shows the work below it.
+  const yBefore = (await foldA.boundingBox()).y;
+  await foldA.click();
+  r.ok(await until(async () => chat.locator('.ci-group[data-grp="t-a1"]').isVisible()), "a click opens the turn's work");
+  const yAfter = (await foldA.boundingBox()).y;
+  r.ok(Math.abs(yAfter - yBefore) < 2 || (await scroll.evaluate((s) => s.scrollHeight - s.scrollTop - s.clientHeight < 48)), `…the reader's place holds (row at ${yBefore.toFixed(0)} → ${yAfter.toFixed(0)})`);
+  // Error turn, plan turn and a turn with no end recorded: none folds.
+  appendFileSync(transcript,
+    user("再试一次") +
+    asst("e1", { type: "tool_use", id: "t-e1", name: "Bash", input: { command: "make" } }) + result("t-e1", "ok") +
+    rec({ type: "assistant", isApiErrorMessage: true, message: { id: "e2", role: "assistant", model: "<synthetic>", content: [{ type: "text", text: "API Error: overloaded" }], stop_reason: "end_turn" } }) +
+    sys({ subtype: "turn_duration", durationMs: 5000 }) +
+    user("先出个计划") +
+    asst("p1", { type: "tool_use", id: "t-p1", name: "Read", input: { file_path: f2 } }) + result("t-p1", "one") +
+    asst("p2", { type: "tool_use", id: "t-plan", name: "ExitPlanMode", input: { plan: "## 计划\n\n1. 改 A\n2. 改 B\n\n```sh\nnpm test\n```" } }) + result("t-plan", "User has approved your plan.") +
+    asst("p3", { type: "text", text: "开始改。" }, { stop_reason: "end_turn" }) +
+    sys({ subtype: "turn_duration", durationMs: 4000 }) +
+    user("列个清单") +
+    asst("d1", { type: "tool_use", id: "t-todo", name: "TodoWrite", input: { todos: [{ content: "读代码", status: "completed", activeForm: "读代码中" }, { content: "改代码", status: "in_progress", activeForm: "正在改代码" }, { content: "跑测试", status: "pending", activeForm: "跑测试中" }] } }) + result("t-todo", "Todos have been modified successfully.") +
+    asst("d2", { type: "tool_use", id: "t-ask", name: "AskUserQuestion", input: { questions: [{ question: "用哪个库？", header: "库", multiSelect: false, options: [{ label: "marked", description: "轻" }, { label: "markdown-it", description: "全" }] }] } }) +
+    result("t-ask", 'User has answered your questions: "用哪个库？"="markdown-it". You can now continue with the user\'s answers in mind.') +
+    asst("d3", { type: "text", text: "用 markdown-it。" }));
+  r.ok(await until(async () => chat.locator(".ci-md", { hasText: "用 markdown-it" }).isVisible()), "the later turns arrive");
+  r.ok((await chat.locator('[data-tool="t-e1"]').isVisible()) && (await chat.locator(".chat-turnfold").count()) === 1, "a turn that ended in an API error is not folded");
+  r.ok(await chat.locator('[data-tool="t-p1"]').isVisible(), "a turn with a plan is not folded");
+  r.ok(await chat.locator('[data-tool="t-todo"]').isVisible(), "a turn with no end recorded (still running) is not folded");
+  // Plan card
+  const plan = chat.locator('[data-tool="t-plan"]');
+  r.ok((await plan.evaluate((n) => n.classList.contains("ci-plan") && n.classList.contains("open"))) && (await plan.locator(".ci-plan-body h2").textContent()) === "计划" && (await plan.locator(".ci-plan-body li").count()) === 2 && (await plan.locator(".ci-code .ci-code-copy").count()) === 1 && /Plan\s*approved/.test(await plan.locator(".ci-tool-hd").textContent()), `ExitPlanMode is an open plan card rendered as markdown (${(await plan.locator(".ci-tool-hd").textContent()).trim()})`);
+  // Question card
+  const ask = chat.locator('[data-tool="t-ask"]');
+  const picked = await ask.locator(".ci-q-opts li.picked").allTextContents();
+  r.ok((await ask.evaluate((n) => n.classList.contains("open"))) && (await ask.locator(".ci-q-text").textContent()) === "用哪个库？" && (await ask.locator(".ci-q-opts li").count()) === 2 && picked.length === 1 && /markdown-it/.test(picked[0]) && (await ask.locator(".ci-tool-res").count()) === 0, `AskUserQuestion is an open question card with its options and the answer marked (${JSON.stringify(picked)})`);
+  // Todo card + strip
+  const todo = chat.locator('[data-tool="t-todo"]');
+  r.ok(/Todos\s*1 of 3 done/.test(await todo.locator(".ci-tool-hd").textContent()), `TodoWrite's card header counts what is done (${(await todo.locator(".ci-tool-hd").textContent()).trim()})`);
+  await todo.locator(".ci-tool-hd").click();
+  const lis = await todo.locator(".ci-todo li").evaluateAll((els) => els.map((e) => `${e.className}:${e.textContent}`));
+  r.ok(JSON.stringify(lis) === JSON.stringify(["ci-todo-completed:☑读代码", "ci-todo-in_progress:◐正在改代码", "ci-todo-pending:☐跑测试"]), `…a checklist of pending / in progress / done (${JSON.stringify(lis)})`);
+  const strip = chat.locator(".chat-todos");
+  r.ok(await until(async () => (await strip.isVisible()) && /Todos\s*1 of 3 done\s*◐ 正在改代码/.test(await strip.textContent()) && (await strip.locator(".ci-todo").count()) === 0), `an unfinished list is pinned above the composer, one line (${(await strip.textContent()).trim()})`);
+  const stripBox = await strip.boundingBox(), compBox = await chat.locator(".chat-composer").boundingBox();
+  r.ok(stripBox.y + stripBox.height <= compBox.y + 1, "…above the composer, not over it");
+  await strip.locator(".chat-todos-hd").click();
+  r.ok(await until(async () => (await strip.locator(".ci-todo li").count()) === 3), "…a click shows the whole list");
+  await page.screenshot({ path: join(screenshotDir(), "m42-cards.png") });
+  // The hand-opened fold A holds across polls and a new turn; a density switch resets it.
+  await wait(2500);
+  r.ok(await chat.locator('.ci-group[data-grp="t-a1"]').isVisible(), "the hand-opened turn stays open across polls");
+  await chat.locator('.chat-dens[data-d="verbose"]').click();
+  r.ok(await until(async () => (await chat.locator(".chat-turnfold").count()) === 0 && (await chat.locator('[data-tool="t-a2"]').isVisible())), "Verbose folds no turn");
+  await chat.locator('.chat-dens[data-d="standard"]').click();
+  r.ok(await until(async () => (await chat.locator(".chat-turnfold").count()) === 1 && !(await chat.locator('.ci-group[data-grp="t-a1"]').isVisible())), "a density switch resets the hand choice: back in Standard the turn is folded");
+  // Finishing the list hides the strip; the running turn ends and folds.
+  appendFileSync(transcript,
+    asst("d4", { type: "tool_use", id: "t-todo2", name: "TodoWrite", input: { todos: [{ content: "读代码", status: "completed" }, { content: "改代码", status: "completed" }, { content: "跑测试", status: "completed" }] } }) + result("t-todo2", "ok") +
+    asst("d5", { type: "text", text: "全部完成。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 61000 }));
+  r.ok(await until(async () => !(await strip.isVisible())), "a list with every item done is not pinned");
+  r.ok(await until(async () => (await chat.locator(".chat-turnfold").count()) === 2 && !(await chat.locator('[data-tool="t-todo"]').isVisible()) && /^✓Worked for 1m 1s · Updated the todo list 2 times, asked a question▸$/.test((await chat.locator(".chat-turnfold").last().textContent()).trim())), `once it ends, that turn folds too (${(await chat.locator(".chat-turnfold").last().textContent()).trim()})`);
+
+  // ── sticky prompt + Alt+↑/↓ ──
+  await foldA.click();
+  await until(async () => chat.locator('.ci-group[data-grp="t-a1"]').isVisible());
+  await chat.locator('.ci-group[data-grp="t-a1"]').click();
+  await until(async () => chat.locator('[data-tool="t-a2"]').isVisible());
+  const railGap2 = await page.evaluate(() => { const q = (id) => document.querySelector(`#chat-container [data-tool="${id}"]`).getBoundingClientRect(); return q("t-a2").top - q("t-a1").bottom; });
+  r.ok(Math.abs(railGap2) < 1, `…the rail runs on after a message that starts with Thinking (gap ${railGap2})`);
+  const promptA = chat.locator(".ci-user", { hasText: "请修复登录" });
+  await scroll.hover();
+  await page.mouse.wheel(0, -50);
+  await wait(600); // the wheel's smooth scroll ends before the jump below
+  await scroll.evaluate((s, sel) => { const p = [...s.querySelectorAll(".ci-user")].find((n) => n.textContent.includes(sel)); s.scrollTop += p.getBoundingClientRect().bottom - s.getBoundingClientRect().top + 10; }, "请修复登录");
+  const sticky = chat.locator(".chat-sticky");
+  r.ok(await until(async () => (await sticky.isVisible()) && (await sticky.textContent()) === "请修复登录"), `the prompt above the view sticks at the top while its reply is read (${await sticky.textContent().catch(() => "")})`);
+  const stBox = await sticky.boundingBox(), scBox = await scroll.boundingBox();
+  r.ok(Math.abs(stBox.y - scBox.y) < 2 && stBox.height < 40 && (await sticky.locator(".chat-sticky-txt").evaluate((e) => getComputedStyle(e).whiteSpace)) === "nowrap", `…one line at the top of the scroll area (${JSON.stringify(stBox)})`);
+  await page.screenshot({ path: join(screenshotDir(), "m42-sticky.png") });
+  await sticky.click();
+  r.ok(await until(async () => { const pb = await promptA.boundingBox(); return pb && Math.abs(pb.y - scBox.y - 8) < 3; }), "a click scrolls to the prompt");
+  const topPrompt = () => scroll.evaluate((s) => { const t = s.getBoundingClientRect().top; const ps = [...s.querySelectorAll(".chat-list > .ci-user:not(.ci-env)")].filter((n) => n.offsetParent); let best = null; for (const p of ps) { const d = Math.abs(p.getBoundingClientRect().top - t - 8); if (!best || d < best.d) best = { d, txt: (p.querySelector(".ci-bubble") || p).textContent.slice(0, 10) }; } return best && best.d < 3 ? best.txt : null; });
+  await chat.locator(".chat-input").focus();
+  await page.keyboard.press("Alt+ArrowDown");
+  r.ok(await until(async () => (await topPrompt()) === "再试一次"), `Alt+↓ jumps to the next prompt (${await topPrompt()})`);
+  await page.keyboard.press("Alt+ArrowUp");
+  r.ok(await until(async () => (await topPrompt()) === "请修复登录"), `Alt+↑ jumps back (${await topPrompt()})`);
+
+  // ── New divider ──
+  const sTop = await scroll.evaluate((s) => s.scrollTop);
+  await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, get: () => true }));
+  appendFileSync(transcript, user("离开时的问题") + asst("n1", { type: "text", text: "离开时的回答。" }, { stop_reason: "end_turn" }));
+  r.ok(await until(async () => (await chat.locator(".chat-new").count()) === 1), "an item that arrived while the chat was not looked at gets a \"New\" divider");
+  const nextOf = await chat.locator(".chat-new").evaluate((d) => d.nextElementSibling && (d.nextElementSibling.querySelector(".ci-bubble") || d.nextElementSibling).textContent);
+  r.ok(nextOf === "离开时的问题" && (await chat.locator(".chat-new").textContent()) === "New", `…right above the first such item (${nextOf})`);
+  r.ok(Math.abs((await scroll.evaluate((s) => s.scrollTop)) - sTop) < 2, "…and the view did not move");
+  await page.evaluate(() => { delete document.hidden; });
+  await scroll.hover();
+  await page.mouse.wheel(0, 100000);
+  r.ok(await until(async () => (await chat.locator(".chat-new").count()) === 0), "the divider clears once the reader reaches the bottom");
+  await page.screenshot({ path: join(screenshotDir(), "m42-folded.png") });
   r.ok(pageErrors.length === 0, `no page errors (${pageErrors.join(" | ")})`);
 } catch (e) {
   r.fail(`threw: ${e.stack || e}`);

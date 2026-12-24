@@ -1040,7 +1040,7 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            recoveredFrom beside the untouched original)
 #   + test/e2e/m32-chat-view.js (chat view — client/chat.js over GET /api/sessions/:id/conversation (server/conversation.js,
 #                            test-conversation.js): "💬 Chat" in the file panel opens a Chat tab beside Primary (the last-reply strip above the work area is the terminal's summary — not drawn over the chat tab, back on Primary): the prompt as a
-#                            bubble (Chinese verbatim), the reply's markdown rendered, a code block with a sticky header (language +
+#                            bubble (Chinese verbatim), the finished turn folded into a "Worked for 45s" row (M42) that a click opens, the reply's markdown rendered, a code block with a sticky header (language +
 #                            Copy), Thinking one collapsed line, tool cards one line (name + path relative to the cwd, ✓/✗ from the
 #                            result; Edit expands to a −/+ diff of old/new with the error text; a Read + Edit run sits behind one summary row
 #                            "Read a file, edited a file · +1 −1 · 1 failed" until clicked — M35; the density switch: Verbose opens all), the
@@ -1170,7 +1170,9 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            so one unbroken CJK paragraph folds too) clamped with "Show all · N lines, X chars" / "Show less";
 #                            command output of ≤ 2 lines and ≤ 300 chars inline, longer a collapsed line "… +N lines" over its last 3 lines. Compact hides Thinking; Verbose
 #                            opens every card, Thinking, agent message, prompt and output with no run rows; a hand choice (m.open / m.shut)
-#                            holds through every poll and a density switch resets them all; the "files changed" card at a finished
+#                            holds through every poll and a density switch resets them all; under Compact a finished turn's work —
+#                            interim replies included — is behind its "Worked for …" row (CHAT_RULES.turnFold, M42), the final reply stays;
+#                            the "files changed" card at a finished
 #                            turn's end (the server's turn `files`; CHAT_RULES.turnFiles clamps it to 8 rows at every density):
 #                            "Files changed · 11", rows status + path relative to the cwd + "+N −M", a failed Edit not listed, 8 rows
 #                            then "and 3 more" that expands to "Show less" and folds back — a hand action (m.handAt: the tail-follow
@@ -1217,7 +1219,22 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            the command, never repeated in the card; an open run's cards hang under it (14px, 2px rail, no card
 #                            border, the rail unbroken across messages); the hover time clear of every caret; ANSI-free output;
 #                            "… +7 lines" over rows 8-10; code Copy without the trailing newline; the "↓ N new" pill centred on the
-#                            scroll area, clear of the send button; column 860px)
+#                            scroll area, clear of the send button; column 860px.
+#                            What to hide: a finished turn (ended — a turn record or an end_turn reply — or followed by another
+#                            prompt) whose last reply comes after tool calls folds under Standard and Compact (CHAT_RULES.turnFold,
+#                            chatTurns / chatTurnFold) into one .chat-turnfold row "Worked for 2m 14s · Ran a command, edited 2 files ·
+#                            +1 −1 · 1 failed" (duration from turn_duration, else prompt → final reply; counts and +/− as chatGroup)
+#                            in front of the turn's work, the final reply under it; a click opens it in place with the reader's place
+#                            kept, the hand choice holds across polls, a density switch resets it, Verbose draws no rows; a turn
+#                            with an API error, a plan (ExitPlanMode), a compaction or a system error, and the running turn, never
+#                            fold; TodoWrite is a "Todos · k of n done" checklist card (☐ / ◐ activeForm / ☑) and, while any item is
+#                            unfinished, a one-line .chat-todos strip above the composer (click → the list), gone once all are done;
+#                            ExitPlanMode is an open "Plan · approved" card whose plan is mdRender'd markdown (code block + Copy);
+#                            AskUserQuestion an open question card with the picked option marked; both end a tool run; a "New"
+#                            divider above the first item that arrived while the page was hidden, scroll unchanged, cleared once
+#                            the reader reaches the bottom; a sticky one-line header names the prompt above the view, a click puts
+#                            it 8px under the top, Alt+↑ / Alt+↓ (focus in the chat or an empty composer) jump between prompts;
+#                            the rail runs on after a message that starts with Thinking)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

@@ -117,6 +117,12 @@ try {
   r.ok(await chat.evaluate((el) => el.classList.contains("active")) && (await page.locator(".wh-tab.active").textContent()).includes("Chat"), "…the Chat tab is active in the work header");
   r.ok(await until(async () => await page.locator("#last-reply").isHidden()), "…and the last-reply strip is not drawn over it (the chat shows that reply itself)");
   r.ok((await chat.locator(".ci-user .ci-bubble").textContent()).includes("帮我看看 src/app.js"), "the prompt is a bubble with the Chinese text verbatim");
+  // A finished turn with tool calls folds into one "Worked for …" row under
+  // Standard (CHAT_RULES.turnFold, M42); open it to read the turn's work.
+  const turnRow = chat.locator(".chat-turnfold");
+  r.ok((await turnRow.count()) === 1 && /^✗?Worked for 45s/.test((await turnRow.textContent()).trim()), `the finished turn folds into one row (${(await turnRow.textContent()).trim()})`);
+  await turnRow.click();
+  r.ok(await until(async () => turnRow.evaluate((el) => el.classList.contains("open"))), "…a click opens it");
   const m1 = chat.locator(".ci-assistant").first();
   r.ok((await m1.locator(".ci-md h2").textContent()) === "看一下文件" && (await m1.locator(".ci-md li").count()) === 2, "the reply's markdown is rendered (h2 + list)");
   r.ok((await m1.locator(".ci-code .ci-code-lang").textContent()) === "js" && (await m1.locator(".ci-code .ci-code-copy").textContent()) === "Copy", "the code block has a header naming the language + Copy");
@@ -170,6 +176,8 @@ try {
   r.ok(await until(async () => (await chat.locator(".ci-tool.open").count()) === 2 && (await chat.locator(".ci-group").count()) === 0), "Verbose opens every tool card, no summary row");
   await chat.locator('.chat-dens[data-d="standard"]').click();
   r.ok(await until(async () => (await chat.locator(".ci-tool.open").count()) === 0 && (await chat.locator(".ci-group").count()) === 1 && !(await chat.locator(".ci-group").evaluate((el) => el.classList.contains("open")))), "…Standard closes them all and folds the run again, the hand-opened ones included");
+  r.ok(await until(async () => !(await turnRow.evaluate((el) => el.classList.contains("open")))), "…and folds the finished turn again");
+  await turnRow.click();
 
   // ── generation: a shorter file replaces the transcript ──
   writeFileSync(transcript, user("从头来") + asst("m9", { type: "text", text: "新的开始。" }, { stop_reason: "end_turn" }));

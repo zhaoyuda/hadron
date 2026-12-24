@@ -70,6 +70,7 @@ const CHAT_RULES = {
   output:       { compact: "line",   standard: "line",  verbose: "open" }, // slash-command output over CHAT_INLINE_OUTPUT
   turnFiles:    { compact: "clamp",  standard: "clamp", verbose: "clamp" }, // a "files changed" card's rows past CHAT_TURN_FILES_SHOWN
   turnSubagents: { compact: "hidden", standard: "line", verbose: "line" }, // a finished turn whose only changes went through subagents
+  turnFold:     { compact: "fold",   standard: "fold",  verbose: "open" }, // a finished turn's work before its final reply
 };
 const CHAT_TURN_FILES_SHOWN = 8;     // rows of a files card drawn before "and N more"
 const CHAT_CLAMP_LINES = 12;         // a prompt taller than this many drawn lines folds
@@ -96,6 +97,8 @@ function chatFreshModel(sessionId) {
     firstOrd: null, earlier: false, headCut: false, evicted: 0, skipped: 0, orphanResults: 0, readable: true, complete: true, offline: false, reason: null, open: new Set(), shut: new Set(), paused: false, unseen: 0,
     anchor: null, // {id, offset}: the item at the top of the view and its offset from it, while paused
     rebuild: null, // during a same-conversation cache rebuild: { anchor, lastOrd } to restore once the tail is back
+    newOrd: null, // ord of the first item that arrived while the chat was not looked at: the "New" divider sits above it
+    todoOpen: false, turnWorking: false,
   };
 }
 const chatTeardown = new WeakMap(); // container → fn run when the view is left (flushes the draft)
@@ -127,10 +130,12 @@ function renderChatView(el, s) {
     <div class="chat-hdr"><span class="chat-title"></span><span class="chat-note"></span><span class="chat-density" role="group" aria-label="How much of the work to show">${CHAT_DENSITIES.map((d) => `<span class="chat-dens${d === chatDensity ? " on" : ""}" data-d="${d}" role="button" tabindex="0" title="${esc(CHAT_DENSITY_TITLE[d])}">${CHAT_DENSITY_LABEL[d]}</span>`).join("")}</span></div>
     <div class="chat-banner" hidden></div>
     <div class="chat-scroll"><div class="chat-earlier" hidden></div><div class="chat-list"></div><div class="chat-live" hidden></div></div>
+    <div class="chat-sticky" role="button" tabindex="0" hidden><span class="chat-sticky-txt"></span></div>
     <div class="chat-jump" hidden>↓</div>
     <div class="chat-notice" hidden></div>
     <div class="chat-outbox" hidden></div>
     <div class="chat-dialog" hidden></div>
+    <div class="chat-todos" hidden></div>
     <div class="chat-composer"><button class="chat-attach" title="Attach images (or paste / drop them here)">📎</button><input class="chat-attach-in" type="file" accept="image/*" multiple hidden><textarea class="chat-input" rows="1" placeholder="Message claude — ↵ to send, ⇧↵ for a new line"></textarea><div class="chat-btns"><button class="chat-stop" title="Stop claude's turn (Esc in the pane)" hidden>■</button><button class="chat-send" title="Send (Enter)">↑</button></div><div class="chat-bar"><button class="chat-pick chat-pick-model" type="button"></button><button class="chat-pick chat-pick-effort" type="button"></button><span class="chat-perm"></span><span class="chat-bar-gap"></span><span class="chat-ring" hidden></span><div class="chat-menu" hidden></div></div><div class="chat-draft-st"></div></div>
   </div>`;
   const scroll = el.querySelector(".chat-scroll"), list = el.querySelector(".chat-list"), jump = el.querySelector(".chat-jump"), live = el.querySelector(".chat-live");
@@ -145,7 +150,7 @@ function renderChatView(el, s) {
   // search over the list, items are stacked in ord order) and its offset.
   const takeAnchor = () => {
     if (!scroll.clientHeight) return; // hidden (another tab): every rect is 0, the place would be lost
-    const kids = [...list.children].filter((c) => !c.hidden && c.dataset.id !== undefined && !c.classList.contains("ci-folded")), top = scroll.getBoundingClientRect().top;
+    const kids = [...list.children].filter((c) => !c.hidden && c.dataset.id !== undefined && !c.classList.contains("ci-folded") && !c.classList.contains("ci-tfolded")), top = scroll.getBoundingClientRect().top;
     if (!kids.length) { m.anchor = null; return; }
     let lo = 0, hi = kids.length - 1;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (kids[mid].getBoundingClientRect().bottom <= top) lo = mid + 1; else hi = mid; }
@@ -158,7 +163,7 @@ function renderChatView(el, s) {
     let el = list.querySelector(`[data-id="${CSS.escape(m.anchor.id)}"]`);
     if (!el) return false;
     const anchored = el;
-    while (el && (el.hidden || el.classList.contains("ci-folded"))) el = el.previousElementSibling; // folded since: its fold row
+    while (el && (el.hidden || el.classList.contains("ci-folded") || el.classList.contains("ci-tfolded"))) el = el.previousElementSibling; // folded since: its fold row
     if (!el) return false;
     // A stand-in goes to the top of the view: the anchored item's offset was into a box that is gone.
     const offset = el === anchored ? m.anchor.offset : 0;
@@ -189,12 +194,16 @@ function renderChatView(el, s) {
   const onPointerUp = () => { if (pointerDown) { pointerDown = false; userInput(); requestAnimationFrame(() => { if (!m.paused && !m.rebuild && !byHand() && scroll.clientHeight && !atBottom()) toBottom(); }); } };
   const onBlur = () => { pointerDown = false; }; // a drag released outside the window
   // Keyboard scrolling targets the body (the list is not focusable), not the composer.
-  const onKey = (e) => { if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown| )$/.test(e.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && !e.target.isContentEditable) userInput(); };
+  const onKey = (e) => {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && promptKey(e)) return;
+    if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown| )$/.test(e.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && !e.target.isContentEditable) userInput();
+  };
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("pointercancel", onPointerUp);
   window.addEventListener("blur", onBlur);
   window.addEventListener("keydown", onKey, true);
   scroll.addEventListener("scroll", () => {
+    schedSticky();
     if (programmatic !== null && Math.abs(scroll.scrollTop - programmatic) < 2) { programmatic = null; return; }
     programmatic = null;
     if (!byReader()) {
@@ -204,6 +213,7 @@ function renderChatView(el, s) {
       return;
     }
     const paused = !atBottom();
+    if (!paused && m.newOrd != null) clearNew(); // the reader reached the latest
     if (paused) takeAnchor(); else m.anchor = null;
     if (paused === m.paused) return;
     m.paused = paused;
@@ -233,7 +243,80 @@ function renderChatView(el, s) {
   const byHand = () => pointerDown || Date.now() - (m.handAt || 0) < 1000;
   const stick = new ResizeObserver(() => { if (!jump.hidden) placeJump(); if (!m.paused && !m.rebuild && !byHand() && scroll.clientHeight && !atBottom()) toBottom(); });
   stick.observe(list); stick.observe(scroll); if (live) stick.observe(live);
-  jump.addEventListener("click", follow);
+  jump.addEventListener("click", () => { clearNew(); follow(); });
+  // ── "New" divider: above the first item that arrived while this chat was
+  // not being looked at (another tab or agent, the page hidden). Set only
+  // where items land, cleared when the reader scrolls to the latest, clicks
+  // the pill or leaves; neither ever moves the view (a scrolled-up reader is
+  // put back on their anchor, a following one stays on the tail).
+  const viewed = () => el.isConnected && scroll.clientHeight > 0 && !document.hidden;
+  let awayCatchUp = m.items.size > 0; // back to a picture already held: the first refresh brings what came meanwhile
+  const drawNew = () => {
+    let div = list.querySelector(":scope > .chat-new");
+    const at = m.newOrd == null ? null : [...list.children].find((c) => c.dataset.ord !== undefined && Number(c.dataset.ord) >= m.newOrd);
+    if (!at) { if (div) div.remove(); return; }
+    if (!div) { div = document.createElement("div"); div.className = "chat-new"; div.setAttribute("role", "separator"); div.innerHTML = `<span>New</span>`; }
+    let before = at;
+    while (before.previousElementSibling && before.previousElementSibling !== div && before.previousElementSibling.classList.contains("chat-turnfold")) before = before.previousElementSibling;
+    if (div.nextElementSibling !== before) list.insertBefore(div, before);
+  };
+  const clearNew = () => { if (m.newOrd == null) return; m.newOrd = null; drawNew(); };
+  // ── Sticky prompt: the current exchange's prompt as a one-line header at the
+  // top of the scroll area while its reply is read (the prompt itself above
+  // the view, the next prompt not reached yet). A click goes to the prompt;
+  // Alt+↑ / Alt+↓ jump between prompts.
+  const sticky = el.querySelector(".chat-sticky"), stickyTxt = sticky.firstElementChild;
+  const prompts = () => [...list.querySelectorAll(":scope > .ci-user:not(.ci-env)")].filter((n) => !n.hidden && !n.classList.contains("ci-folded") && !n.classList.contains("ci-tfolded"));
+  const drawSticky = () => {
+    if (!scroll.clientHeight) return;
+    const top = scroll.getBoundingClientRect().top, ps = prompts();
+    let lo = 0, hi = ps.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (ps[mid].getBoundingClientRect().bottom <= top) lo = mid + 1; else hi = mid; }
+    const p = lo > 0 ? ps[lo - 1] : null, next = ps[lo];
+    if (!p || (next && next.getBoundingClientRect().top <= top + sticky.offsetHeight)) { sticky.hidden = true; return; }
+    if (sticky.dataset.id !== p.dataset.id) {
+      const it = m.items.get(p.dataset.id), agent = chatAgentMessage(it && it.text);
+      const txt = (agent ? `✉ ${agent.from} · ${agent.body}` : (it && it.text) || "").replace(/\s+/g, " ").trim().slice(0, 400);
+      stickyTxt.textContent = txt; sticky.title = "Go to this prompt"; sticky.dataset.id = p.dataset.id;
+    }
+    sticky.style.top = `${scroll.offsetTop}px`;
+    sticky.hidden = false;
+  };
+  let stickyRaf = 0;
+  const schedSticky = () => { if (!stickyRaf) stickyRaf = requestAnimationFrame(() => { stickyRaf = 0; drawSticky(); }); };
+  // A jump to a prompt is the reader's own scroll: it pauses the follow like a wheel would.
+  const goToPrompt = (node) => { if (!node) return; userInput(); scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 8; };
+  const promptKey = (e) => {
+    const t = e.target;
+    if (!el.isConnected || !scroll.clientHeight || !(t === document.body || t === document.documentElement || el.contains(t))) return false;
+    if ((t.tagName === "TEXTAREA" && t.value) || /^(INPUT|SELECT)$/.test(t.tagName) || t.isContentEditable) return false;
+    const top = scroll.getBoundingClientRect().top + 9, ps = prompts();
+    const node = e.key === "ArrowUp" ? ps.filter((n) => n.getBoundingClientRect().top < top - 4).pop() : ps.find((n) => n.getBoundingClientRect().top > top + 4);
+    e.preventDefault();
+    goToPrompt(node);
+    return true;
+  };
+  sticky.addEventListener("click", () => goToPrompt(list.querySelector(`[data-id="${CSS.escape(sticky.dataset.id || "")}"]`)));
+  sticky.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); sticky.click(); } });
+  // ── Todos strip: the latest TodoWrite list, pinned above the composer while
+  // any item is unfinished; one line until opened (m.todoOpen).
+  const todosEl = el.querySelector(".chat-todos");
+  const drawTodos = () => {
+    let latest = null;
+    for (const it of m.items.values()) if (it.kind === "assistant" && (!latest || it.ord >= latest.ord)) for (const b of it.blocks) if (b.type === "tool_use" && b.name === "TodoWrite") latest = { ord: it.ord, b };
+    const todos = latest ? chatTodos(latest.b.input) : [];
+    if (!todos.some((t) => t.status !== "completed")) { todosEl.hidden = true; todosEl.dataset.sig = ""; return; }
+    const sig = JSON.stringify([todos.map((t) => [t.status, t.content, t.activeForm]), !!m.todoOpen]);
+    if (!todosEl.hidden && todosEl.dataset.sig === sig) return;
+    todosEl.dataset.sig = sig;
+    const done = todos.filter((t) => t.status === "completed").length, cur = todos.find((t) => t.status === "in_progress");
+    todosEl.classList.toggle("open", !!m.todoOpen);
+    todosEl.innerHTML = `<div class="chat-todos-hd" role="button" tabindex="0" title="${m.todoOpen ? "Hide the list" : "Show the whole list"}"><span class="ci-tool-caret">▸</span><span class="chat-todos-name">Todos</span><span class="ci-dim">${done} of ${todos.length} done</span>${cur ? `<span class="chat-todos-cur">◐ ${esc(cur.activeForm || cur.content)}</span>` : ""}</div>${m.todoOpen ? chatTodoListHtml(todos) : ""}`;
+    const hd = todosEl.firstElementChild, toggle = () => { m.todoOpen = !m.todoOpen; drawTodos(); };
+    hd.addEventListener("click", toggle);
+    hd.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+    todosEl.hidden = false;
+  };
   const pickDensity = (d) => {
     if (!CHAT_DENSITIES.includes(d) || d === chatDensity) return;
     chatDensity = d; if (typeof saveUIState === "function") saveUIState();
@@ -247,6 +330,7 @@ function renderChatView(el, s) {
     // Every height changed at once: a following reader stays on the tail, a
     // scrolled-up one on the item they were reading.
     if (!m.paused) toBottom(); else restoreAnchor();
+    drawNew(); schedSticky();
   };
   el.querySelectorAll(".chat-dens").forEach((b) => {
     b.addEventListener("click", () => pickDensity(b.dataset.d));
@@ -370,7 +454,9 @@ function renderChatView(el, s) {
     // only items already held, or inside the window, are taken.
     const firstHeld = fromCursor ? chatFirstOrd(m) : null;
     const incoming = (data.items || []).filter((it) => firstHeld === null || it.ord >= firstHeld || m.items.has(it.id));
-    const { added, grew, first } = chatApplyItems(m, list, incoming);
+    const { added, grew, first, firstAdded } = chatApplyItems(m, list, incoming);
+    if (firstAdded && m.newOrd == null && (awayCatchUp || !viewed())) m.newOrd = Number(firstAdded.dataset.ord);
+    if (first || firstAdded) drawNew();
     if (m.rebuild) return true; // placed, not scrolled: finishRebuild decides
     if (m.paused) { if (added + grew) { m.unseen += added + grew; drawJump(); } if (first) restoreAnchor(); return true; }
     if (!first) return true; // an unchanged tick never moves the view
@@ -442,7 +528,15 @@ function renderChatView(el, s) {
     if (!el.isConnected) return;
     if (m.rebuild && !m.offline && after === null) { try { await finishRebuild(); } catch {} }
     if (!el.isConnected) return;
-    drawHeader(); drawLive(); drawEmpty();
+    drawHeader(); drawLive(); drawEmpty(); drawTodos();
+    awayCatchUp = false;
+    // The running turn folds once the pane stops working.
+    const sessNow = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
+    if (m.items.size && !!(sessNow && sessNow.state === "working") !== !!m.turnWorking) {
+      chatTurnFold(m, list); drawNew();
+      if (m.paused) restoreAnchor(); else if (!m.rebuild && scroll.clientHeight && !atBottom()) toBottom();
+    }
+    schedSticky();
     // Prompts placed while the tab was hidden are measured once it is laid out.
     if (scroll.clientHeight && list.querySelector(".ci-bubble[data-unmeasured]")) { chatMeasureClamps(list); if (m.paused) restoreAnchor(); }
     if (loadT0 !== null) { const ms = performance.now() - loadT0; loadT0 = null; if (m.items.size && !m.offline && typeof perfRecord === "function") perfRecord("chatload", ms, { items: m.items.size }); } // the first refresh only: an empty conversation filled later is no load time
@@ -451,12 +545,12 @@ function renderChatView(el, s) {
   };
   const composer = chatComposer(el, m, sessionId, { list });
   const dialogCard = chatDialogCard(el, sessionId);
-  chatTeardown.set(el, () => { stick.disconnect(); window.removeEventListener("pointerup", onPointerUp); window.removeEventListener("pointercancel", onPointerUp); window.removeEventListener("blur", onBlur); window.removeEventListener("keydown", onKey, true); composer.flush(); composer.dispose(); if (chatActiveComposer === composer) chatActiveComposer = null; });
+  chatTeardown.set(el, () => { m.newOrd = null; if (stickyRaf) cancelAnimationFrame(stickyRaf); stick.disconnect(); window.removeEventListener("pointerup", onPointerUp); window.removeEventListener("pointercancel", onPointerUp); window.removeEventListener("blur", onBlur); window.removeEventListener("keydown", onKey, true); composer.flush(); composer.dispose(); if (chatActiveComposer === composer) chatActiveComposer = null; });
   // Draw what the model already holds (back from another tab) before the first
   // poll — at the reader's place when they had scrolled up, with the pill.
   if (m.items.size) {
     chatApplyItems(m, list, [...m.items.values()]);
-    drawHeader(); drawLive();
+    drawHeader(); drawLive(); drawTodos();
     if (m.paused && restoreAnchor()) drawJump(); else follow();
   }
   try { dialogCard.tick(); } catch {}
@@ -517,7 +611,7 @@ function chatHiddenCopies(m, items) {
 }
 function chatApplyItems(m, list, items) {
   typeof perfMark === "function" && perfMark("chat items");
-  let added = 0, grew = 0, first = null, changed = false;
+  let added = 0, grew = 0, first = null, firstAdded = null, changed = false;
   const sorted = items.concat(chatHiddenCopies(m, items)).sort((a, b) => a.ord - b.ord);
   for (let it of sorted) {
     const prev = m.items.get(it.id);
@@ -535,13 +629,13 @@ function chatApplyItems(m, list, items) {
       continue;
     }
     const node = chatItemEl(m, it);
-    if (!chatHidden(it)) { added++; if (!first) first = node; }
+    if (!chatHidden(it)) { added++; if (!first) first = node; if (!firstAdded) firstAdded = node; }
     let before = null;
     for (const c of list.children) { if (c.dataset.ord !== undefined && Number(c.dataset.ord) > it.ord) { before = c; break; } }
     list.insertBefore(node, before);
   }
-  if (changed) { chatFold(m, list); chatGroup(m, list); chatMeasureClamps(list); } // an unchanged tick leaves the fold rows alone (a click mid-press lands)
-  return { added, grew, first };
+  if (changed) { chatFold(m, list); chatGroup(m, list); chatTurnFold(m, list); chatMeasureClamps(list); } // an unchanged tick leaves the fold rows alone (a click mid-press lands)
+  return { added, grew, first, firstAdded };
 }
 // A turn shorter than this draws no duration line (noise on every reply).
 const CHAT_TURN_SHOWN_MS = 30000;
@@ -656,7 +750,10 @@ const CHAT_TOOL_KIND = {
   Bash: "cmd", BashOutput: "cmd", KillShell: "cmd", Read: "read", NotebookRead: "read",
   Grep: "search", Glob: "search", LS: "search", WebSearch: "web", WebFetch: "web",
   Edit: "edit", MultiEdit: "edit", Write: "edit", NotebookEdit: "edit", Delete: "edit", Agent: "agent", Task: "agent",
+  TodoWrite: "todo", AskUserQuestion: "ask",
 };
+// Calls drawn as a card of their own, never inside a run: the plan and the question.
+const CHAT_TOOL_ALONE = new Set(["ExitPlanMode", "AskUserQuestion"]);
 const CHAT_KIND_WORDS = {
   cmd: (n) => `ran ${n === 1 ? "a command" : `${n} commands`}`,
   read: (n) => `read ${n === 1 ? "a file" : `${n} files`}`,
@@ -664,6 +761,8 @@ const CHAT_KIND_WORDS = {
   web: (n) => `fetched ${n === 1 ? "a page" : `${n} pages`}`,
   edit: (n) => `edited ${n === 1 ? "a file" : `${n} files`}`,
   agent: (n) => `ran ${n === 1 ? "a subagent" : `${n} subagents`}`,
+  todo: (n) => `updated the todo list${n === 1 ? "" : ` ${n} times`}`,
+  ask: (n) => `asked ${n === 1 ? "a question" : `${n} questions`}`,
   other: (n) => `used ${n === 1 ? "a tool" : `${n} tools`}`,
 };
 // Line counts come from client/tool-lines.js (shared with the server's
@@ -683,7 +782,7 @@ function chatGroupSummary(tools, sess) {
     if (b.result && b.result.isError) failed++;
   }
   if (edited.size) counts.set("edit", edited.size);
-  const order = ["cmd", "read", "search", "web", "edit", "agent", "other"];
+  const order = ["cmd", "read", "search", "web", "edit", "agent", "todo", "ask", "other"];
   const words = order.filter((k) => counts.has(k)).map((k) => CHAT_KIND_WORDS[k](counts.get(k))).join(", ");
   // Calls finish out of order (parallel tool use): the run is pending while
   // ANY member has no result; "now" names the latest such call.
@@ -720,6 +819,7 @@ function chatGroup(m, list) {
         if (b.type === "text") { if ((b.text || "").trim()) end(); return; }
         if (b.type === "thinking") { if (run && node) run.members.push(node); return; }
         if (b.type !== "tool_use" || !node) return;
+        if (CHAT_TOOL_ALONE.has(b.name)) { end(); return; } // a plan / a question is a card of its own
         if (!run) run = { tools: [], members: [], items: new Set() };
         run.tools.push(b); run.members.push(node); run.items.add(div);
       });
@@ -777,6 +877,103 @@ function chatGroup(m, list) {
   for (const n of list.querySelectorAll(".ci-grpkid")) if (!kids.has(n)) n.classList.remove("ci-grpkid");
   for (const n of kids) n.classList.add("ci-grpkid");
 }
+// Turn fold (CHAT_RULES.turnFold = "fold"): a finished human turn folds
+// everything between its prompt and the final reply's last text block — the
+// work — into one row "Worked for 2m 14s · Ran 5 commands, edited 3 files ·
+// +40 −12 · 1 failed"; the prompt and the final reply stay. Never folded: the
+// running turn (no end recorded, or the last turn while the pane works with no
+// turn record yet), a turn with an API error or an error line in it, a plan
+// (ExitPlanMode), a compaction, and a turn whose work held no tool call.
+// Keyed by the prompt's id (m.open / m.shut "turn:<id>"), so the hand choice
+// holds across polls and a density switch resets it.
+function chatTurnStarts(it) {
+  if (it.kind === "command") return true;
+  return it.kind === "user" && !(!it.images && chatEnvelope(it.text));
+}
+function chatTurns(m, nodes, working) {
+  const sorted = [...m.items.values()].filter((it) => nodes.has(it.id)).sort((a, b) => a.ord - b.ord);
+  const turns = []; let t = null;
+  for (const it of sorted) {
+    if (chatTurnStarts(it)) { if (t) turns.push(t); t = { prompt: it, items: [], ended: false, record: null }; continue; }
+    if (it.kind === "notice" && !it.dup) { if (t) turns.push(t); t = null; continue; } // a background update: chatFold's segment
+    if (!t) continue;
+    t.items.push(it);
+    if (it.kind === "turn") { t.ended = true; t.record = it; }
+    else if (it.kind === "assistant" && it.stopReason === "end_turn") t.ended = true;
+  }
+  if (t) turns.push(t);
+  const out = [];
+  turns.forEach((t, k) => {
+    const last = k === turns.length - 1;
+    const keep = t.items.some((it) => it.kind === "summary" || it.kind === "compact" || (it.kind === "system" && it.level === "error")
+      || (it.kind === "assistant" && (it.error || it.blocks.some((b) => b.type === "tool_use" && b.name === "ExitPlanMode"))));
+    if (keep) return;
+    const asst = t.items.filter((it) => it.kind === "assistant");
+    const tail = asst.length ? asst[asst.length - 1].blocks.filter((b) => b.type === "tool_use" || (b.type === "text" && (b.text || "").trim())) : [];
+    // A turn ended by the next prompt alone (a dialect with no end record) is
+    // finished when its last message ends on text.
+    const finished = (t.ended || (!last && tail.length && tail[tail.length - 1].type === "text")) && !(last && working && !t.record);
+    if (!finished) return;
+    let final = null, finalIdx = -1;
+    for (let j = asst.length - 1; j >= 0 && !final; j--) {
+      const bs = asst[j].blocks;
+      for (let i = bs.length - 1; i >= 0; i--) if (bs[i].type === "text" && (bs[i].text || "").trim()) { final = asst[j]; finalIdx = i; break; }
+    }
+    if (!final) return;
+    const before = t.items.slice(0, t.items.indexOf(final)).filter((it) => !chatHidden(it));
+    const tools = [];
+    for (const it of before) if (it.kind === "assistant") for (const b of it.blocks) if (b.type === "tool_use") tools.push(b);
+    final.blocks.forEach((b, i) => { if (i < finalIdx && b.type === "tool_use") tools.push(b); });
+    if (!tools.length) return;
+    let ms = t.record && Number.isFinite(t.record.durationMs) ? t.record.durationMs : null;
+    if (ms === null && t.prompt.at && final.at) { const d = Date.parse(final.at) - Date.parse(t.prompt.at); if (d >= 0) ms = d; }
+    out.push({ key: `turn:${t.prompt.id}`, before, final, finalIdx, tools, ms });
+  });
+  return out;
+}
+function chatTurnFold(m, list) {
+  const sess = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === m.sessionId);
+  m.turnWorking = !!(sess && sess.state === "working");
+  const rowsAll = [...list.querySelectorAll(".chat-turnfold")], rows = new Map(rowsAll.map((r) => [r.dataset.turn, r]));
+  const used = new Set(), folded = new Set();
+  if (chatRule("turnFold") === "fold") {
+    const nodes = new Map();
+    for (const c of list.children) if (c.dataset.id !== undefined) nodes.set(c.dataset.id, c);
+    for (const t of chatTurns(m, nodes, m.turnWorking)) {
+      const members = t.before.map((it) => nodes.get(it.id));
+      const fdiv = nodes.get(t.final.id), ftext = fdiv.querySelector(`:scope > [data-blk="${t.finalIdx}"]`);
+      if (!ftext) continue;
+      for (const c of fdiv.children) { if (c === ftext) break; if (!c.classList.contains("chat-turnfold")) members.push(c); }
+      if (!members.length) continue;
+      const open = chatIsOpen(m, t.key, "line");
+      let row = rows.get(t.key);
+      if (!row) {
+        row = document.createElement("div");
+        row.className = "chat-turnfold"; row.setAttribute("role", "button"); row.tabIndex = 0;
+        const toggle = () => { m.handAt = Date.now(); chatHandSet(m, row.dataset.turn, !row.classList.contains("open")); chatTurnFold(m, list); };
+        row.addEventListener("click", toggle);
+        row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+      }
+      used.add(row);
+      const sum = chatGroupSummary(t.tools, sess);
+      const head = `${t.ms !== null ? `Worked for ${chatDuration(t.ms)}` : "Worked"} · ${sum.text}`;
+      row.dataset.turn = t.key;
+      row.classList.toggle("open", open);
+      row.classList.toggle("err", sum.failed > 0);
+      const sig = JSON.stringify([head, sum.diff, sum.failed, open]);
+      if (row.dataset.sig !== sig) {
+        row.dataset.sig = sig;
+        row.innerHTML = `<span class="ci-tool-st ci-tool-st-${sum.failed ? "err" : "ok"}">${sum.failed ? "✗" : "✓"}</span><span class="ci-group-txt">${esc(head)}</span>${sum.diff ? `<span class="ci-group-diff">· ${esc(sum.diff)}</span>` : ""}${sum.failed ? `<span class="ci-group-fail">· ${sum.failed} failed</span>` : ""}<span class="ci-tool-caret">▸</span>`;
+        row.title = open ? "The work of this turn — click to fold it" : "The work of this turn is folded — click to show it";
+      }
+      if (row.nextElementSibling !== members[0]) members[0].parentNode.insertBefore(row, members[0]);
+      if (!open) for (const n of members) folded.add(n);
+    }
+  }
+  for (const r of rowsAll) if (!used.has(r)) r.remove();
+  for (const n of list.querySelectorAll(".ci-tfolded")) if (!folded.has(n)) n.classList.remove("ci-tfolded");
+  for (const n of folded) n.classList.add("ci-tfolded");
+}
 // Every item drawn again under the current rules (the density switch).
 function chatRedrawAll(m, list) {
   for (const c of [...list.children]) {
@@ -786,6 +983,7 @@ function chatRedrawAll(m, list) {
   }
   chatFold(m, list);
   chatGroup(m, list);
+  chatTurnFold(m, list);
   chatMeasureClamps(list);
 }
 function chatVisibleBlocks(it) { return it.kind === "assistant" ? it.blocks.filter((b) => b.type === "text" || b.type === "tool_use").length : 0; }
@@ -1021,6 +1219,7 @@ function chatBlockNode(m, html, i, sig) {
   if (node.classList.contains("ci-tool")) {
     node.querySelector(".ci-tool-hd").addEventListener("click", (e) => { if (e.target.closest("a,[data-open-path]")) return; chatSetOpen(m, node, !node.classList.contains("open")); });
     node.querySelectorAll("[data-open-path]").forEach((a) => a.addEventListener("click", (e) => { e.stopPropagation(); if (typeof switchTab === "function") switchTab(`file:${a.dataset.openPath}`); }));
+    chatDecorateCode(node); // the plan's code blocks
   } else if (node.classList.contains("ci-think")) {
     node.addEventListener("toggle", () => chatHandSet(m, node.dataset.think, node.open));
   } else chatDecorateCode(node);
@@ -1184,8 +1383,40 @@ function chatToolSummary(b, sess) {
   for (const v of Object.values(i)) if (typeof v === "string" && v.trim()) return v.split("\n")[0].slice(0, 120);
   return "";
 }
+// Structured cards: TodoWrite as a checklist, ExitPlanMode as the plan
+// rendered, AskUserQuestion as the questions with their options and, once the
+// result is in, the answers. The plan and the question start open.
+const CHAT_TODO_GLYPH = { pending: "☐", in_progress: "◐", completed: "☑" };
+function chatTodos(input) {
+  const list = input && Array.isArray(input.todos) ? input.todos : [];
+  return list.filter((t) => t && typeof t === "object" && typeof t.content === "string")
+    .map((t) => ({ content: t.content, activeForm: typeof t.activeForm === "string" ? t.activeForm : "", status: CHAT_TODO_GLYPH[t.status] ? t.status : "pending" }));
+}
+function chatTodoListHtml(todos) {
+  return `<ul class="ci-todo">${todos.map((t) => `<li class="ci-todo-${t.status}"><span class="ci-todo-gl">${CHAT_TODO_GLYPH[t.status]}</span><span class="ci-todo-txt">${esc(t.status === "in_progress" && t.activeForm ? t.activeForm : t.content)}</span></li>`).join("")}</ul>`;
+}
+// claude's AskUserQuestion result: `… "question"="answer", "question"="answer" …`.
+function chatAnswers(text) {
+  const out = new Map(), re = /"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"/g;
+  let mt;
+  while ((mt = re.exec(text || ""))) out.set(mt[1].replace(/\\(.)/g, "$1"), mt[2].replace(/\\(.)/g, "$1"));
+  return out;
+}
+function chatQuestionHtml(b) {
+  const qs = b.input && Array.isArray(b.input.questions) ? b.input.questions.filter((q) => q && typeof q === "object") : [];
+  const answers = b.result && !b.result.isError ? chatAnswers(b.result.text) : new Map();
+  return `<div class="ci-qs">${qs.map((q) => {
+    const question = typeof q.question === "string" ? q.question : "";
+    const ans = answers.get(question);
+    const picked = ans === undefined ? new Set() : new Set(ans.split(/,\s*/));
+    const opts = Array.isArray(q.options) ? q.options.filter((o) => o && typeof o === "object" && typeof o.label === "string") : [];
+    const known = opts.some((o) => picked.has(o.label));
+    return `<div class="ci-q">${q.header ? `<span class="ci-q-hd">${esc(String(q.header))}</span>` : ""}<div class="ci-q-text">${esc(question)}</div><ul class="ci-q-opts">${opts.map((o) => `<li class="${picked.has(o.label) ? "picked" : ""}"><span class="ci-q-gl">${picked.has(o.label) ? "●" : "○"}</span><span class="ci-q-lbl">${esc(o.label)}</span>${o.description ? `<span class="ci-q-desc">${esc(String(o.description))}</span>` : ""}</li>`).join("")}</ul>${ans !== undefined && !known ? `<div class="ci-q-ans">Answer: ${esc(ans)}</div>` : ""}</div>`;
+  }).join("")}</div>`;
+}
 function chatToolHtml(m, b, it, sess) {
-  const open = chatIsOpen(m, b.id, chatRule("toolCard"));
+  const special = b.name === "ExitPlanMode" || b.name === "AskUserQuestion";
+  const open = chatIsOpen(m, b.id, special ? "open" : chatRule("toolCard"));
   const path = CHAT_PATH_TOOLS.has(b.name) ? (b.input && (b.input.file_path || b.input.notebook_path)) : null;
   const summary = chatToolSummary(b, sess);
   const linkable = path && typeof path === "string" && path.startsWith("/") && chatPathLinkable(path, sess);
@@ -1195,8 +1426,19 @@ function chatToolHtml(m, b, it, sess) {
   let status, cls;
   if (b.result) { status = b.result.isError ? "✗" : "✓"; cls = b.result.isError ? "err" : "ok"; }
   else { status = ""; cls = "pending"; } // glyph from CSS: "…" while the pane works (.chat-working), "–" otherwise
-  let body = "";
-  if (b.name === "Edit" && b.input && typeof b.input.unified_diff === "string") {
+  let body = "", name = b.name, sumText = summary, extra = "";
+  if (b.name === "TodoWrite" && b.input && Array.isArray(b.input.todos)) {
+    const todos = chatTodos(b.input);
+    name = "Todos"; sumText = `${todos.filter((t) => t.status === "completed").length} of ${todos.length} done`;
+    body += chatTodoListHtml(todos);
+  } else if (b.name === "ExitPlanMode" && b.input && typeof b.input.plan === "string") {
+    name = "Plan"; sumText = b.result ? (b.result.isError ? "not approved" : "approved") : "waiting for approval"; extra = " ci-plan";
+    body += `<div class="ci-md md-preview ci-plan-body">${chatMarkdown(b.input.plan)}</div>`;
+  } else if (b.name === "AskUserQuestion" && b.input && Array.isArray(b.input.questions)) {
+    const n = b.input.questions.length;
+    name = n === 1 ? "Question" : "Questions"; sumText = b.result ? (b.result.isError ? "not answered" : "answered") : "waiting for an answer"; extra = " ci-ask";
+    body += chatQuestionHtml(b);
+  } else if (b.name === "Edit" && b.input && typeof b.input.unified_diff === "string") {
     const cls = (l) => (l[0] === "+" ? "ci-l-add" : l[0] === "-" ? "ci-l-del" : l.startsWith("@@") ? "ci-dim" : "");
     if (b.input.move_path) body += `<div class="ci-dim">moved to ${esc(b.input.move_path)}</div>`;
     body += `<pre class="ci-diff">${b.input.unified_diff.replace(/\n$/, "").split("\n").map((l) => (cls(l) ? `<span class="${cls(l)}">${esc(l)}</span>` : esc(l))).join("\n")}</pre>`;
@@ -1222,11 +1464,14 @@ function chatToolHtml(m, b, it, sess) {
     body += `<pre class="ci-pre">${esc(j)}</pre>`;
   }
   if (b.inputTruncated) body += `<div class="ci-trunc">… input clipped</div>`;
-  if (b.result) {
+  if (b.result && (extra || name === "Todos") && !b.result.isError) {
+    // The card itself says what came back.
+  } else if (b.result) {
     const t = b.result.text || "";
     body += `<div class="ci-tool-res${b.result.isError ? " err" : ""}"><div class="ci-tool-res-hd">${b.result.isError ? "error" : "result"}${b.result.images ? ` · ${b.result.images} image${b.result.images === 1 ? "" : "s"}` : ""}</div>${t ? `<pre class="ci-pre">${esc(t)}</pre>` : `<div class="ci-dim">(empty)</div>`}${b.result.truncated ? `<div class="ci-trunc">… result clipped</div>` : ""}</div>`;
   } else body += `<div class="ci-dim ci-tool-nores">no result recorded</div>`;
-  return `<div class="ci-tool${open ? " open" : ""}" data-tool="${esc(b.id)}"><div class="ci-tool-hd"><span class="ci-tool-st ci-tool-st-${cls}">${status}</span><span class="ci-tool-name">${esc(b.name)}</span>${sumHtml}<span class="ci-tool-caret">▸</span></div><div class="ci-tool-body">${body}</div></div>`;
+  const hdSum = sumText === summary ? sumHtml : `<span class="ci-tool-sum">${esc(sumText)}</span>`;
+  return `<div class="ci-tool${extra}${open ? " open" : ""}" data-tool="${esc(b.id)}"><div class="ci-tool-hd"><span class="ci-tool-st ci-tool-st-${cls}">${status}</span><span class="ci-tool-name">${esc(name)}</span>${hdSum}<span class="ci-tool-caret">▸</span></div><div class="ci-tool-body">${body}</div></div>`;
 }
 
 // Code blocks in assistant markdown get a sticky header: language + Copy.

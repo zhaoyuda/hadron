@@ -205,7 +205,8 @@ try {
   await chat.locator('.chat-dens[data-d="compact"]').click();
   r.ok(await until(async () => (await chat.locator(".ci-think").count()) === 0), "Compact: Thinking is gone");
   r.ok((await chat.locator(".ci-group").count()) === 4 && (await chat.locator(".ci-group.open").count()) === 0 && (await chat.locator(".ci-tool:visible").count()) === 0, "…the runs are summary rows again, the hand-opened ones closed (a density is a fresh start)");
-  r.ok((await chat.locator(".ci-md", { hasText: "先跑测试" }).isVisible()), "…replies stay");
+  r.ok(!(await chat.locator(".ci-md", { hasText: "先跑测试" }).isVisible()) && (await chat.locator(".chat-turnfold").count()) >= 1, "…a finished turn's work, its interim replies included, is behind its \"Worked for\" row (CHAT_RULES.turnFold)");
+  r.ok((await chat.locator(".ci-md", { hasText: "全部完成" }).isVisible()), "…the turn's final reply stays");
   r.ok((await chat.locator(".ci-turn .ci-files").count()) === 0, "…no files card yet: no finished turn has changed a file");
 
   // ── the files changed card ──
