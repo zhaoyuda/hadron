@@ -592,6 +592,7 @@ function openTextEditor(container, filePath, showToggle = true) {
   wrap.className = "text-editor-wrap";
   const ta = document.createElement("textarea");
   ta.className = "text-edit-area";
+  ta.dataset.draftPath = filePath;   // releaseOrphanPanes: this pane's own draft
   ta.spellcheck = false;
   ta.setAttribute("autocomplete", "off");
   ta.setAttribute("autocapitalize", "off");

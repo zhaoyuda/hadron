@@ -46,7 +46,11 @@ export function freePort() {
 // `tmuxClipboard: true` starts the private tmux server before Hadron with
 // `set-clipboard on` — M10 only. Every other module leaves the server to
 // Hadron, at tmux's defaults (set-clipboard external, as on prod).
-export async function bootWorkspace({ name = "e2e", seed, landing = "terminal", tmuxClipboard = false } = {}) {
+// `env` adds to the server's environment. `restart({ signal, downMs })` stops
+// the server with SIGTERM (default) or SIGKILL, waits for the exit and starts
+// it again on the same port and workspace; the tmux sessions live on, as in a
+// real restart. `tmuxSocket` (= `tmuxSock`) is the private server's socket.
+export async function bootWorkspace({ name = "e2e", seed, landing = "terminal", tmuxClipboard = false, env: extraEnv = {} } = {}) {
   const ws = mkdtempSync(join(tmpdir(), "hadron-e2e-"));
   execFileSync("node", [join(REPO, "scripts", "setup-workspace.js"), ws, "--name", name], { stdio: "ignore" });
   if (landing !== null) {
@@ -65,22 +69,38 @@ export async function bootWorkspace({ name = "e2e", seed, landing = "terminal", 
   booted.add(pt);
 
   const port = await freePort();
-  const proc = trackChild(spawn("node", [join(REPO, "server", "index.js"), ws], {
-    env: { ...process.env, ...pt.env, PORT: String(port), HADRON_HOST: "127.0.0.1", HADRON_HOME: process.env.HADRON_HOME || trackDir(mkdtempSync(join(tmpdir(), "hadron-home-"))) },
-    stdio: ["ignore", "pipe", "pipe"],
-  }));
-  proc.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
-
+  const tmuxSocket = pt.sock;
+  const home = process.env.HADRON_HOME || trackDir(mkdtempSync(join(tmpdir(), "hadron-home-")));
   const baseUrl = `http://127.0.0.1:${port}`;
-  let ready = false;
-  for (let i = 0; i < 80; i++) {
-    try { const r = await fetch(`${baseUrl}/api/sessions`); if (r.ok) { ready = true; break; } } catch {}
-    await new Promise((r) => setTimeout(r, 200));
+  let proc = null;
+  async function start() {
+    proc = trackChild(spawn("node", [join(REPO, "server", "index.js"), ws], {
+      env: { ...process.env, ...pt.env, PORT: String(port), HADRON_HOST: "127.0.0.1", HADRON_HOME: home, ...extraEnv },
+      stdio: ["ignore", "pipe", "pipe"],
+    }));
+    proc.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
+    proc.stdout.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
+    let ready = false;
+    for (let i = 0; i < 80; i++) {
+      try { const r = await fetch(`${baseUrl}/api/sessions`); if (r.ok) { ready = true; break; } } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (!ready) { try { proc.kill("SIGKILL"); } catch {} throw new Error("e2e server did not start"); }
   }
-  if (!ready) { try { proc.kill("SIGKILL"); } catch {} pt.kill(); booted.delete(pt); throw new Error("e2e server did not start"); }
+  try { await start(); } catch (e) { pt.kill(); booted.delete(pt); throw e; }
 
   const token = readFileSync(join(ws, ".hadron", "token"), "utf-8").trim();
   const wsName = ws.split("/").pop();
+
+  // Stop the server (and, with downMs, keep it down that long) then start it again.
+  async function restart({ signal = "SIGTERM", downMs = 0 } = {}) {
+    const old = proc;
+    const exited = new Promise((r) => { if (old.exitCode !== null || old.signalCode !== null) r(); else old.once("exit", r); });
+    try { old.kill(signal); } catch {}
+    await exited;
+    if (downMs) await new Promise((r) => setTimeout(r, downMs));
+    await start();
+  }
 
   function stop() {
     try { proc.kill("SIGKILL"); } catch {}
@@ -90,7 +110,7 @@ export async function bootWorkspace({ name = "e2e", seed, landing = "terminal", 
   }
 
   // tmux(args) → stdout as a string, throws like execFileSync; always -S <sock>.
-  return { baseUrl, token, ws, wsName, proc, stop, tmux: pt.tmux, tmuxSock: pt.sock };
+  return { baseUrl, token, ws, wsName, get proc() { return proc; }, stop, restart, tmux: pt.tmux, tmuxSock: pt.sock, tmuxSocket };
 }
 
 // The private tmux servers of the workspaces booted and not yet stopped —
@@ -131,7 +151,7 @@ export function reporter(title) {
 // claude died with that shell, so the send step pasted into bash). The shell
 // that stays is the respawned one, the only one born with HADRON_TOKEN in its
 // environment — wait for that before typing anything into a fresh session.
-export async function waitPaneProvisioned(tmuxName, timeoutMs = 20000) {
+export async function waitPaneProvisioned(tmuxName, timeoutMs = 20000, tmuxSocket = null) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
     for (const pt of booted) {

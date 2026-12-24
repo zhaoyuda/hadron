@@ -954,6 +954,9 @@ async function main() {
       if (doctor && doctor.pinRoots && Array.isArray(doctor.pinRoots.recordedNoGrant) && doctor.pinRoots.recordedNoGrant.length) {
         local.push({ level: "info", message: `file jail: ${doctor.pinRoots.recordedNoGrant.join(", ")} — recorded folder is /, HOME or a system folder, so the panel reads and writes there only under the general rules` });
       }
+      if (doctor && doctor.configProblem) {
+        local.push({ level: "yellow", message: `workspace config: ${doctor.configProblem.error} (since ${doctor.configProblem.at}) — launchers, kernels, groups and landing are on the built-in defaults and every config write is refused until the file parses; fix it by hand (Hadron left it untouched)` });
+      }
       if (doctor && doctor.perfLog && !doctor.perfLog.ok) {
         local.push({ level: "yellow", message: `perf log: not written (${doctor.perfLog.error || "?"}) — \`hadron perf\` has nothing new; check that .hadron/logs/ is writable` });
       }

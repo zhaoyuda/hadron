@@ -1237,6 +1237,99 @@ npm test
 #                            search; a synthetic source per shape must be flagged and a correct one accepted (self-tests).
 #                            privateTmux refuses a relative dir, a socket path over 100 bytes and a tmux-<uid> dir.
 #                            test-state-detector.js — the opt-in live harness — is exempt)
+#   + test-persistence.js   (writes across a restart — .hadron/config.json is written atomically (writeConfigFile: <file>.<pid>.tmp
+#                            + rename) and only through updateWorkspaceConfig: a config that does not parse (a hand-edit typo,
+#                            0 bytes) is left byte for byte — PATCH /api/workspace and PUT/PATCH /api/kernels answer 409 naming
+#                            the file and the problem (before, the write replaced it with {name:"workspace"}: launchers, kernels
+#                            and groups gone), the server boots on the built-in defaults (a 0-byte file used to kill the boot),
+#                            warnOnce `config-unreadable:*` in server.log, /api/doctor `configProblem` and a yellow `hadron
+#                            doctor` "workspace config:" row, cleared by a hand fix without a restart; every 2xx write (agent
+#                            fields incl. pinned/parked/coreDismissed, artifacts in order with labels and types, related link,
+#                            checkpoint, draft + revision, workspace landing/groups, kernels) is on disk across SIGKILL and
+#                            SIGTERM right after it was answered, no temp file left; a runtime checkpoint the 30-s throttle
+#                            still holds is written at SIGTERM (flushRuntimeSaves in cleanupSubprocesses); a 0600 config stays
+#                            0600 and a symlinked config is written through to its target (the link stays); the boot-time warning
+#                            reaches .hadron/server.log; an agent with a checkpoint on a custom launcher defined in the broken
+#                            config is not auto-resumed (the fallback would be bare claude, another provider): the resume is HELD
+#                            — runtime.resumeHeld {generation, at, launcher} on the record, warnOnce `resume-config:<id>` (only
+#                            when decideResume says resume; an agent with nothing to resume gets no hold and no line), a red
+#                            `hadron doctor` row "resume held: its launcher … does not parse" — and retried on the 3-s tick: once
+#                            the file parses the held session resumes by itself, exactly one `--resume <id>` with the launcher's
+#                            own argv, restoreAttempt ready, hold gone. A held resume is released ONLY into a pane nobody touched:
+#                            the baseline is taken once, right after the pane is created (paneSnapshot: pane id `%N`, pane pid,
+#                            cwd, the shell's reaped-children counter — /proc/<pid>/stat cminflt, it moves whenever the shell ran
+#                            a program — and the screen's hash: capture -J of the last 200 lines, blank rows dropped, trailing
+#                            whitespace trimmed, a row that is a strict prefix of the next one (readline's redraw fragment)
+#                            dropped, so a window resize 80→200→30 columns is no use of the pane), read alike for a second; a
+#                            program in the foreground before that (PROMPT_COMMAND running `sleep`) drops the hold "the pane ran
+#                            a program before its screen could be recorded", no stable screen within 15 s drops it too ("the prompt
+#                            keeps redrawing", or "the pane could not be read" when no capture answered), never baselined later; a
+#                            keystroke on the agent's own terminal WS drops it for good "the pane was used (a key was typed in its
+#                            terminal)" — a terminal-query reply does not, nor does a mouse report (server/terminal-input.js
+#                            isOperatorTyping: SGR ESC[<b;x;y M/m, X10 ESC[M + 3 bytes, urxvt ESC[b;x;yM, also several in one
+#                            message; proven live with tmux `mouse on`: wheel, click, motion keep the hold; ackByInput still
+#                            counts a mouse report as input that acks — isKeystroke, unchanged); a pane in copy mode
+#                            (`#{pane_in_mode}` — a wheel turn up with `mouse on` enters it, an Enter there would go to copy mode's
+#                            key table) is "not now": the 3-s poll keeps the hold (doctor yellow "resume held: … the pane is in copy
+#                            mode (scrolled back) — press q in it"), keys typed while in it are tmux's, not a use; found in copy mode
+#                            between the release and the paste the resume is put back on hold ({refused, retry} → logResumeResult:
+#                            no attempt spent); the plain boot line and the resumeCommand wait for copy mode to end
+#                            (HADRON_TEST_RESUME_MODE_WAIT_MS, 60 s) and re-check before the Enter — copy mode is never cancelled
+#                            for the operator; proven with a wheel-up on the agent's WS, then `send-keys -X cancel` → one resume;
+#                            a display-message that TIMED OUT (tmux stalled) is "could not be read" without the gone-check's
+#                            second synchronous list-panes, and the hold poll backs off 15 s (HELD_STALL_BACKOFF_MS) instead of
+#                            asking every 3 s (a SIGSTOPped private tmux: /api/health keeps answering within one tmux timeout);
+#                            a command run with Enter while held drops it; typed some
+#                            other way (`tmux send-keys`, a direct attach) — `ls /` then `clear`, `cd /tmp; export FOO=1; clear`,
+#                            `bash` then `clear`, an echo — the 3-s poll, the check right before the paste and the check right
+#                            before the Enter (resumeDeliver under withPaneLock, every tmux call on the pane id, the buffer
+#                            loaded before the synchronous check so nothing awaits between check and paste) require the same
+#                            pane id and pid, the same cwd, the shell as the tty's foreground process group (`ps -o tpgid=` ==
+#                            pane pid: a nested shell, su, sudo -s fail it), the same reaped-children count and the same screen
+#                            (a screen change reads "the pane's screen changed since it was created (typed in, or the shell printed
+#                            something late)" — an rc's background echo after the baseline is the same finding; before the Enter:
+#                            the last row ends with the resume line, the rest as recorded); the held pane GONE while tmux answers
+#                            (killed after a split-window, the session killed and made again under its name, the pane moved to
+#                            another session: its %N no longer listed under the agent's session in `list-panes -a`) drops the hold
+#                            "the held pane is gone (killed, split away or recreated)" — only a tmux that did not answer waits for
+#                            the next poll (before, an unreadable pane waited forever and doctor said "resumes within seconds");
+#                            text typed in the
+#                            paste→Enter gap keeps the Enter back ("the resume line was typed but Enter was not sent");
+#                            HADRON_TEST_RESUME_RELEASE_DELAY_MS / HADRON_TEST_RESUME_ENTER_DELAY_MS widen the two windows in the
+#                            test. Not detectable: a shell builtin (`export X=1`) cleared with Ctrl+L in the same shell and cwd
+#                            (no program run, nothing left on screen); on macOS (no /proc) also a program run and then
+#                            `clear`ed. Every drop or refusal sets runtime-only `resumeRefused {why, at, what}` (never on disk or
+#                            the wire list), warnOnce `resume-refused:<id>` (one server.log line) and a yellow `hadron doctor` row
+#                            "resume was held and not sent — <why>" while the pane is at a shell; it clears once an agent program
+#                            is seen up in the pane for 3 polls (refusalClearer — the operator started claude by hand; its later
+#                            exit does not bring the row back); the held row reads the config
+#                            at doctor time (red "does not parse" only while it does not); performResume rolls the
+#                            restoreAttempt back ({refused}); the resumeCommand ("/rc") after the resume, on every path (held or
+#                            plain boot), waits for claude's empty ❯ input line on screen (atClaudePrompt, the outbox's proof;
+#                            HADRON_TEST_RESUME_PROMPT_WAIT_MS, 20 s) and is pasted under the pane lock only while a fresh read
+#                            shows claude in the foreground and the pane out of copy mode (resumeFollowUpGuard, before the paste
+#                            and before the Enter): a claude that exited inside the 6-s wait gets nothing typed into its shell
+#                            ("claude is no longer running", fixture claude-brief: up 3 s), nor does a process named claude that
+#                            never shows its prompt ("claude's prompt did not show within N s" — fixture claude-mute, `sleep`
+#                            under the name: a resumeCommand writing a marker never runs at bash after it exits); log
+#                            `resumeCommand "…" not sent — …`, warnOnce `resume-command:<id>`, resumeRefused {what:
+#                            "resumeCommand"} and a yellow doctor row "resumeCommand was not sent — …" whatever runs in the pane
+#                            (claude up included) — refusalClearer leaves it; it clears on the next successful send, the next
+#                            resume attempt, or a key typed in the agent's terminal (operatorTypedInPane); fixture claude-prompt
+#                            (painting ❯ and logging its input) → "sent resumeCommand" and the line read; a resume holds launchLocks on the claude path too and waits while a handoff is
+#                            pending (one log line when it does not start); a fixed file without that
+#                            launcher drops it too; every pane this boot creates starts a FRESH hold (no screen carried over) or
+#                            drops the old one, archive removes it from the record (archiveAgent) and the 3-s retry list; a
+#                            restart in the same machine boot keeps the hold (the pane is still there) only when its baseline was
+#                            recorded — a carried hold without one is dropped "could not confirm the pane is untouched", never
+#                            baselined on the current screen; a hold from an earlier boot is replaced by that boot's own
+#                            decision; a healthy boot with the custom launcher launches once; no session id in the log; a stale config.json.<pid>.tmp
+#                            of a dead pid is removed at boot (a live pid's is kept), only beside the workspace's own
+#                            .hadron/config.json (never beside a symlink's target); a write onto a removed config recreates it
+#                            with `name` = the workspace basename; GET /api/workspace carries `configProblem: true` (a boolean, the
+#                            reason is on the token-gated doctor payload) while the file does not parse — `[]`, `"x"` and `null`
+#                            included (PATCH 409, file untouched) — and names the workspace by its folder when config.json is
+#                            broken or missing; private tmux socket)
 ```
 
 ### Reliability gate
@@ -1741,6 +1834,47 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            the usage limit — reset time unknown"; the live line has one "Continue in …" button per handoffTo entry, a click POSTs
 #                            /handoff {to}, every button disabled while it is in flight (stub answers after 1.5 s), a refusal shows "Handoff not
 #                            done — …" and the buttons come back; the context menu offers exactly handoffTo; the server half is test-outbox.js 0 + 2g)
+#   + test/e2e/m41-restart-reconnect.js (restart under an open page on a PRIVATE tmux (bootWorkspace privateTmux + env.restart({signal,
+#                            downMs})): SIGTERM and SIGKILL with 10 s down — "Server unreachable" pill (#server-offline, from the
+#                            /api/sessions poll, after TWO failed polls in a row: one failed poll raises nothing, while the M30
+#                            Dock badge freezes on the first; a poll answered 5xx reads "Server error (HTTP 500)", 401/403
+#                            "Server refused the dashboard (HTTP 401)") and a dimmed deck while down, the quota widget keeps its picture on a network
+#                            failure, pill gone once it answers, the terminal keeps its content, one live primary + one shell-tab
+#                            WebSocket, keystrokes reach the pane; a collapsed folder group and a toggled folder artifact survive a
+#                            reload and a restart (ui state `artFolders`); tabs named by index (`artifact:<i>`) follow their
+#                            artifact by value when the array changes under the page (remapArtifactTabs — an unpin from the CLI
+#                            while a later artifact is open, live on the next poll and across a load whose array changed while the
+#                            page was closed, ui state `artValues`); before, the tab showed the next file over; two dashboard tabs
+#                            on one agent: a broadcast carries the value behind each index and the receiver translates it to its
+#                            own array (artTabTranslator), so a remap is never applied twice; the folder toggles merge per key
+#                            across dashboard tabs (noteArtFolderToggle); a remap that keeps the shown file only relabels the tabs
+#                            and restarts the mtime watch — an editor or split pane with unsaved edits is not rebuilt; a tab
+#                            another dashboard tab names for a value this page has not polled yet is pending and opens on it when
+#                            a poll that STARTED after the message answers (resolvePendingArtTabs(pollSeq) — a poll in flight,
+#                            answered before the sender's pin, neither drops nor opens it; proven with a held poll fulfilled with
+#                            the server's earlier answer), never on the index it was sent with, and the work area re-renders only
+#                            when a pending tab actually opened for the agent shown; in split layout a remap renames each pane's
+#                            tab id in place (its × reads it at click time) and removes the pane of an unpinned file unless it
+#                            holds unsaved edits (remapSplitPanes) — such a pane (dirty text editor, CSV in edit mode) is
+#                            orphaned: data-tab-id "", kept as the same node in orphanSplitPanes and put back after the agent's
+#                            split panes by every renderWorkContent, text and CSV edits intact after the next render and the
+#                            next poll, gone only by its ×; after a remap an edit on disk still repaints the open file (the
+#                            mtime watch and render callback read the tab's key when they run); the add/remove routes' answers go
+#                            through the same remap (adoptArtifacts), a folder unpinned here or from outside drops its `dirart:`
+#                            toggle live and from the saved ui state; a CSV split pane saves with the file's revision like the
+#                            tab (a change on disk → the conflict dialog, nothing overwritten); a cross-tab message that arrives
+#                            before the poll and no longer names a dirty pane's tab orphans it like the poll path
+#                            (orphanDirtyPanesNotIn); an archived/deleted agent's orphaned panes are released on the next poll
+#                            (releaseOrphanPanes) when their text is safe elsewhere — a text editor's unsaved text in its M16
+#                            draft; text with nowhere else to go keeps its pane STRANDED (data-stranded, a note in the pane, one
+#                            "Unsaved edits kept in a pane" message): a CSV whose text differs from what was last loaded or saved
+#                            (container.__csvUnsaved — in edit mode or back in preview, an Edit → Preview → Edit round trip
+#                            included) or a text pane whose OWN draft (textarea data-draft-path) persistDraftNow could not store
+#                            (over DRAFT_MAX_BYTES, storage full) — an undurable draft of another file strands nothing; a stranded pane survives the polls, shows beside whichever agent is open in a split
+#                            layout, and goes by its ×; with a
+#                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
+#                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,
+#                            gone once the file parses), and a group the user creates is refused with one alert naming the file)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

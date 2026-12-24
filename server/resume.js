@@ -442,7 +442,23 @@ const READY_POLLS = readyPollsFrom(process.env.HADRON_RESUME_READY_POLLS);
 // — a screen-read backend's chat check, process check and the folder its chats
 // live in (cursor-resume.js; Pi: runtime "pi", program "Pi", resumeFlag
 // "--session-id", which opens the cwd's session with that id).
-export async function performResume(session, tmuxName, { deliver, save, generation = BOOT_GENERATION, log = console.log, launchArgv = ["claude"], readyPolls = READY_POLLS, fileExists = sessionFileExists, cursor = null }) {
+// settleMs: the wait for a pane this boot just created (its shell starting); 0
+// for a pane long at its shell (a released resume hold). deliver may answer
+// { refused: why } — the resume line was not run (the server's pane checks
+// under the pane lock: nothing typed, or the line typed and its Enter kept
+// back): the attempt is rolled back and { resume: false, refused } returned;
+// { refused, retry: true } (a released hold's pane in copy mode before the
+// paste: not now) is passed on as { resume: false, refused, retry: true }.
+// A released hold guards only that first delivery. The resumeCommand after it
+// is delivered with a 4th argument { followUp: true, isUp, program }: the
+// server waits for claude's prompt on screen (the ❯ input line under the box)
+// and re-reads the pane's foreground and mode right before the paste (and
+// before the Enter), refusing when the prompt never shows, the program is no
+// longer up or the pane stays in copy mode — claude may exit inside the 6-s
+// wait, and the line would run at the shell prompt. A refusal or a failure is
+// returned as { resume: true, ready: true, followUpRefused: why } and logged
+// as "not sent", never as "sent".
+export async function performResume(session, tmuxName, { deliver, save, generation = BOOT_GENERATION, log = console.log, launchArgv = ["claude"], readyPolls = READY_POLLS, fileExists = sessionFileExists, cursor = null, settleMs = 1500 }) {
   const rt = session.runtime;
   const runtimeName = cursor ? cursor.runtime || "cursor" : "claude";
   if (cursor) fileExists = cursor.fileExists;
@@ -460,18 +476,20 @@ export async function performResume(session, tmuxName, { deliver, save, generati
     return { resume: false, reason: "transcript missing" };
   }
 
+  const prevAttempt = rt.restoreAttempt;
   rt.restoreAttempt = { generation, state: "started", attempts: (rt.restoreAttempt?.attempts || 0) + 1, at: new Date().toISOString() };
   save(session);
   // Logs carry agent ids, never session ids (the id is on disk in the checkpoint).
   log(`[resume] ${session.id}: resuming the checkpointed session (confidence ${rt.confidence || "ambiguous"}, attempt ${rt.restoreAttempt.attempts})`);
 
-  await sleep(1500); // fresh pane: let the shell finish initializing
+  if (settleMs > 0) await sleep(settleMs); // fresh pane: let the shell finish initializing
   // launchArgv: the agent's claude-kind launcher (a cc-* wrapper resumes through
   // the same wrapper, not bare claude — the provider config lives in it).
   // shellQuoteArgv: the line is re-parsed by the pane's shell, so argv boundaries
   // must be quoted through it. sessionId is UUID-validated by decideResume.
+  let sent;
   try {
-    await deliver(tmuxName, `${shellQuoteArgv(launchArgv)} ${cursor?.resumeFlag || "--resume"} ${decision.sessionId}`, true);
+    sent = await deliver(tmuxName, `${shellQuoteArgv(launchArgv)} ${cursor?.resumeFlag || "--resume"} ${decision.sessionId}`, true);
   } catch (e) {
     // the launch line never reached the pane (tmux error, a shell guard): the
     // attempt is spent and says so — the id stays on disk only
@@ -479,6 +497,11 @@ export async function performResume(session, tmuxName, { deliver, save, generati
     save(session);
     log(`[resume] ${session.id}: the resume line could not be typed (${e.message}) (confidence ${rt.confidence || "ambiguous"})`);
     return { resume: true, failed: true };
+  }
+  if (sent && sent.refused) {
+    if (prevAttempt) rt.restoreAttempt = prevAttempt; else delete rt.restoreAttempt;
+    save(session);
+    return { resume: false, refused: sent.refused, ...(sent.retry ? { retry: true } : {}) };
   }
 
   // Wait for the TUI to own the pane before declaring ready (and before any
@@ -502,12 +525,14 @@ export async function performResume(session, tmuxName, { deliver, save, generati
   const cmd = !cursor && typeof session.resumeCommand === "string" ? session.resumeCommand.replace(/[\x00-\x1f\x7f]/g, "").trim() : "";
   if (cmd) {
     await sleep(6000); // let the resumed conversation finish loading
-    try {
-      await deliver(tmuxName, cmd, true);
-      log(`[resume] ${session.id}: sent resumeCommand ${JSON.stringify(cmd)}`);
-    } catch (e) {
-      log(`[resume] ${session.id}: resumeCommand ${JSON.stringify(cmd)} could not be typed (${e.message})`);
+    // Awaited, and a refusal or a failure is reported as one (never as "sent").
+    let r;
+    try { r = await deliver(tmuxName, cmd, true, { followUp: true, isUp, program: "claude" }); } catch (e) { r = { refused: e.message }; }
+    if (r && r.refused) {
+      log(`[resume] ${session.id}: resumeCommand ${JSON.stringify(cmd)} not sent — ${r.refused}`);
+      return { resume: true, ready: true, followUpRefused: r.refused };
     }
+    log(`[resume] ${session.id}: sent resumeCommand ${JSON.stringify(cmd)}`);
   }
   return { resume: true, ready: true };
 }

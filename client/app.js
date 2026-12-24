@@ -70,7 +70,9 @@ async function init() {
   initTerminal();
   await fetchWorkspace();
   await fetchSessions();
+  const firstPollSeq = sessionsPollSeq; // the picture below is this poll's: a tab named after it started waits for the next one
   restoreUIState();
+  followArtifactChanges([], sessions, { quiet: true, pollSeq: firstPollSeq }); // tabs saved by index → the indexes the server has now (init renders below)
   // The agent actually shown first (a fresh browser has none saved, a saved one
   // may be archived since), THEN its tab and landing — before, a fresh browser
   // opened the landing for agent null and its first split lost the chat.
@@ -81,6 +83,7 @@ async function init() {
   applyTheme(currentTheme);
   restoreShellTabs();
   syncGroupList();
+  renderConfigProblem();
   prevSessionStates = snapshotSessionStates();
   initMenuBar();
   render();
@@ -100,6 +103,7 @@ async function fetchWorkspace() {
     wsRoot = config.cwd || "";
     wsName = config.name || "Hadron";
     document.title = `${wsName} — Hadron`;
+    workspaceConfigBroken = config.configProblem === true;
     if (config.groups) workspaceGroups = config.groups;
     if (config.groupConfig) groupConfig = config.groupConfig;
     tmuxAlertsNtfy = !!(config.tmuxAlerts && config.tmuxAlerts.ntfy);
@@ -148,14 +152,29 @@ async function setTmuxAlertsNtfy(on) {
   } catch (e) { console.error("Failed to save tmux alert setting:", e); }
 }
 
-async function saveWorkspaceGroups(groups) {
+// `user`: a save the operator started (create / rename / delete a group) —
+// a refusal is said out loud. The automatic sync (syncGroupList after a
+// reorder or an agent creation, and on load) stays silent.
+async function saveWorkspaceGroups(groups, { user = false } = {}) {
+  const before = workspaceGroups;
   workspaceGroups = groups;
   try {
-    await fetch("/api/workspace", {
+    const res = await fetch("/api/workspace", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ groups, groupConfig }),
     });
+    if (!res.ok) {
+      // Refused (409: .hadron/config.json does not parse): say so, and put the
+      // groups back to what the server has so the change does not look saved.
+      const err = await res.json().catch(() => ({}));
+      if (user) alert(`Groups not saved: ${err.error || `HTTP ${res.status}`}`);
+      else console.error("Groups not saved:", err.error || `HTTP ${res.status}`);
+      workspaceGroups = before;
+      await fetchWorkspace();
+      renderConfigProblem();
+      render();
+    }
   } catch (e) {
     console.error("Failed to save workspace groups:", e);
   }
@@ -171,17 +190,108 @@ async function saveWorkspaceGroups(groups) {
 let sessionsStale = true; // no successful poll yet (or the last one failed) — the badge must not claim "0"
 async function fetchSessions() {
   typeof perfMark === "function" && perfMark("sessions poll");
+  const pollSeq = ++sessionsPollSeq;
   try {
     const res = await fetch("/api/sessions");
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) { const e = new Error(`HTTP ${res.status}`); e.httpStatus = res.status; throw e; }
+    const prev = sessions;
     sessions = await res.json();
+    followArtifactChanges(prev, sessions, { pollSeq });
+    releaseOrphanPanes(new Set(sessions.map((s) => s.id))); // an archived/deleted agent's orphaned panes
     sessionsStale = false;
+    sessionsOkAt = Date.now();
+    sessionsFailures = 0;
+    sessionsFailStatus = null;
     applyPendingAcks(sessions);
     recheckOrphansIfShown();
+    // While the workspace config is broken, look again every 3rd poll so the
+    // banner goes (and group saves resume) once the file is fixed by hand.
+    if (workspaceConfigBroken && ++configRecheck % 3 === 0) fetchWorkspace().then(renderConfigProblem);
   } catch (e) {
-    sessionsStale = true;
+    sessionsStale = true;   // the badge stops at once (M30); the pill waits for a second failure
+    sessionsFailures++;
+    sessionsFailStatus = e.httpStatus || null;
     console.error("Failed to fetch sessions:", e);
   }
+  renderServerOffline();
+}
+
+// An agent's artifact array changed under this page (another tab, the CLI, the
+// agent itself): tabs named by index follow their artifact (remapArtifactTabs).
+function followArtifactChanges(prev, next, { quiet = false, pollSeq = Infinity } = {}) {
+  const before = new Map((prev || []).map((s) => [s.id, s.artifacts || []]));
+  let moved = false, activeMoved = false, activeGone = false;
+  for (const s of next) {
+    const arts = s.artifacts || [];
+    let valueAt;
+    const old = before.get(s.id);
+    if (old) {
+      if (old.length === arts.length && old.every((a, i) => a && arts[i] && a.value === arts[i].value)) continue;
+      if (forgetRemovedDirArts(s.id, old, arts)) moved = true;   // a folder unpinned elsewhere drops its toggle
+      valueAt = (i) => old[i]?.value;
+    } else if (restoredArtValues[s.id]) {
+      // First sight of this agent on this page: the indexes come from the saved ui state.
+      const saved = restoredArtValues[s.id];
+      delete restoredArtValues[s.id];
+      valueAt = (i) => saved[i];
+    } else continue;
+    const r = remapArtifactTabs(s.id, valueAt, arts);
+    if (r) {
+      moved = true;
+      if (s.id === activeSessionId) { activeMoved = true; if (r === "active-gone") activeGone = true; }
+    }
+  }
+  // Tabs another dashboard tab named before this page held their artifact
+  // (ui-sync.js): a re-render only when one actually opened for the agent shown.
+  const opened = resolvePendingArtTabs(pollSeq);
+  if (opened.size) {
+    moved = true;
+    if (opened.has(activeSessionId)) activeGone = true;
+  }
+  if (quiet) return;
+  // The shown artifact is gone → the work area moves to another tab. Otherwise
+  // the content on screen is the same file (an open editor, split panes with
+  // unsaved edits stay as they are): only the tab labels and the mtime watch
+  // follow the new index.
+  if (activeGone) render();
+  else if (activeMoved) { renderWorkHeader(); startArtifactMtimePolling(); }
+  if (moved) saveUIState();
+}
+
+// Topbar pill while the sessions poll fails (server restarting, network
+// gone): the deck, counter and quota keep their last picture, so they must
+// not read as live. Gone on the first poll that answers.
+// One failed poll is a blip, not an outage: the pill needs 2 in a row. A poll
+// the server answered with an HTTP error is named as such — the server is up.
+let sessionsOkAt = 0, sessionsFailures = 0, sessionsFailStatus = null;
+function renderServerOffline() {
+  const el = document.getElementById("server-offline");
+  if (!el) return;
+  const down = sessionsStale && sessionsFailures >= 2;
+  el.hidden = !down;
+  document.body.classList.toggle("server-offline", down);
+  if (!down) { el.textContent = ""; el.title = ""; return; }
+  const last = sessionsOkAt ? new Date(sessionsOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : null;
+  const st = sessionsFailStatus;
+  el.textContent = !st ? "Server unreachable"
+    : st >= 500 ? `Server error (HTTP ${st})`
+    : `Server refused the dashboard (HTTP ${st})`;
+  const picture = last ? `The dashboard shows the picture from ${last}` : "No answer from the server yet";
+  el.title = !st ? `${picture}; it reconnects by itself`
+    : st === 401 || st === 403 ? `${picture}; the server does not accept this page's token — reload the page`
+    : `${picture}; the server answers with an error — see .hadron/server.log or \`hadron doctor\``;
+}
+
+// .hadron/config.json does not parse (GET /api/workspace configProblem): one
+// quiet banner instead of an alert per automatic save. The details are on
+// `hadron doctor`.
+let workspaceConfigBroken = false, configRecheck = 0;
+function renderConfigProblem() {
+  const el = document.getElementById("config-problem");
+  if (!el) return;
+  el.hidden = !workspaceConfigBroken;
+  el.textContent = workspaceConfigBroken ? "config.json does not parse" : "";
+  el.title = workspaceConfigBroken ? ".hadron/config.json does not parse — groups and settings are not saved until it is fixed; `hadron doctor` says why" : "";
 }
 
 // ═══ DISPLAY ORDER ═══
@@ -396,6 +506,7 @@ function getDisplayOrder({ filtered = true } = {}) {
 }
 
 function syncGroupList() {
+  if (workspaceConfigBroken) return;   // nothing can be saved; the banner says so
   const groups = getSessionGroups();
   const list = groups.map((g) => g.label);
   if (!workspaceGroups || JSON.stringify(workspaceGroups) !== JSON.stringify(list)) {
@@ -640,8 +751,14 @@ function renderWorkContent() {
   // Stash cached artifacts to pool before cleaning up
   stashArtifacts();
 
-  // Clean up dynamic split panes
-  wsContent.querySelectorAll(".split-pane-wrap, .split-pane, .split-handle").forEach((el) => el.remove());
+  // Clean up dynamic split panes. An orphaned pane (unsaved edits on an
+  // artifact unpinned elsewhere — remapSplitPanes) is detached, not rebuilt:
+  // the same node, edits included, goes back below. Direct children only: the
+  // .split-pane inside a wrap stays in its wrap.
+  wsContent.querySelectorAll(":scope > .split-pane-wrap, :scope > .split-pane, :scope > .split-handle").forEach((el) => el.remove());
+  // A stranded pane (its agent gone, unsaved text kept — releaseOrphanPanes)
+  // goes beside whichever agent is open.
+  const orphansHere = [...orphanSplitPanes].filter((w) => w.dataset.sid === activeSessionId || w.dataset.stranded === "1");
   let artContainer = document.getElementById("artifact-container");
   if (!artContainer) {
     artContainer = document.createElement("div");
@@ -667,7 +784,7 @@ function renderWorkContent() {
   const s = sessions.find((s) => s.id === activeSessionId);
   const openTabs = s ? getOpenTabs(s) : [];
 
-  if (layoutMode === "tabs" || openTabs.length === 0) {
+  if (layoutMode === "tabs" || (openTabs.length === 0 && orphansHere.length === 0)) {
     // Tab mode or nothing extra open — single pane
     if (activeTab === "terminal") {
       termContainer.classList.add("active");
@@ -733,6 +850,8 @@ function renderWorkContent() {
         // reloads), so the button must live OUTSIDE it.
         const wrap = document.createElement("div");
         wrap.className = "split-pane-wrap";
+        wrap.dataset.tabId = tab.id;   // read at click time: a remap renames it in place (remapSplitPanes)
+        wrap.dataset.sid = activeSessionId;
         const pane = document.createElement("div");
         pane.className = "split-pane";
         if (tab.id === "changes") renderChangesView(pane, s);
@@ -743,12 +862,22 @@ function renderWorkContent() {
         x.className = "split-pane-close";
         x.title = "Close pane";
         x.textContent = "×";
-        x.addEventListener("click", () => closeTab(tab.id));
+        x.addEventListener("click", () => {
+          if (wrap.dataset.tabId) closeTab(wrap.dataset.tabId);
+          else { wrap.previousElementSibling?.classList.contains("split-handle") && wrap.previousElementSibling.remove(); wrap.remove(); orphanSplitPanes.delete(wrap); }
+        });
         wrap.appendChild(x);
         wsContent.appendChild(wrap);
         initSplitResize(handle, layoutMode);
       }
     });
+    for (const wrap of orphansHere) {
+      const handle = document.createElement("div");
+      handle.className = "split-handle " + (layoutMode === "vsplit" ? "split-handle-v" : "split-handle-h");
+      wsContent.appendChild(handle);
+      wsContent.appendChild(wrap);
+      initSplitResize(handle, layoutMode);
+    }
   }
 
   // Start/stop mtime polling for file-based artifacts
@@ -1152,7 +1281,7 @@ function renderDeck() {
             const list = workspaceGroups
               .map((g) => g.toLowerCase() === oldName.toLowerCase() ? newName : g)
               .filter((g) => { const k = g.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
-            await saveWorkspaceGroups(list);
+            await saveWorkspaceGroups(list, { user: true });
           }
         }
         await fetchSessions();
@@ -1491,6 +1620,7 @@ function renderRightPanel() {
         const set = (collapsedArtFolders[activeSession.id] ||= new Set());
         const closedByDefault = group.dataset.afDefault === "closed";
         if (isOpen === closedByDefault) set.add(dir); else set.delete(dir);
+        noteArtFolderToggle(activeSession.id, dir);
       }
     });
   });
@@ -2285,7 +2415,7 @@ async function createEmptyGroup(groupName) {
   if (groups.some((g) => g.label === groupName)) return;
   const list = groups.map((g) => g.label);
   list.push(groupName);
-  await saveWorkspaceGroups(list);
+  await saveWorkspaceGroups(list, { user: true });
   render();
 }
 
@@ -2294,7 +2424,7 @@ async function deleteGroup(groupName) {
   const g = groups.find((g) => g.label === groupName);
   if (!g || g.items.length > 0) return;
   const list = groups.map((g) => g.label).filter((n) => n !== groupName);
-  await saveWorkspaceGroups(list);
+  await saveWorkspaceGroups(list, { user: true });
   render();
 }
 
@@ -3365,8 +3495,7 @@ async function handleMenuAction(action, item) {
       if (!workspaceGroups) workspaceGroups = [];
       // Don't create a case-duplicate of an existing group.
       if (!workspaceGroups.some((g) => g.toLowerCase() === trimmed.toLowerCase())) {
-        workspaceGroups.push(trimmed);
-        saveWorkspaceGroups(workspaceGroups);
+        saveWorkspaceGroups([...workspaceGroups, trimmed], { user: true });
       }
       renderDeck();
     }
@@ -3527,7 +3656,7 @@ async function pollQuota() {
   try {
     const res = await fetch("/api/quota");
     quota = res.ok ? await res.json() : null;
-  } catch { quota = null; }
+  } catch {}   // server unreachable: the last picture stays (the offline pill says it is old)
   renderQuota();
 }
 pollQuota();

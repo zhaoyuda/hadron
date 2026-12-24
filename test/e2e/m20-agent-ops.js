@@ -44,6 +44,12 @@ function hadron(args, opts = {}) {
 }
 
 const paneOf = (id) => `hadron-${env.wsName}-${id}`;
+// The server's tmux: its private socket when it has one (HADRON_E2E_PRIVATE_TMUX=1),
+// with TMUX cleared so a run from inside a pane never lands on the shared server.
+function tmux(args, opts = {}) {
+  return execFileSync("tmux", env.tmuxSocket ? ["-S", env.tmuxSocket, ...args] : args,
+    { ...opts, env: { ...process.env, ...(env.tmuxSocket ? { TMUX: "" } : {}) } });
+}
 function capturePane(id) {
   try {
     return env.tmux(["capture-pane", "-t", paneOf(id), "-p", "-J"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });

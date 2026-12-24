@@ -35,7 +35,7 @@ const SUITES = [
   "test-resume-live.js", "test-doctor.js", "test-watchdog.js", "test-cli-flags.js", "test-transcript.js", "test-quota.js",
   "test-changes.js", "test-checkpoint.js", "test-tmux-health.js", "test-perf-log.js", "test-conversation.js", "test-outbox.js",
   "test-dialog.js", "test-shell-run.js", "test-cursor-state.js", "test-cursor-resume.js", "test-pi-state.js", "test-pi-control.js", "test-codex-state.js", "test-backend-follow.js", "test-handoff.js",
-  "test-tmux-isolation.js",
+  "test-tmux-isolation.js", "test-persistence.js",
 ];
 
 const results = [];

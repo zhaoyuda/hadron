@@ -172,8 +172,11 @@ async function showArtifactInContainer(container, session, tabId) {
   artifactCache.set(key, { el: artEl, mtime: null, hasIframe: false, htmlFile: false, missing: false, missingMtime: null });
 
   renderArtifactView(artEl, art, (mtime, hasIframe, htmlFile = false, missingMtime = null) => {
+    // The key as of now: a remap while the render was in flight renamed the
+    // entry and the element's data-cache-key (remapArtifactTabs).
+    const key = artEl.dataset.cacheKey;
     const entry = artifactCache.get(key);
-    if (!entry) return;
+    if (!entry || entry.el !== artEl) return;
     entry.mtime = mtime; entry.hasIframe = hasIframe; entry.htmlFile = htmlFile;
     // A file pane that rendered with no mtime rendered an error/404 — the file
     // was not there yet (an agent adds the artifact before writing it). The
@@ -294,12 +297,15 @@ function startArtifactMtimePolling() {
   // Tab mode: the active file-based artifact (md/csv/static notebooks silently
   // auto-reload; HTML and live marimo/jupyter iframes get an update pill — see
   // the tick below). url artifacts have no file to watch.
-  let tabTarget = null;
-  if (isViewerTab(activeTab)) {
-    const art = artFromTabId(session, activeTab);
-    const key = `${session.id}:${activeTab}`;
-    if (art?.type === "file") tabTarget = { art, key };
-  }
+  // Resolved again on every tick (tabNow): a remap renames the active tab and
+  // its cache entry together, so a target captured here would go stale.
+  const tabNow = () => {
+    if (activeSessionId !== session.id || !isViewerTab(activeTab)) return null;
+    const s = sessions.find((x) => x.id === session.id);
+    const art = s && artFromTabId(s, activeTab);
+    return art?.type === "file" ? { art, key: `${session.id}:${activeTab}` } : null;
+  };
+  const tabWatched = !!tabNow();
 
   // Split mode: HTML panes render outside the artifact cache, so watch them
   // directly. Their iframe was just created from the current file — HEAD now to
@@ -317,9 +323,10 @@ function startArtifactMtimePolling() {
       .catch(() => {});
   }
 
-  if (!tabTarget && htmlPaneWatches.length === 0) return;
+  if (!tabWatched && htmlPaneWatches.length === 0) return;
 
   artifactMtimePoller = setInterval(async () => {
+    const tabTarget = tabNow();
     if (tabTarget) {
       try {
         const r = await fetch(`/api/file?path=${encodeURIComponent(tabTarget.art.value)}`, { method: "HEAD" });
@@ -459,13 +466,13 @@ function renderPaneContent(pane, tabId, session) {
       } else {
         pane.innerHTML = `<div class="artifact-file-loading">Loading...</div>`;
         fetch(`/api/file?path=${encodeURIComponent(art.value)}`)
-          .then((r) => r.ok ? r.text() : fileErrorText(r, art.value).then((msg) => Promise.reject({ msg })))
-          .then((text) => {
+          .then((r) => r.ok ? r.text().then((text) => ({ text, rev: r.headers.get("X-File-Revision") })) : fileErrorText(r, art.value).then((msg) => Promise.reject({ msg })))
+          .then(({ text, rev }) => {
             if (isMarimoNotebook(text, art.label || art.value)) {
               if (noteMarimoNotebook(art.value)) renderWorkHeader();
               renderMarimoNotebook(pane, text, art.value);
             } else if (isCSVFile(art.value)) {
-              renderCSVTable(pane, text, art.value);
+              renderCSVTable(pane, text, art.value, rev); // conditional Save, like the tab's (a change on disk → the conflict dialog)
             } else if (isJupyterNotebook(art.value)) {
               renderJupyterNotebook(pane, text, art.value);
             } else if (isMarkdownFile(art.value)) {
@@ -583,6 +590,15 @@ function setArtifactModePref(ext, mode) {
 
 function renderCSVTable(container, text, filePath, fileRev) {
   let raw = text;
+  let saved = text;   // the content last loaded or saved: what "unsaved" is measured against
+  // Unsaved text in this CSV pane, in edit mode (the textarea) or preview mode
+  // (the working buffer an Edit → Preview carried over) — releaseOrphanPanes /
+  // remapSplitPanes read it through paneHasUnsaved.
+  container.dataset.csvHost = "1";
+  container.__csvUnsaved = () => {
+    const ta = container.querySelector('.csv-edit-area');
+    return (ta ? ta.value : raw) !== saved;
+  };
   let baseRev = fileRev; // revision the edit buffer is based on (conditional saves)
   let mode = artifactModePref("csv", "preview");
   const macKey = navigator.platform.includes('Mac') ? '⌘' : 'Ctrl';
@@ -665,6 +681,7 @@ function renderCSVTable(container, text, filePath, fileRev) {
         })
         .then((r) => {
           raw = content;
+          saved = content;
           status.textContent = "Saved";
           if (r.idempotent) { baseRev = r.rev; }
           else {
@@ -1075,6 +1092,201 @@ function renderArtifactView(container, artifact, onMeta) {
 }
 
 // ═══ REMOVE ARTIFACT ═══
+// Artifact tabs are named by index (`artifact:<i>`). When the array changes
+// under this page — `hadron artifacts unpin`, another browser tab, the agent's
+// own PATCH, or between the ui state saved before a reload and the array the
+// server has now — every index-named reference follows its artifact by value:
+// open tabs, the active / remembered tab, the pre-split tab and the rendered
+// cache. A tab whose artifact is gone is closed. `oldValueAt(i)` gives the
+// value index i named; returns false when nothing moved, "active-gone" when
+// the active agent's shown artifact went away, true otherwise.
+function remapArtifactTabs(sid, oldValueAt, newArts) {
+  const taken = new Set();
+  const newIndexOf = (i) => {
+    const v = oldValueAt(i);
+    if (typeof v !== "string") { taken.add(i); return i; }   // nothing known about it: left as it is
+    for (let j = 0; j < newArts.length; j++) {
+      if (!taken.has(j) && newArts[j] && newArts[j].value === v) { taken.add(j); return j; }
+    }
+    return -1;
+  };
+  const memo = new Map();
+  const mapTab = (t) => {
+    if (typeof t !== "string" || !t.startsWith("artifact:")) return t;
+    const i = parseInt(t.slice(9));
+    if (!memo.has(i)) memo.set(i, newIndexOf(i));
+    const j = memo.get(i);
+    return j < 0 ? null : `artifact:${j}`;
+  };
+  // Resolve the indexes in order so two pins of one value keep their order.
+  const known = new Set();
+  for (const t of [...(openTabsPerSession[sid] || []), perSessionTab[sid], preSplitTab[sid], sid === activeSessionId ? activeTab : null]) {
+    if (typeof t === "string" && t.startsWith("artifact:")) known.add(parseInt(t.slice(9)));
+  }
+  for (const [key] of artifactCache) {
+    const m = key.match(/^(.+):artifact:(\d+)$/);
+    if (m && m[1] === sid) known.add(parseInt(m[2]));
+  }
+  [...known].sort((a, b) => a - b).forEach((i) => mapTab(`artifact:${i}`));
+  let moved = false;
+  for (const [i, j] of memo) if (i !== j) moved = true;
+  if (!moved) return false;
+
+  if (openTabsPerSession[sid]) {
+    const next = new Set();
+    for (const t of openTabsPerSession[sid]) { const m = mapTab(t); if (m) next.add(m); }
+    openTabsPerSession[sid] = next;
+  }
+  const fallback = () => (sid === activeSessionId ? defaultTab() : undefined);
+  if (typeof perSessionTab[sid] === "string") {
+    const m = mapTab(perSessionTab[sid]);
+    if (m) perSessionTab[sid] = m; else delete perSessionTab[sid];
+  }
+  if (typeof preSplitTab[sid] === "string") {
+    const m = mapTab(preSplitTab[sid]);
+    if (m) preSplitTab[sid] = m; else delete preSplitTab[sid];
+  }
+  let activeGone = false;
+  if (sid === activeSessionId && typeof activeTab === "string" && activeTab.startsWith("artifact:")) {
+    const m = mapTab(activeTab);
+    activeGone = !m;
+    activeTab = m || fallback();
+  }
+  // Cache entries move with their artifact; a removed one is dropped.
+  const moves = [];
+  for (const [key, entry] of [...artifactCache]) {
+    const m = key.match(/^(.+):artifact:(\d+)$/);
+    if (!m || m[1] !== sid) continue;
+    artifactCache.delete(key);
+    const to = mapTab(`artifact:${m[2]}`);
+    if (to) {
+      moves.push([`${sid}:${to}`, entry]);
+      // Save handlers (csv, markdown.js markSaved) find their entry through the element's key.
+      if (entry.el?.dataset?.cacheKey) entry.el.dataset.cacheKey = `${sid}:${to}`;
+    }
+    else {
+      if (entry.el?._mtimePoller) clearInterval(entry.el._mtimePoller);
+      if (entry.el?.parentNode) entry.el.parentNode.removeChild(entry.el);
+    }
+  }
+  for (const [k, e] of moves) artifactCache.set(k, e);
+  if (sid === activeSessionId) remapSplitPanes(mapTab);
+  return activeGone ? "active-gone" : true;
+}
+
+// A write route answered with the agent's new array: adopt it the way a poll
+// does (followArtifactChanges) — every tab named by index follows its value.
+function adoptArtifacts(s, arts) {
+  const old = s.artifacts || [];
+  s.artifacts = arts;
+  const moved = remapArtifactTabs(s.id, (i) => old[i]?.value, arts);
+  if (forgetRemovedDirArts(s.id, old, arts) || moved) saveUIState();
+}
+
+// A folder artifact that is gone takes its expand toggle (`dirart:<value>`)
+// and listing cache with it: pinned again later, it starts from the default.
+function forgetRemovedDirArts(sid, oldArts, newArts) {
+  const still = new Set((newArts || []).filter((a) => a && a.type === "dir").map((a) => a.value));
+  let forgot = false;
+  for (const a of oldArts || []) {
+    if (!a || a.type !== "dir" || still.has(a.value)) continue;
+    dirArtCache.delete(`${sid}|${a.value}`);
+    // Noted as touched even when this page held no override: the stored ui
+    // state may hold one from another tab, and only touched keys are written over it.
+    collapsedArtFolders[sid]?.delete(`dirart:${a.value}`);
+    noteArtFolderTouched(sid, `dirart:${a.value}`);
+    forgot = true;
+  }
+  return forgot;
+}
+
+// Split layout: the panes on screen follow the remap in place — nothing is
+// rebuilt (a rebuilt pane refetches its file and would drop unsaved edits).
+// A pane's tab id is renamed (its × reads it at click time); the pane of a
+// removed artifact goes, unless it holds unsaved edits (a dirty text editor, a
+// CSV in edit mode) — then it is ORPHANED: no tab behind it (data-tab-id=""),
+// kept as the same DOM node in orphanSplitPanes, which renderWorkContent puts
+// back after the agent's split panes on every render (hidden while another
+// agent or the tab layout is shown) until its × removes it.
+const orphanSplitPanes = new Set();
+// A pane holding edits not on disk: a dirty text editor, a CSV in edit mode, or
+// a CSV whose text differs from what was last loaded or saved (preview mode
+// included — an Edit → Preview carries the unsaved text into its buffer).
+function csvUnsaved(wrap) {
+  return [...wrap.querySelectorAll("[data-csv-host]")].some((c) => typeof c.__csvUnsaved === "function" && c.__csvUnsaved());
+}
+function paneHasUnsaved(wrap) {
+  return !!wrap.querySelector('.text-edit-area[data-dirty="1"], .csv-edit-area') || csvUnsaved(wrap);
+}
+function remapSplitPanes(mapTab) {
+  for (const wrap of document.querySelectorAll(".split-pane-wrap[data-tab-id]")) {
+    const t = wrap.dataset.tabId;
+    if (!t.startsWith("artifact:")) continue;
+    const to = mapTab(t);
+    if (to) { wrap.dataset.tabId = to; continue; }
+    if (paneHasUnsaved(wrap)) { wrap.dataset.tabId = ""; orphanSplitPanes.add(wrap); continue; }
+    const handle = wrap.previousElementSibling;
+    if (handle && handle.classList.contains("split-handle")) handle.remove();
+    wrap.remove();
+  }
+}
+
+// Another dashboard tab's picture (ui-sync.js) arrived before this page's poll
+// and no longer lists a pane's artifact tab: a pane holding unsaved edits is
+// orphaned the same way remapSplitPanes does it (the rebuild that follows would
+// drop a CSV's edit-mode text); the rest are left to the rebuild.
+function orphanDirtyPanesNotIn(sid, tabs) {
+  for (const wrap of document.querySelectorAll(".split-pane-wrap[data-tab-id]")) {
+    const t = wrap.dataset.tabId;
+    if (wrap.dataset.sid !== sid || !t.startsWith("artifact:") || tabs.has(t)) continue;
+    if (paneHasUnsaved(wrap)) { wrap.dataset.tabId = ""; orphanSplitPanes.add(wrap); }
+  }
+}
+
+// An orphaned pane whose agent left the list (archived, deleted) can never be
+// shown with that agent again. A text editor's unsaved text is in its draft
+// (markdown.js editorDrafts → localStorage, flushed here first): opening the
+// file again restores it (M16), and the pane is released. Text with nowhere
+// else to go stays on screen instead: a CSV with unsaved text, in edit or
+// preview mode (no CSV draft), or a text pane whose OWN draft (its textarea's
+// data-draft-path) persistDraftNow could not store (over DRAFT_MAX_BYTES,
+// storage full) — another file's draft failing releases this pane as usual. Such a pane is STRANDED (data-stranded):
+// renderWorkContent shows it beside whichever agent is open (split layouts),
+// with a note in the pane and one message, until its × removes it.
+// live: the agent ids of the poll that just answered.
+function strandOrphanPane(wrap, why) {
+  if (wrap.dataset.stranded === "1") return;
+  wrap.dataset.stranded = "1";
+  const note = document.createElement("div");
+  note.className = "split-pane-note";
+  note.textContent = `Unsaved edits kept here — ${why}. Copy them or save, then close this pane (×).`;
+  wrap.insertBefore(note, wrap.firstChild);
+  if (typeof showCenterMessage === "function") showCenterMessage(`Unsaved edits kept in a pane — ${why}`, "warn");
+}
+function releaseOrphanPanes(live) {
+  let released = 0;
+  for (const wrap of [...orphanSplitPanes]) {
+    if (live.has(wrap.dataset.sid)) continue;
+    if (wrap.dataset.stranded === "1") continue;
+    let keep = null;
+    if (csvUnsaved(wrap)) keep = "its agent is gone and a CSV's unsaved text has no draft";
+    if (typeof editorDrafts !== "undefined") {
+      for (const ta of wrap.querySelectorAll(".text-edit-area")) {
+        const path = ta.dataset.draftPath;
+        const d = path ? editorDrafts.get(path) : null;
+        if (d && d.content !== d.baseline && !persistDraftNow(path)) keep = keep || "its agent is gone and the draft could not be stored in this browser";
+      }
+    }
+    if (keep) { strandOrphanPane(wrap, keep); continue; }
+    const handle = wrap.previousElementSibling;
+    if (handle && handle.classList.contains("split-handle")) handle.remove();
+    wrap.remove();
+    orphanSplitPanes.delete(wrap);
+    released++;
+  }
+  return released;
+}
+
 // Atomic server-side: DELETE { index, value } under the same per-agent lock as
 // append. 409 means the array drifted since this render (a concurrent CLI append /
 // another tab's remove) — refetch and re-render so the next click operates on fresh
@@ -1103,45 +1315,15 @@ async function removeArtifact(idx) {
   const j = await res.json();
 
   // ── local cleanup: tabs, splits, cache, mtime watches ──
-  if (removed.type === "dir") {
-    // Forget the group's toggle + listing cache: a future re-add of the same
-    // folder must start from the default (collapsed), not the old override.
-    collapsedArtFolders[sessionId]?.delete(`dirart:${value}`);
-    dirArtCache.delete(`${sessionId}|${value}`);
-  }
+  // A removed folder's toggle + listing cache go in adoptArtifacts
+  // (forgetRemovedDirArts): a future re-add starts from the default.
   const tabId = `artifact:${idx}`;
   // Stop marimo/jupyter for the removed artifact while the OLD array can still
   // resolve its index, then adopt the server's array as authoritative.
   stopArtifactServer(s, tabId);
-  s.artifacts = j.artifacts || [];
-  const open = openTabsPerSession[sessionId];
-  if (open) {
-    const newOpen = new Set();
-    open.forEach((t) => {
-      if (t.startsWith("artifact:")) {
-        const ti = parseInt(t.split(":")[1]);
-        if (ti < idx) newOpen.add(t);
-        else if (ti > idx) newOpen.add(`artifact:${ti - 1}`);
-      } else { newOpen.add(t); }
-    });
-    openTabsPerSession[sessionId] = newOpen;
-  }
-  // Artifact cache keys embed the index — entries at/after the removed slot would
-  // show the wrong artifact after the splice; drop them (they re-render lazily).
-  for (const [key, entry] of [...artifactCache]) {
-    const m = key.match(/^(.+):artifact:(\d+)$/);
-    if (!m || m[1] !== sessionId) continue;
-    if (parseInt(m[2]) >= idx) {
-      if (entry.el?._mtimePoller) clearInterval(entry.el._mtimePoller);
-      if (entry.el?.parentNode) entry.el.parentNode.removeChild(entry.el);
-      artifactCache.delete(key);
-    }
-  }
-  if (sessionId === activeSessionId && typeof activeTab === "string" && activeTab.startsWith("artifact:")) {
-    const ti = parseInt(activeTab.split(":")[1]);
-    if (ti === idx) activeTab = "terminal";
-    else if (ti > idx) activeTab = `artifact:${ti - 1}`;
-  }
+  // The server's array is authoritative and may differ from "old minus idx"
+  // (a concurrent append): tabs, splits and cache follow it by value.
+  adoptArtifacts(s, j.artifacts || []);
   render(); // rebuilds header/splits and restarts mtime polling for the new layout
   saveUIState();
 }
@@ -1166,6 +1348,7 @@ function toggleDirArtifact(sid, dir) {
   const set = (collapsedArtFolders[sid] ||= new Set());
   const key = `dirart:${dir}`;
   if (set.has(key)) set.delete(key); else set.add(key);
+  noteArtFolderToggle(sid, key);
   renderRightPanel(); // expanding kicks off the child fetch via dirArtChildren
 }
 
@@ -1849,7 +2032,7 @@ async function addArtifact(type, value, label, canonValue) {
     return { ok: false, error: msg };
   }
   const updated = await res.json();
-  s.artifacts = updated.artifacts || [];
+  adoptArtifacts(s, updated.artifacts || []);
   render();
   // Dir artifacts have no tab — the sidebar group is the result.
   if (type !== "dir" && sessionId === activeSessionId) {
