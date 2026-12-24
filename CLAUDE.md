@@ -553,7 +553,18 @@ npm test
 #                            (202 still queued), and anything posted after a queued entry queues behind it, re-checked under the
 #                            lock so a message cannot overtake a pick being judged (order kept); POST /interrupt sends Escape
 #                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else);
-#                            no tmux buffers / temp files / token left behind)
+#                            no tmux buffers / temp files / token left behind; usage limit (0 pure + 2g live): a claude agent blocked
+#                            "Usage limit" with no dialog (usageLimitBlock) holds ordinary entries until claude's statusline receipt
+#                            (<CLAUDE_CONFIG_DIR>/hadron-quota.json) shows a window at 100 % whose resets_at is ahead (quotaResetAt: the
+#                            LATEST such reset; under 100 % or none → unknown, nothing sent, no warning); once it passes the dispatcher sends
+#                            the head entry ONCE (usageReady; usageTriedFor = that reset) under the idleOnly screen checks — claude's empty ❯,
+#                            no dialog, no "Retrying in" banner (held, retried every 2 s) — the rest follow once claude took it, in order; landing
+#                            back on the limit waits for a LATER reset; usageResetAt/usageTriedFor are runtime-only (not on the record, dropped
+#                            on backend follow); wire `usageLimit: {resetsAt: ISO|null}` while so blocked, token-bearing list only; `handoffTo`
+#                            = the backends the handoff route would accept (handoffLauncher, memoised 2 s) on every list form, beside
+#                            handoffFrom — chat.js: queued row "Send when the limit resets · HH:MM" / "Waiting for the usage limit — reset time
+#                            unknown", live line "Continue in Codex / Cursor / Claude" buttons on a Usage limit block; app.js context menu
+#                            offers handoffTo)
 #   + test-dialog.js        (permission cards — server/dialog.js parseDialog over the pane: the dialog claude shows
 #                            (fixtures blocked-dialog-*-v2 from claude 2.1.304: Bash / Write / WebFetch permission, the
 #                            amend line after Tab, AskUserQuestion, plan approval, folder trust) → {kind permission|plan|
@@ -1173,6 +1184,12 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            the bar shows "gpt-6.1-sol" / "High", pickers off with "switch … in its terminal", the menu has no
 #                            rows, the composer says "Message codex"; a codex agent whose rollout is not there yet says "waiting
 #                            for codex's first turn")
+#   + test/e2e/m39-usage-limit.js (a usage-limit block in the chat view, client half — the sessions poll rewritten in the page
+#                            (page.route) to a claude-style block: state blocked "Usage limit", usageLimit {resetsAt}, handoffTo, a queued
+#                            entry → the row reads "Send when the limit resets · HH:MM" (local time) with Send now kept, resetsAt null →
+#                            "Waiting for the usage limit — reset time unknown"; the live line has one "Continue in …" button per handoffTo
+#                            entry, a click POSTs /handoff {to} and a refusal shows "Handoff not done — …"; the context menu offers exactly
+#                            handoffTo; the server half is test-outbox.js 0 + 2g)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

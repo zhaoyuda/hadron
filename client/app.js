@@ -2555,7 +2555,9 @@ function handoffMenuItem(s) {
   const from = s.handoffFrom; // the server's verdict: null for shell, Pi, other launcher kinds
   if (!from || !HANDOFF_LABEL[from]) return "";
   const busy = s.state === "working";
-  return Object.keys(HANDOFF_LABEL).filter((to) => to !== from).map((to) => {
+  // s.handoffTo: the backends the server would accept (a launcher found for each).
+  const targets = Array.isArray(s.handoffTo) ? s.handoffTo : Object.keys(HANDOFF_LABEL);
+  return targets.filter((to) => to !== from && HANDOFF_LABEL[to]).map((to) => {
     const title = busy ? "It is in the middle of a turn — let it finish or stop it first"
       : `Hand the work to ${HANDOFF_PROGRAM[to]} in the same folder: a handoff from the checkpoint, last exchanges and git changes goes in as the linked agent's first message, and this one is parked`;
     return `<div class="cm-item${busy ? " disabled" : ""}" data-action="${busy ? "" : "handoff"}" data-to="${to}" data-sid="${s.id}" title="${esc(title)}">Continue in ${HANDOFF_LABEL[to]}</div>`;

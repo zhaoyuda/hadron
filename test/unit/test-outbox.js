@@ -18,6 +18,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
+import { quotaResetAt, trackUsageLimit, usageReady, usageWire, usageLimitBlock } from "../../server/outbox.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -52,7 +53,7 @@ writeFileSync(join(HOME, ".bashrc"), `export PATH="${FIX}:$PATH"\n`);
 const FIXTURE = join(FIX, "claude");
 const DLG = join(T, "dialog.txt");
 // claude refusing a turn at its empty prompt / a block claude is still retrying (state-detector fixtures).
-for (const [to, from] of [["model.txt", "blocked-model-issue.txt"], ["ratelim.txt", "blocked-retry-banner-dot-in-message.txt"]]) {
+for (const [to, from] of [["model.txt", "blocked-model-issue.txt"], ["ratelim.txt", "blocked-retry-banner-dot-in-message.txt"], ["usage.txt", "blocked-out-of-credits.txt"], ["usageretry.txt", "blocked-retry-banner-truncated-head.txt"]]) {
   writeFileSync(join(T, to), readFileSync(new URL(`./fixtures/state-detector/${from}`, import.meta.url), "utf-8").split("\n").filter((l) => l.trim()).slice(-14).join("\n") + "\n");
 }
 // claude's Bash permission dialog (the blocked-dialog-bash-v2 shape) — what the
@@ -93,6 +94,8 @@ while IFS= read -r line; do
   if [ "$line" = HINT ]; then printf '\\e[2J\\e[H\\n❯\\302\\240\\e[2mtry this\\e[0m\\n'; continue; fi
   if [ "$line" = MODELERR ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/model.txt"; continue; fi
   if [ "$line" = RATELIM ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/ratelim.txt"; continue; fi
+  if [ "$line" = USAGE ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/usage.txt"; continue; fi
+  if [ "$line" = USAGERETRY ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/usageretry.txt"; continue; fi
   if [ "$line" = NOPROMPT ]; then printf '\\e[2J\\e[Hplain output, no prompt\\n'; continue; fi
   if [ "$line" = STALE ]; then printf '\\e[2J\\e[H\\n✻ Thinking… (3s · 12 tokens)\\n\\n❯ \\n'; continue; fi
   printf '%s\\n' "$line" >> "$LOG"; printf '\\n❯ \\n'
@@ -185,7 +188,43 @@ const onDisk = (id) => JSON.parse(readFileSync(join(WS, ".hadron", "agents", `${
 let seq = 0;
 const rid = () => `t-${Date.now().toString(36)}-${++seq}`;
 
+// claude's statusline receipt (server/quota.js) in the server's config dir
+// (HOME/.claude — the server's CLAUDE_CONFIG_DIR default under the test HOME).
+const RECEIPT = join(HOME, ".claude", "hadron-quota.json");
+function writeReceipt(fiveHour) {
+  mkdirSync(dirname(RECEIPT), { recursive: true });
+  writeFileSync(RECEIPT, JSON.stringify({ at: new Date().toISOString(), rate_limits: { five_hour: fiveHour } }));
+}
+
+function pureUsage() {
+  console.log("\n0. usage-limit reset (pure): quotaResetAt / trackUsageLimit / usageReady");
+  const now = 1_800_000_000_000;
+  const q = (...w) => ({ windows: w });
+  ok(quotaResetAt(null, now) === null && quotaResetAt(q(), now) === null, "no receipt / no windows → unknown");
+  ok(quotaResetAt(q({ usedPct: 80, resetsAt: now / 1000 + 600 }), now) === null, "a window under 100 % says nothing about the block");
+  ok(quotaResetAt(q({ usedPct: 100, resetsAt: now / 1000 - 5 }), now) === null, "a reset already passed is no reset to wait for");
+  ok(quotaResetAt(q({ usedPct: 100, resetsAt: now / 1000 + 600 }, { usedPct: 100, resetsAt: now / 1000 + 9000 }, { usedPct: 40, resetsAt: now / 1000 + 99999 }), now) === now + 9000 * 1000,
+    "two windows used up → the LATER reset (both must have reset)");
+  const s = { state: "blocked", blockReason: "Usage limit" };
+  ok(usageLimitBlock(s) && !usageLimitBlock({ ...s, backend: "cursor" }) && !usageLimitBlock({ ...s, dialog: { key: "x" } }) && !usageLimitBlock({ ...s, blockReason: "Model unavailable" }),
+    "usageLimitBlock: claude only, no dialog, Usage limit only");
+  trackUsageLimit(s, null, now);
+  ok(!s.usageResetAt && !usageReady(s, now) && usageWire(s).resetsAt === null, "unknown reset → not ready, wire says null");
+  trackUsageLimit(s, q({ usedPct: 100, resetsAt: now / 1000 + 60 }), now);
+  ok(s.usageResetAt === now + 60000 && !usageReady(s, now) && usageReady(s, now + 60000), "known reset → ready once it has passed");
+  ok(usageWire(s).resetsAt === new Date(now + 60000).toISOString(), "…the wire carries it as ISO");
+  s.usageTriedFor = s.usageResetAt; // one attempt made
+  ok(!usageReady(s, now + 120000) && usageWire(s).resetsAt === null, "tried for that reset → never again for it");
+  trackUsageLimit(s, q({ usedPct: 100, resetsAt: (now + 60000) / 1000 }), now);
+  ok(!usageReady(s, now + 120000), "the same reset read again → still not ready");
+  trackUsageLimit(s, q({ usedPct: 100, resetsAt: now / 1000 + 600 }), now + 120000);
+  ok(usageReady(s, now + 600000) && !usageReady(s, now + 599000), "a LATER reset → one new attempt once it passes");
+  s.state = "idle"; trackUsageLimit(s, null, now);
+  ok(s.usageResetAt === undefined && usageWire(s) === undefined, "out of the block → the reset is forgotten, nothing on the wire");
+}
+
 async function main() {
+  pureUsage();
   bootServer();
   await waitForServer();
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();
@@ -412,6 +451,72 @@ async function main() {
   await until(async () => ["idle", "done"].includes((await listed(id))?.state), 8000);
   const v1 = await msg(id, { text: "x", requestId: rid(), when: "later" });
   ok(v1.status === 400 && /idle/.test(v1.json.error), `when:"later" → 400 naming the choices (${v1.status})`);
+
+  console.log("\n2g. usage limit: the queue goes out once the receipt's reset has passed — once per reset");
+  await until(async () => ["idle", "done"].includes((await listed(id))?.state), 8000);
+  const sAt = await listed(id);
+  ok(Array.isArray(sAt.handoffTo) && sAt.handoffTo.includes("cursor") && !sAt.handoffTo.includes("claude"),
+    `handoffTo lists the backends the route would accept (${JSON.stringify(sAt.handoffTo)})`);
+  ok(sAt.usageLimit === undefined, "no usageLimit on the wire at the prompt");
+  rmSync(RECEIPT, { force: true });
+  tmuxS(["send-keys", "-t", paneOf(id), "USAGE", "Enter"]);
+  ok(await until(async () => (await listed(id))?.blockReason === "Usage limit", 8000), "the out-of-credits screen reads blocked · Usage limit");
+  await sleep(3500); // past the settle window of the last handed entry
+  const u1 = rid(), u2 = rid();
+  a = await msg(id, { text: "usage-first", requestId: u1, when: "auto" });
+  b = await msg(id, { text: "usage-second", requestId: u2, when: "auto" });
+  ok(a.status === 202 && b.status === 202, `ordinary messages queue on the usage limit (${a.status} ${b.status})`);
+  let sl = await listed(id);
+  ok(sl.usageLimit && sl.usageLimit.resetsAt === null, `no receipt → usageLimit.resetsAt null (${JSON.stringify(sl.usageLimit)})`);
+  const anon = (await (await fetch(`${BASE}/api/sessions`)).json()).find((x) => x.id === id);
+  ok(anon && anon.usageLimit === undefined && !("usageResetAt" in anon), "the open GET carries no usageLimit");
+  writeReceipt({ used_percentage: 60, resets_at: Math.floor(Date.now() / 1000) + 2 });
+  await sleep(3500);
+  ok(!typed().includes("usage-first") && (await listed(id)).usageLimit?.resetsAt === null, "a receipt under 100 % → reset unknown, nothing sent");
+  const resetAt = Math.floor(Date.now() / 1000) + 4;
+  writeReceipt({ used_percentage: 100, resets_at: resetAt });
+  ok(await until(async () => (await listed(id))?.usageLimit?.resetsAt === new Date(resetAt * 1000).toISOString(), 3000), "a used-up window → the wire says when it resets");
+  ok(!typed().includes("usage-first") && (await outbox(id)).find((e) => e.id === u1)?.state === "queued", "…still queued before the reset");
+  ok(!onDisk(id).usageResetAt && !onDisk(id).usageTriedFor && !onDisk(id).usageLimit, "…runtime only — nothing about it on the record");
+  ok(await until(() => typed().includes("usage-first"), 10000), "the reset passed → the head entry is delivered");
+  await sleep(1500);
+  ok(typed().filter((l) => l === "usage-first").length === 1, "…exactly once");
+  ok(await until(() => typed().includes("usage-second"), 10000) && typed().indexOf("usage-first") < typed().indexOf("usage-second"), "…and the next one follows, in order, once claude took the first");
+  // claude answers with the limit again: the same reset is never retried.
+  await until(async () => ["idle", "done"].includes((await listed(id))?.state), 8000);
+  tmuxS(["send-keys", "-t", paneOf(id), "USAGE", "Enter"]);
+  ok(await until(async () => (await listed(id))?.blockReason === "Usage limit", 8000), "back on the usage limit");
+  await sleep(3500);
+  const u3 = rid();
+  a = await msg(id, { text: "usage-third", requestId: u3, when: "auto" });
+  await sleep(3000);
+  ok(a.status === 202 && !typed().includes("usage-third"), `landed back on the limit → not retried for the reset already tried (${a.status})`);
+  ok((await listed(id)).usageLimit?.resetsAt === null, "…the wire says the reset is unknown again");
+  const later = Math.floor(Date.now() / 1000) + 3;
+  writeReceipt({ used_percentage: 100, resets_at: later });
+  ok(await until(async () => (await listed(id))?.usageLimit?.resetsAt === new Date(later * 1000).toISOString(), 3000), "a LATER reset is known");
+  ok(await until(() => typed().includes("usage-third"), 10000), "…delivered once that one passes");
+  await until(async () => ["idle", "done"].includes((await listed(id))?.state), 8000);
+  // claude still retrying on its own ("✻ … · Retrying in"): a turn — held under the lock.
+  tmuxS(["send-keys", "-t", paneOf(id), "USAGERETRY", "Enter"]);
+  ok(await until(async () => (await listed(id))?.blockReason === "Usage limit", 8000), "the retry-banner screen reads blocked · Usage limit");
+  await sleep(3500);
+  const u4 = rid();
+  a = await msg(id, { text: "usage-retrying", requestId: u4, when: "auto" });
+  const soon = Math.floor(Date.now() / 1000) + 2;
+  writeReceipt({ used_percentage: 100, resets_at: soon });
+  await sleep(6000);
+  ok(a.status === 202 && !typed().includes("usage-retrying") && (await outbox(id)).find((e) => e.id === u4)?.state === "queued",
+    "reset passed but claude's retry banner is up → held, nothing typed");
+  // A dialog on screen: the block is "Needs input", no usage-limit delivery.
+  tmuxS(["send-keys", "-t", paneOf(id), "DIALOG", "Enter"]);
+  ok(await until(async () => (await listed(id))?.dialog, 8000), "a dialog replaces the usage block");
+  sl = await listed(id);
+  ok(sl.usageLimit === undefined && !typed().includes("usage-retrying"), "…no usageLimit on the wire, nothing typed into the dialog");
+  ok((await api("DELETE", `/api/sessions/${id}/outbox/${u4}`)).status === 200, "…the held entry can be cancelled");
+  rmSync(RECEIPT, { force: true });
+  tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);
+  await until(async () => ["idle", "done"].includes((await listed(id))?.state), 8000);
 
   console.log("\n2f. /interrupt — Escape only into a running turn, judged under the lock");
   await until(async () => ["idle", "done"].includes((await listed(id))?.state), 8000);

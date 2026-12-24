@@ -151,5 +151,35 @@ export const heldBehind = (s, entry, earlier, isStale) => earlier.some((o) => o.
 export const entryReady = (s, verdictSeen, e) => (e?.idleOnly ? Boolean(verdictSeen) && switchable(s) : dispatchable(s, verdictSeen));
 // A paste handed this recently may have started a turn the detector has not
 // read yet: an idleOnly entry waits it out.
+// A claude agent blocked on "Usage limit" at its empty prompt (no dialog) waits
+// for the quota to reset — claude does not retry such a turn on its own, so the
+// block never clears by itself. Hadron learns the reset time from claude's
+// statusline receipt (server/quota.js): the latest `resetsAt` of a window used
+// up to 100 %. A window under 100 % says nothing about this block, and no such
+// window = reset time unknown: the queue stays as it is.
+export const usageLimitBlock = (s) => !s.backend && s.state === "blocked" && s.blockReason === "Usage limit" && !s.dialog;
+export function quotaResetAt(quota, now = Date.now()) {
+  let best = null;
+  for (const w of quota?.windows || []) {
+    if (typeof w?.usedPct !== "number" || w.usedPct < 100 || typeof w.resetsAt !== "number") continue;
+    const ms = w.resetsAt * 1000;
+    if (ms > now && (best === null || ms > best)) best = ms;
+  }
+  return best;
+}
+// Runtime-only, on the session: usageResetAt = the reset Hadron waits for (ms);
+// usageTriedFor = the reset a delivery was last attempted for. One attempt per
+// reset: a delivery that lands back on the limit waits for a LATER reset.
+export function trackUsageLimit(s, quota, now = Date.now()) {
+  if (!usageLimitBlock(s)) { delete s.usageResetAt; return; }
+  const r = quotaResetAt(quota, now);
+  if (r && r > (s.usageTriedFor || 0) && r > (s.usageResetAt || 0)) s.usageResetAt = r;
+}
+export const usageReady = (s, now = Date.now()) =>
+  usageLimitBlock(s) && Boolean(s.usageResetAt) && now >= s.usageResetAt && s.usageResetAt > (s.usageTriedFor || 0);
+// The wire's picture: the reset still ahead (or reached and not yet tried), null = unknown.
+export const usageWire = (s) =>
+  usageLimitBlock(s) ? { resetsAt: s.usageResetAt && s.usageResetAt > (s.usageTriedFor || 0) ? new Date(s.usageResetAt).toISOString() : null } : undefined;
+
 export const IDLE_SETTLE_MS = 3000;
 export const recentlyHanded = (list, now = Date.now()) => (Array.isArray(list) ? list : []).some((e) => e.state === "handed" && e.handedAt && now - Date.parse(e.handedAt) < IDLE_SETTLE_MS);

@@ -302,6 +302,23 @@ function renderChatView(el, s) {
       if (sess.dialog && sess.dialog.key) { live.innerHTML = `<span class="chat-live-dot chat-live-dot-warn"></span>Needs input · answer below`; return; }
       live.innerHTML = `<span class="chat-live-dot chat-live-dot-warn"></span>Needs input — ${esc(sess.blockReason || "claude is waiting in the terminal")} · <span class="chat-open-primary" title="The dialog is in the terminal">Open Primary</span>`;
       live.querySelector(".chat-open-primary").addEventListener("click", () => { if (typeof switchTab === "function") switchTab("terminal"); });
+      // A usage limit is no dead end: the work can go on in another CLI the
+      // server would hand off to (sess.handoffTo — the route's own launcher lookup).
+      if (sess.blockReason === "Usage limit" && Array.isArray(sess.handoffTo) && sess.handoffTo.length && typeof handOff === "function") {
+        for (const to of sess.handoffTo) {
+          const b = document.createElement("button");
+          b.className = "chat-handoff-btn";
+          b.dataset.to = to;
+          b.textContent = `Continue in ${CHAT_HANDOFF_LABEL[to] || to}`;
+          b.disabled = Boolean(m.handingOff);
+          b.addEventListener("click", async () => {
+            if (m.handingOff) return;
+            m.handingOff = true; drawLive();
+            try { await handOff(sessionId, to); } finally { m.handingOff = false; drawLive(); }
+          });
+          live.appendChild(b);
+        }
+      }
       return;
     }
     live.className = "chat-live";
@@ -1263,6 +1280,7 @@ function chatCap(s) { return s === "xhigh" ? "XHigh" : s.charAt(0).toUpperCase()
 // "claude-opus-5-5" → "Opus 5.5", "claude-fable-5-1[1m]" → "Fable 5.1 (1M context)";
 // a label claude printed ("Opus 5.5 (1M context)") is shown as it is.
 // Mirrors server/outbox.js SWITCH_BLOCKS.
+const CHAT_HANDOFF_LABEL = { claude: "Claude", cursor: "Cursor", codex: "Codex" };
 const CHAT_SWITCH_BLOCKS = new Set(["Model unavailable", "Usage limit", "Context full", "Login needed"]);
 function chatModelLabel(model) {
   if (!model) return "";
@@ -1467,10 +1485,20 @@ function chatComposer(el, m, sessionId, { list }) {
   if (!m.outbox) m.outbox = new Map();
   if (!m.outboxGone) m.outboxGone = new Map();
   let obSig = "";
+  // Blocked on claude's usage limit: the server sends the queue once the reset
+  // it read from claude's statusline receipt has passed (usageLimit.resetsAt).
+  const usageLabel = () => {
+    const u = sess()?.usageLimit;
+    if (!u) return "";
+    const t = u.resetsAt ? new Date(u.resetsAt) : null;
+    return t && Number.isFinite(t.getTime())
+      ? `Send when the limit resets · ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`
+      : "Waiting for the usage limit — reset time unknown";
+  };
   const label = (row) => {
     switch (row.state) {
       case "pending": case "sending": return "Sending…";
-      case "queued": return row.stale ? "Written for an earlier conversation — held" : row.idleOnly ? (row.text.startsWith("!") ? "Runs once claude is at its prompt" : /^\/(model|effort)\b/.test(row.text) ? "Switches once claude is at its prompt" : row.text.startsWith("/") ? "Runs once claude is at its prompt" : "Sends once claude is at its prompt") : "Send after this turn";
+      case "queued": return row.stale ? "Written for an earlier conversation — held" : row.idleOnly ? (row.text.startsWith("!") ? "Runs once claude is at its prompt" : /^\/(model|effort)\b/.test(row.text) ? "Switches once claude is at its prompt" : row.text.startsWith("/") ? "Runs once claude is at its prompt" : "Sends once claude is at its prompt") : usageLabel() || "Send after this turn";
       case "handed":
         if (terminalOnly(row)) return "Handed to the terminal"; // no transcript to see it recorded in
         // Pasted while claude was working: claude takes it with its next step and
