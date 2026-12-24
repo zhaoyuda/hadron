@@ -121,6 +121,8 @@ const HOME = join(T, "home");
 const FIX = join(T, "bin");
 const WS = join(T, "ws");
 const LOG = join(T, "claude-keys.log");
+const LOG_TRUST = join(T, "claude-trust-keys.log");     // autostart into a folder-trust screen, answered
+const LOG_STUCK = join(T, "claude-stuck-keys.log");     // autostart into a folder-trust screen, never answered
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
 for (const d of [HOME, FIX, WS, join(WS, "a1"), join(WS, ".hadron")]) mkdirSync(d, { recursive: true });
 writeFileSync(join(HOME, ".profile"), `export PATH="${FIX}:$PATH"\n`);
@@ -130,7 +132,11 @@ writeFileSync(FIXTURE, readFileSync(join(REPO, "test", "e2e", "fixtures", "claud
 chmodSync(FIXTURE, 0o755);
 writeFileSync(join(WS, ".hadron", "config.json"), JSON.stringify({
   name: "dialog", groups: ["Workers"],
-  launchers: { "cc-fix": { argv: [FIXTURE, LOG], kind: "claude" } },
+  launchers: {
+    "cc-fix": { argv: [FIXTURE, LOG], kind: "claude" },
+    "cc-trust": { argv: [FIXTURE, LOG_TRUST, "trust"], kind: "claude" },
+    "cc-stuck": { argv: [FIXTURE, LOG_STUCK, "trust"], kind: "claude" },
+  },
 }, null, 2));
 const tenv = { ...process.env, PATH: `${FIX}:${process.env.PATH}`, HOME };
 delete tenv.TMUX;
@@ -138,13 +144,16 @@ function tmuxS(args) { return execFileSync("tmux", ["-S", SOCK, ...args], { enco
 function tmuxSafe(args) { try { return tmuxS(args).trim(); } catch { return null; } }
 const paneOf = (id) => `hadron-${WS_NAME}-${id}`;
 const paneCmd = (id) => tmuxSafe(["display-message", "-t", paneOf(id), "-p", "#{pane_current_command}"]);
-const keysLog = () => (existsSync(LOG) ? readFileSync(LOG, "utf-8") : "").split("\n").filter(Boolean);
+const keysLog = (file = LOG) => (existsSync(file) ? readFileSync(file, "utf-8") : "").split("\n").filter(Boolean);
+// what reached claude as text: the logged keys, %q quoting undone
+const typedText = (keys) => keys.map((t) => (t === "\\ " ? " " : t.replace(/^\$'(.*)'$/, "$1").replace(/^'(.*)'$/, "$1"))).join("");
 let server, TOKEN, serverLog = "";
 function bootServer() {
   const env = {
     ...process.env, PORT: String(PORT), HOME, SHELL: "/bin/bash", PATH: `${FIX}:${process.env.PATH}`,
     HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: "dialog-boot", INVOCATION_ID: "", XPC_SERVICE_NAME: "",
     HADRON_DIALOG_ANSWER_GRACE_MS: "1500",   // 10 s in prod; the grace test should not take 10 s
+    HADRON_CLAUDE_AUTOSTART_WAIT_MS: "15000", // 120 s in prod
   };
   delete env.TMUX; delete env.TMUX_PANE;
   server = spawn("node", [join(REPO, "server", "index.js"), WS], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -332,6 +341,82 @@ async function main() {
   ok(amendTrust.status === 409 && /cannot be amended/.test(amendTrust.json.error), `amend on a dialog without Tab → 409 (${amendTrust.status})`);
   const na = await fetch(`${BASE}/api/sessions/${id}/dialog/answer`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel", key: d.key }) });
   ok(na.status === 401 || na.status === 403, `no token → ${na.status}`);
+
+  console.log("\n9. legacy /message (hadron message) never types into a dialog");
+  await press(id, "1"); await idleAgain(id);              // the trust list from 7 answered
+  await press(id, "D"); d = await dialogUp(id);
+  let n0 = keysLog().length;
+  let m = await api("POST", `/api/sessions/${id}/message`, { text: "hello world" });
+  ok(m.status === 409 && /agent is showing a dialog \(Needs input\) — not sent/.test(m.json.error), `POST /message with the dialog up → 409 (${m.status} "${m.json?.error}")`);
+  await sleep(600);
+  ok(keysLog().length === n0, `…nothing was typed (${keysLog().slice(n0).join(",")})`);
+  m = await api("POST", `/api/sessions/${id}/message`, { text: "hello world", force: true });
+  ok(m.status === 409 && /showing a dialog/.test(m.json.error), `force does not answer a dialog either → 409 (${m.status})`);
+  {
+    const cliEnv = { ...process.env, HADRON_PORT: String(PORT), HADRON_TOKEN: TOKEN };
+    delete cliEnv.TMUX; delete cliEnv.TMUX_PANE;
+    let out = "", code = 0;
+    try { execFileSync("node", [join(REPO, "bin", "hadron.js"), "message", id, "hello world", "--raw"], { env: cliEnv, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }); }
+    catch (e) { code = e.status; out = String(e.stderr || "") + String(e.stdout || ""); }
+    ok(code === 1 && /→ 409: agent is showing a dialog \(Needs input\) — not sent/.test(out), `\`hadron message\` exits 1 and says why (${code}: ${out.trim().slice(0, 140)})`);
+  }
+  await sleep(400);
+  ok(keysLog().length === n0, `…still nothing typed after POST, force and the CLI (${keysLog().slice(n0).join(",")})`);
+  ok(d.key === (await listed(id)).dialog?.key && (await listed(id)).state === "blocked", "the dialog is still up, unanswered");
+  await press(id, "4"); await idleAgain(id); n0 = keysLog().length;
+  m = await api("POST", `/api/sessions/${id}/message`, { text: "hello world" });
+  ok(m.status === 200 && m.json.ok, `once the dialog is gone the same message is delivered (${m.status})`);
+  ok(await until(() => keysLog().at(-1) === "ENTER" && typedText(keysLog().slice(n0, -1)) === "hello world", 4000), `claude got "hello world" + Enter (${typedText(keysLog().slice(n0, -1))})`);
+  await idleAgain(id);
+
+  console.log("\n10. a dialog that comes up while the text lands gets no Enter");
+  await press(id, "P"); await until(() => keysLog().at(-1) === "P", 3000); n0 = keysLog().length; // the fixture draws the dialog on the next printable key
+  m = await api("POST", `/api/sessions/${id}/message`, { text: "hello again" });
+  ok(m.status === 409 && m.json.pasted === true && /pasted but Enter was not sent: agent is showing a dialog \(Needs input\)/.test(m.json.error), `legacy → 409 pasted:true (${m.status} "${m.json?.error}")`);
+  ok(!keysLog().slice(n0).includes("ENTER") && typedText(keysLog().slice(n0)) === "hello again", `…the text went in, no Enter (${keysLog().slice(n0).join(",")})`);
+  await dialogUp(id); await press(id, "4"); await idleAgain(id);
+  await press(id, "P"); await until(() => keysLog().at(-1) === "P", 3000); n0 = keysLog().length;
+  m = await api("POST", `/api/sessions/${id}/message`, { text: "one more", requestId: "dlg-held-1", when: "auto" });
+  ok(m.status === 409 && m.json.entry?.state === "uncertain" && /Enter was not sent: agent is showing a dialog/.test(m.json.entry?.error || ""), `outbox entry → uncertain, Enter not sent (${m.status} ${m.json?.entry?.state} "${m.json?.entry?.error}")`);
+  ok(!keysLog().slice(n0).includes("ENTER"), `…no Enter reached claude (${keysLog().slice(n0).join(",")})`);
+  await dialogUp(id); await press(id, "4"); await idleAgain(id);
+  await api("DELETE", `/api/sessions/${id}/outbox/dlg-held-1`);
+  n0 = keysLog().length;
+  m = await api("POST", `/api/sessions/${id}/message`, { text: "and again", requestId: "dlg-ok-1", when: "auto" });
+  ok(m.status === 200 && m.json.entry?.state === "handed" && await until(() => keysLog().at(-1) === "ENTER", 4000), `at the prompt the outbox entry is handed with its Enter (${m.status} ${m.json?.entry?.state})`);
+  await idleAgain(id);
+
+  console.log("\n11. the review trigger (/hadron-review) is not typed into a dialog");
+  writeFileSync(join(WS, "notes.md"), "# notes\n\nsome text\n");
+  await press(id, "D"); d = await dialogUp(id); n0 = keysLog().length;
+  ok((await api("POST", `/api/sessions/${id}/annotations`, { path: "notes.md", body: "tighten this" })).status === 201, "a comment is drafted");
+  const sent = await api("POST", `/api/sessions/${id}/annotations/send`);
+  ok(sent.status === 200 && sent.json.sent === 1 && /showing a dialog \(Needs input\) — nothing was typed/.test(sent.json.dispatchError || ""), `send → batch committed + dispatchError (${sent.status} "${sent.json?.dispatchError}")`);
+  await sleep(500);
+  ok(keysLog().length === n0 && (await listed(id)).dialog?.key === d.key, `…nothing typed, the dialog still up (${keysLog().slice(n0).join(",")})`);
+  await press(id, "4"); await idleAgain(id); n0 = keysLog().length;
+  const rd = await api("POST", `/api/sessions/${id}/annotations/retry-dispatch`);
+  ok(rd.status === 200 && rd.json.ok === true, `retry at the prompt → ok (${rd.status} ${JSON.stringify(rd.json).slice(0, 100)})`);
+  ok(await until(() => keysLog().at(-1) === "ENTER" && typedText(keysLog().slice(n0, -1)) === "/hadron-review", 4000), `claude got /hadron-review + Enter (${typedText(keysLog().slice(n0, -1))})`);
+  await idleAgain(id);
+
+  console.log("\n12. autostart waits for claude's empty prompt — a folder-trust screen never gets the task");
+  const TASK = "list the files please";
+  const t1 = await api("POST", "/api/sessions", { name: "dl-trust", cwd: join(WS, "a1"), launchCommand: "cc-trust", group: "Workers", autostart: true, task: TASK });
+  const t2 = await api("POST", "/api/sessions", { name: "dl-stuck", cwd: join(WS, "a1"), launchCommand: "cc-stuck", group: "Workers", autostart: true, task: TASK });
+  ok(t1.status === 201 && t2.status === 201, "two agents created on a launcher whose claude starts at the folder-trust list");
+  const tid = t1.json.id, sid = t2.json.id;
+  for (const x of [tid, sid]) tmuxSafe(["resize-window", "-t", paneOf(x), "-x", "130", "-y", "40"]);
+  ok(await until(() => paneCmd(tid) === "claude" && paneCmd(sid) === "claude", 15000), "both fixtures run as claude");
+  await sleep(5000);                                       // the old blind autostart typed at 4 s
+  ok(keysLog(LOG_TRUST).length === 0 && keysLog(LOG_STUCK).length === 0, `5 s in, nothing was typed into either trust screen (${keysLog(LOG_TRUST).join(",")} | ${keysLog(LOG_STUCK).join(",")})`);
+  await press(tid, "1");                                   // the operator answers the trust list in the terminal
+  ok(await until(() => keysLog(LOG_TRUST).at(-1) === "ENTER" && typedText(keysLog(LOG_TRUST).slice(1, -1)) === TASK, 6000), `answered: the task follows once the prompt is up (${keysLog(LOG_TRUST).join(",").slice(0, 80)})`);
+  ok(await until(() => /\[autostart\] .*dl-stuck|\[autostart\] [a-z0-9-]*: claude was showing a dialog/.test(serverLog), 20000), "never answered: the wait ends with one log line");
+  ok(keysLog(LOG_STUCK).length === 0, "…and the task was never typed into it");
+  const drow = ((await api("GET", "/api/doctor")).json.agents || []).find((x) => x.id === sid);
+  ok(drow && drow.finding?.level !== "green" && /autostart: claude was showing a dialog \(folder trust or a permission\?\) within 15 s — the task was not typed/.test(drow.finding?.message || ""), `doctor row says so (${drow?.finding?.level}: …${drow?.finding?.message?.slice(-140)})`);
+  ok(serverLog.split("[autostart]").length === 2, "warned once");
 
   console.log("\n8. hygiene");
   ok(!serverLog.includes(TOKEN), "server log carries no token");

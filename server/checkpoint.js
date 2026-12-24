@@ -142,10 +142,13 @@ export function verifyHookClaim({ panes, pane, hookPid, identity, parent, depth 
 //      registry, this is claude reporting its own conversation, not a guess.
 //      transcriptSeen is reset unless the caller proved the file exists.
 // Returns { accepted, changed, reason }. Mutates rt on acceptance only.
-export function applyHookClaim(rt, claim, { registry = null, pinned = new Set(["authoritative", "manual", "registry", "hook"]), fileExists = null } = {}) {
+// The watermark stored is the claim's `at` clamped to the server clock: a claim
+// stamped a little ahead (the route lets HOOK_CLOCK_SKEW_MS through) must not
+// refuse the genuine claim /clear makes right after it.
+export function applyHookClaim(rt, claim, { registry = null, pinned = new Set(["authoritative", "manual", "registry", "hook"]), fileExists = null, now = Date.now() } = {}) {
   if (Number.isFinite(rt.hookAt) && claim.at < rt.hookAt) return { accepted: false, changed: false, reason: "a newer SessionStart claim was already accepted for this pane" };
   if (registry && registry.status === "matched" && registry.sessionId !== claim.sessionId) return { accepted: false, changed: false, reason: "claude's session registry names a different (newer) session for this pane" };
-  rt.hookAt = claim.at;
+  rt.hookAt = Math.min(claim.at, now);
   rt.hookPid = claim.claudePid;
   if (rt.sessionId === claim.sessionId) {
     if (pinned.has(rt.confidence)) return { accepted: true, changed: false, reason: "same id, provenance kept" };

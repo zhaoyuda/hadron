@@ -548,6 +548,19 @@ function dialogAtBottom(rawLines, dialog) {
   return !!opt && dialog.options.some((o) => o.n === Number(opt[1]));
 }
 
+// claude: is a dialog up — one Enter (or a digit) would answer it? Either the
+// dialog parser reads one, or the detector reads the screen as blocked on
+// input ("Needs input": a permission / selection prompt, a question, the
+// prompt editor). An API-error block (Usage limit, Model unavailable, …) is
+// no dialog: typing at claude's prompt is how it is left. Shared by every
+// path that types into a claude pane: the outbox, legacy /message, the review
+// trigger, autostart — before the paste and again before the Enter.
+export function claudeDialogHold(lines) {
+  if (parseDialog(lines)) return "Needs input";
+  const snap = detectState(lines);
+  return snap.state === "blocked" && snap.blockReason === "Needs input" ? "Needs input" : null;
+}
+
 export function detectState(rawLines, opts = {}) {
   // ── Step 0: Alt-screen (full-screen TUI) short-circuit ──
   // When the pane is in the alternate screen buffer, it's a full-screen TUI

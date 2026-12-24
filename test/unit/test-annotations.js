@@ -1,15 +1,19 @@
 /**
  * Integration tests for the v0.8 annotation review loop (server/annotations.js + routes).
  *
- * Self-contained: boots its own Hadron server on a throwaway workspace + port,
- * runs assertions over HTTP, then tears everything down (server + tmux sessions).
+ * Self-contained: boots its own Hadron server on a throwaway workspace + port
+ * and a private tmux server (HADRON_TMUX_SOCKET), runs assertions over HTTP,
+ * then tears everything down (server + its tmux server). The agents that get a
+ * /hadron-review dispatch run test/e2e/fixtures/claude-m34.sh (a process named
+ * claude at its ❯ prompt, logging every key) — the trigger is typed only into
+ * claude at rest.
  *
  * Run: node test/unit/test-annotations.js
  * Requires: tmux on PATH.
  */
 import "./hadron-home.js"; // private HADRON_HOME before any server spawns
 import { spawn, execFileSync } from "child_process";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from "fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, chmodSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -30,6 +34,22 @@ function ok(cond, msg) {
 const WS = mkdtempSync(join(tmpdir(), "hadron-anno-"));
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
 let server, TOKEN;
+// Private tmux server: never the shared one this suite may run under.
+const FIX = mkdtempSync(join(tmpdir(), "hadron-anno-fix-"));
+const SOCK = join(FIX, "tmux.sock");
+delete process.env.TMUX; delete process.env.TMUX_PANE;
+const tmux = (args, opts = {}) => execFileSync("tmux", ["-S", SOCK, ...args], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], ...opts });
+const FIXTURE = join(FIX, "claude");
+writeFileSync(FIXTURE, readFileSync(join(__dirname, "..", "e2e", "fixtures", "claude-m34.sh"), "utf-8"));
+chmodSync(FIXTURE, 0o755);
+const LOGS = { b: join(FIX, "b.keys"), c: join(FIX, "c.keys"), d: join(FIX, "d.keys") };
+mkdirSync(join(WS, ".hadron"), { recursive: true });
+writeFileSync(join(WS, ".hadron", "config.json"), JSON.stringify({
+  name: WS_NAME,
+  launchers: Object.fromEntries(Object.entries(LOGS).map(([k, log]) => [`cc-${k}`, { argv: [FIXTURE, log, "idle"], kind: "claude" }])),
+}, null, 2));
+// What the fixture claude was typed: its key log joined back into text.
+const typed = (log) => existsSync(log) ? readFileSync(log, "utf-8").split("\n").filter(Boolean).map((t) => t === "ENTER" ? "\n" : t.replace(/^\$'(.*)'$/, "$1").replace(/\\(.)/g, "$1")).join("") : "";
 
 function authHeaders(extra = {}) {
   return { "Content-Type": "application/json", "x-hadron-token": TOKEN, "Origin": ORIGIN, ...extra };
@@ -39,22 +59,23 @@ const POST = (p, body) => fetch(`${BASE}${p}`, { method: "POST", headers: authHe
 const PATCH = (p, body) => fetch(`${BASE}${p}`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify(body ?? {}) });
 const DEL = (p) => fetch(`${BASE}${p}`, { method: "DELETE", headers: authHeaders() });
 
-async function createAgent(name) {
-  const r = await POST("/api/sessions", { name, launchCommand: "shell" });
+async function createAgent(name, launchCommand = "shell") {
+  const r = await POST("/api/sessions", { name, launchCommand, ...(launchCommand === "shell" ? {} : { autostart: true }) });
   if (r.status !== 201) throw new Error(`agent create failed: ${r.status}`);
   const id = (await r.json()).id;
   // tmux 3.4 sizes a new detached session from the server's LATEST client (a
   // 10-column hidden web terminal on the developer's tmux makes every new pane
   // 10x5, where readline hard-wraps a literal like /hadron-review across rows).
   // Give this throwaway pane a real width so capture-pane sees whole lines.
-  try { execFileSync("tmux", ["resize-window", "-t", `hadron-${WS_NAME}-${id}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
+  try { tmux(["resize-window", "-t", `hadron-${WS_NAME}-${id}`, "-x", "120", "-y", "30"]); } catch {}
+  if (launchCommand !== "shell") for (let i = 0; i < 50 && !capturePane(id).includes("❯"); i++) await sleep(200);
   return id;
 }
 const annUrl = (id, rest = "") => `/api/sessions/${id}/annotations${rest}`;
 
 function capturePane(agentId) {
   try {
-    return execFileSync("tmux", ["capture-pane", "-t", `hadron-${WS_NAME}-${agentId}`, "-p"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    return tmux(["capture-pane", "-t", `hadron-${WS_NAME}-${agentId}`, "-p"]);
   } catch { return ""; }
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -68,11 +89,7 @@ async function waitForServer() {
 }
 
 function killTmux() {
-  try {
-    const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim().split("\n").filter((n) => n.includes(`hadron-${WS_NAME}`));
-    for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-  } catch {}
+  try { tmux(["kill-server"]); } catch {}
 }
 
 // Pure rail layout (client/ann-rail-layout.js, comment-rail-spec R3) — no server needed.
@@ -192,7 +209,7 @@ function railLayoutTests() {
 async function main() {
   railLayoutTests();
   server = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", HADRON_TMUX_SOCKET: SOCK, TMUX: "" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
@@ -200,10 +217,11 @@ async function main() {
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();
 
   const A = await createAgent("anno-a"); // CRUD + relocation + corrupted sidecar
-  const B = await createAgent("anno-b"); // batch lifecycle: send / resolve / reopen
-  const C = await createAgent("anno-c"); // purge scope + no-draft send
-  const D = await createAgent("anno-d"); // dispatch failure + retry
+  const B = await createAgent("anno-b", "cc-b"); // batch lifecycle: send / resolve / reopen
+  const C = await createAgent("anno-c", "cc-c"); // purge scope + no-draft send
+  const D = await createAgent("anno-d", "cc-d"); // dispatch failure + retry
   const E = await createAgent("anno-e"); // normalized relocation fallback (D5)
+  const F = await createAgent("anno-f"); // a bare shell: the trigger is never typed
 
   console.log("\n[CRUD]");
   let cid;
@@ -390,8 +408,8 @@ async function main() {
     ok(batchIds.size === 1 && /^b_\d+_[a-z0-9]{4}$/.test([...batchIds][0]), "drafts across 2 files share ONE batchId");
     ok(list.comments.every((c) => c.state === "sent" && c.sentAt), "all drafts stamped sent + sentAt");
     ok(list.summary.sent === 2 && list.summary.currentBatchId === [...batchIds][0], "summary counts span files; currentBatchId set");
-    await sleep(400);
-    ok(capturePane(B).includes("/hadron-review"), "send dispatched literal /hadron-review into the agent pane");
+    await sleep(600);
+    ok(typed(LOGS.b) === "/hadron-review\n", `send typed /hadron-review + Enter into claude once (${JSON.stringify(typed(LOGS.b))})`);
   }
 
   console.log("\n[transition whitelist]");
@@ -436,7 +454,7 @@ async function main() {
     const j0 = await (await POST(annUrl(C, "/send"))).json();
     ok(j0.ok && j0.sent === 0, "send with no drafts → {ok, sent:0}");
     await sleep(300);
-    ok(!capturePane(C).includes("/hadron-review"), "no-draft send did not dispatch send-keys");
+    ok(typed(LOGS.c) === "", "no-draft send did not dispatch send-keys");
 
     const c1 = (await (await POST(annUrl(C), { path: "c.md", body: "one" })).json()).comment.id;
     const c2 = (await (await POST(annUrl(C), { path: "c.md", body: "two" })).json()).comment.id;
@@ -458,7 +476,7 @@ async function main() {
 
   console.log("\n[dispatch failure + retry]");
   {
-    execFileSync("tmux", ["kill-session", "-t", `hadron-${WS_NAME}-${D}`]);
+    tmux(["kill-session", "-t", `hadron-${WS_NAME}-${D}`]);
     await POST(annUrl(D), { path: "d.md", body: "fix it" });
     const j = await (await POST(annUrl(D, "/send"))).json();
     ok(j.ok && j.sent === 1 && j.dispatchError, "send with dead tmux → batch committed (sent:1) + dispatchError returned");
@@ -466,12 +484,21 @@ async function main() {
     ok(list.comments.length === 1 && list.summary.dispatchError, "dispatchError persisted in manifest summary");
     const jr = await (await POST(annUrl(D, "/retry-dispatch"))).json();
     ok(jr.ok === false && jr.dispatchError, "retry while tmux still dead → ok:false + dispatchError");
-    execFileSync("tmux", ["new-session", "-d", "-s", `hadron-${WS_NAME}-${D}`, "-x", "80", "-y", "24"]);
-    try { execFileSync("tmux", ["resize-window", "-t", `hadron-${WS_NAME}-${D}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
+    tmux(["new-session", "-d", "-s", `hadron-${WS_NAME}-${D}`, "-x", "120", "-y", "30", FIXTURE, LOGS.d, "idle"]);
+    for (let i = 0; i < 50 && !capturePane(D).includes("❯"); i++) await sleep(200);
     const jr2 = await (await POST(annUrl(D, "/retry-dispatch"))).json();
     ok(jr2.ok === true && jr2.summary.dispatchError === null, "retry after tmux back → ok, dispatchError cleared");
+    await sleep(600);
+    ok(typed(LOGS.d) === "/hadron-review\n", `retry typed /hadron-review + Enter into claude (${JSON.stringify(typed(LOGS.d))})`);
+  }
+
+  console.log("\n[dispatch into a bare shell is refused]");
+  {
+    await POST(annUrl(F), { path: "f.md", body: "fix it" });
+    const j = await (await POST(annUrl(F, "/send"))).json();
+    ok(j.ok && j.sent === 1 && /not running — its pane is at a \w+ prompt/.test(j.dispatchError || ""), `send to a shell pane → batch committed + dispatchError (${j.dispatchError})`);
     await sleep(400);
-    ok(capturePane(D).includes("/hadron-review"), "retry re-sent /hadron-review into the pane");
+    ok(!capturePane(F).includes("/hadron-review"), "nothing typed into the shell");
   }
 
   console.log(`\n${failed === 0 ? "PASS" : "FAIL"}: ${passed} passed, ${failed} failed`);
@@ -483,5 +510,6 @@ main()
     if (server) try { server.kill("SIGKILL"); } catch {}
     killTmux();
     try { rmSync(WS, { recursive: true, force: true }); } catch {}
+    try { rmSync(FIX, { recursive: true, force: true }); } catch {}
     process.exit(failed === 0 ? 0 : 1);
   });

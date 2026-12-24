@@ -470,7 +470,16 @@ export async function performResume(session, tmuxName, { deliver, save, generati
   // the same wrapper, not bare claude — the provider config lives in it).
   // shellQuoteArgv: the line is re-parsed by the pane's shell, so argv boundaries
   // must be quoted through it. sessionId is UUID-validated by decideResume.
-  deliver(tmuxName, `${shellQuoteArgv(launchArgv)} ${cursor?.resumeFlag || "--resume"} ${decision.sessionId}`, true);
+  try {
+    await deliver(tmuxName, `${shellQuoteArgv(launchArgv)} ${cursor?.resumeFlag || "--resume"} ${decision.sessionId}`, true);
+  } catch (e) {
+    // the launch line never reached the pane (tmux error, a shell guard): the
+    // attempt is spent and says so — the id stays on disk only
+    rt.restoreAttempt.state = "failed";
+    save(session);
+    log(`[resume] ${session.id}: the resume line could not be typed (${e.message}) (confidence ${rt.confidence || "ambiguous"})`);
+    return { resume: true, failed: true };
+  }
 
   // Wait for the TUI to own the pane before declaring ready (and before any
   // resumeCommand — pasting into a bash prompt would be shell execution).
@@ -493,8 +502,12 @@ export async function performResume(session, tmuxName, { deliver, save, generati
   const cmd = !cursor && typeof session.resumeCommand === "string" ? session.resumeCommand.replace(/[\x00-\x1f\x7f]/g, "").trim() : "";
   if (cmd) {
     await sleep(6000); // let the resumed conversation finish loading
-    deliver(tmuxName, cmd, true);
-    log(`[resume] ${session.id}: sent resumeCommand ${JSON.stringify(cmd)}`);
+    try {
+      await deliver(tmuxName, cmd, true);
+      log(`[resume] ${session.id}: sent resumeCommand ${JSON.stringify(cmd)}`);
+    } catch (e) {
+      log(`[resume] ${session.id}: resumeCommand ${JSON.stringify(cmd)} could not be typed (${e.message})`);
+    }
   }
   return { resume: true, ready: true };
 }

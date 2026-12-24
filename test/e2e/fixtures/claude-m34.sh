@@ -8,14 +8,18 @@
 # next answer" (a retried tool: the result line above, the dialog below, no
 # idle screen in between); I arms "swallow the next answer" (the keystroke is
 # logged, the screen does not change); M shows a "Needs input" screen that is
-# no dialog (a y/n question with no option list).
+# no dialog (a y/n question with no option list); P arms "show the dialog on
+# the next printable key" (a dialog that comes up while a paste lands: the rest
+# of the paste is logged, not drawn). An optional second argument picks the
+# first screen: idle (the ❯ prompt) or trust (the folder-trust list); default
+# the Bash dialog.
 if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a claude bash "$0" "$@"; fi
 LOG="$1"
 log() { printf '%q\n' "$1" >> "$LOG"; }
 # claude pins its dialog at the bottom of the screen; the detector reads the
 # last 15 rows, so each screen is scrolled down past a tall pane first.
 fresh() { printf '\e[2J\e[H'; yes '' | head -n 120; }
-MODE=idle; SEL=0; REPEAT=0; IGNORE=0
+MODE=idle; SEL=0; REPEAT=0; IGNORE=0; POP=0; QUIET=0
 idle() { MODE=idle; fresh; printf '\n\xe2\x9d\xaf \n'; }
 dialog_bash() { MODE=bash; fresh; [ -n "$1" ] && printf '%s\n' "$1"; cat <<'EOT'
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -57,9 +61,9 @@ answered() { # a digit, Enter or Escape took the dialog
   if [ "$IGNORE" = 1 ]; then IGNORE=0; return; fi
   if [ "$REPEAT" = 1 ]; then REPEAT=0; dialog_bash ' ⎿  Removed zz.txt'; return; fi
   if [ "$MODE" = miss ]; then idle; return; fi
-  idle
+  QUIET=0; idle
 }
-dialog_bash
+case "$2" in idle) idle;; trust) dialog_trust;; *) dialog_bash;; esac
 while IFS= read -rsN1 ch; do
   case "$ch" in
     $'\e')
@@ -78,6 +82,8 @@ while IFS= read -rsN1 ch; do
     A) log A; REPEAT=1;;
     I) log I; IGNORE=1;;
     M) log M; MODE=miss; fresh; printf '\n Do you want to proceed? (y/n) \n';;
-    *) log "$ch"; printf '%s' "$ch";;
+    P) log P; POP=1;;
+    *) log "$ch"
+       if [ "$POP" = 1 ]; then POP=0; QUIET=1; dialog_bash; elif [ "$QUIET" = 0 ]; then printf '%s' "$ch"; fi;;
   esac
 done

@@ -124,7 +124,10 @@ npm test
 #                            alt-screen tick in between restarts the count, a manual override in force keeps the reason)
 #   + test-security.js      (auth, cwd policy, injection, concurrency over HTTP)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
-#                            bare-shell pane is refused 409 unless force — no paste into zsh)
+#                            bare-shell pane is refused 409 unless force — no paste into zsh; test-annotations runs on a
+#                            private tmux socket against the claude-m34 fixture: the review trigger types "/hadron-review"
+#                            once, a pane at a bare shell gets nothing and the comment's dispatchError says "not running —
+#                            its pane is at a <shell> prompt")
 #   + test-resume.js        (v0.9 auto-resume gate: checkpoint, tombstone, scrape validation; tracker
 #                            drops a correlated id whose transcript is gone (injectable fileExists);
 #                            claude's session registry (server/session-registry.js: ~/.claude/sessions/
@@ -145,7 +148,10 @@ npm test
 #                            client cwd, suggest { base, files } contract), artifact validation on EVERY
 #                            write path (append, PATCH, session-create seed) + canonical path contract
 #                            incl. symlink escapes, DELETE 409, store-level lock FIFO barrier)
-#   + test-agent-ops.js     (agent ops: pinned AND parked strict-boolean PATCH + absent-unless-true persistence;
+#   + test-agent-ops.js     (agent ops, on a private tmux socket: DELETE ?force=true marks the record archived and deleted
+#                            before the unlink, so a save in flight (autostart, a PATCH) never writes it back — deleteAgent
+#                            waits for a save holding the agent lock, then unlinks, and saveAgent of a deleted record is a
+#                            no-op; pinned AND parked strict-boolean PATCH + absent-unless-true persistence;
 #                            coreDismissed PATCH = array of path strings (400 on any other shape, NUL/newline, > 4096
 #                            chars, > 200 entries), de-duplicated, replaced whole, absent on disk when empty, on the
 #                            token-bearing list only
@@ -402,7 +408,9 @@ npm test
 #                            POST with a random pid → 403, a NESTED claude launched by the conversation's Bash tool → 403,
 #                            proven with a real two-claude fixture), transcriptPath must be <sessionId>.jsonl under the
 #                            project dir of the agent's cwd (400 / 409 — a token holder cannot pin an arbitrary UUID), `at`
-#                            may not be in the future (400 — it would refuse every later claim); registry `matched` with another id wins over the claim (409), a same-id
+#                            may not be more than 5 s in the future (400) and the stored watermark (hookAt) is the claim's
+#                            `at` clamped to the server clock (applyHookClaim `now`) — a claim stamped a little ahead never
+#                            refuses the genuine one /clear makes right after it; registry `matched` with another id wins over the claim (409), a same-id
 #                            claim keeps a pinned provenance (registry/manual/authoritative), scraped → promoted to
 #                            `hook`, a different id replaces any provenance (transcriptSeen reset unless the file exists),
 #                            a claim older than the last accepted one is refused (freshness across /clear); `hadron
@@ -591,7 +599,20 @@ npm test
 #                            away before the click is not a parser miss); 400 on shape (text one line ≤ 500 chars —
 #                            dialog text deliberately goes in with send-keys -l, NOT the buffer-paste path of
 #                            /message: a paste into claude's dialog field is not proven and the field is one line;
-#                            -l is reliable only for short text, hence the cap); no token → 401)
+#                            -l is reliable only for short text, hence the cap); no token → 401. Keystroke guards (same
+#                            fixture: `P` arms a dialog on the next printable byte, $2 picks the start screen idle/trust/
+#                            bash dialog): legacy /message to claude re-captures the pane under the pane lock and refuses
+#                            409 with nothing typed while a dialog is up (claudeDialogHold: parseDialog or detectState's
+#                            "Needs input"; an API-error block is no dialog), force included (force = paste into a bare
+#                            shell, never answer a dialog), `hadron message` exits 1, the same message goes once the dialog
+#                            is answered; the screen is read again between the paste and the Enter — a dialog that came up
+#                            in between gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`; the annotation
+#                            review trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a
+#                            turn on screen (dispatchError, nothing typed), a retry types it once; autostart of a claude-kind
+#                            launcher waits for claude's empty ❯ box (1-s polls under the pane lock, never typing into the
+#                            folder-trust or any dialog, HADRON_CLAUDE_AUTOSTART_WAIT_MS, default 120 s) — the task goes
+#                            once the trust screen is answered; never ready → nothing typed, one [autostart] log line, warnOnce
+#                            autostart:<id> and runtime-only autostartError → doctor row " · autostart: …" (yellow))
 #   + test-cursor-state.js  (cursor backend — server/cursor-state.js over real cursor-agent 2026.11.x captures
 #                            and Grok Build 2.0.13 ones (fixtures/cursor/grok-*, cursor-agent's successor: one backend, two
 #                            dialects — cursorDialect = "grok" when the launcher's realpath basename is agent-host|grok,
@@ -738,7 +759,11 @@ npm test
 #                            Grok session store, answering `export`) — launched --no-alt-screen --session-id <Hadron's id>,
 #                            takes the handoff, doctor green with no claude-transcript note (cursor agents never read a
 #                            claude transcript), the way back carries `grok export`'s exchanges, a reboot relaunches
-#                            --resume <the same session>; 6d: claude → codex — a script named codex painting codex's
+#                            --resume <the same session>; 6b2: a reboot while the way back to claude is still pending (a
+#                            manual id with its transcript, source pane gone) → claude's resume holds launchLocks after
+#                            decideResume says resume, so exactly one launch reaches the pane (`claude --resume <id>`, the
+#                            fixture logs its argv) and handoffDeliver types no second launch line into the running claude;
+#                            the handoff text follows it and pending clears; 6d: claude → codex — a script named codex painting codex's
 #                            composer (fixtures/codex narrowed to 80 columns, bracketed paste, a turn writes a cli rollout
 #                            under CODEX_HOME): no launcher named and no codex installed → the workspace's codex-kind
 #                            launcher, a peer <id>-codex beside the cursor one, the handoff an ordinary (not idle-only)
