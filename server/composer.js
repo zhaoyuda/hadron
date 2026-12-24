@@ -6,13 +6,16 @@
 // screen, nothing inside it (the draft the operator typed, a message Hadron
 // just pasted) or in its footer (the permission-mode line says "shift+tab")
 // is a dialog, and every dialog judgement skips those rows.
-import { parseDialog } from "./dialog.js";
+import { parseDialog, DIALOG_HINT_SRC } from "./dialog.js";
 
 // A rule row: a pure run of ─, or one carrying a label ("──── name ────").
 const RULE_RE = /^(?:─{8,}|─{2,} \S.* ─{2,})$/;
-// Hint rows claude draws under a DIALOG's options: their presence in the
-// "footer" means the rows above are a dialog, not the composer.
-const DIALOG_HINT_RE = /Esc to cancel|Enter to (?:select|confirm)|↑\/↓|Tab to amend|to navigate/;
+// Hint rows claude draws under a DIALOG's options (dialog.js's list, without
+// "shift+tab", which the box's own footer says): their presence in the
+// "footer" means the rows above are a dialog, not the composer. "to navigate"
+// also counts here — a select list's "Use arrow keys to navigate" — so a list
+// hinted only that way is never taken for the box.
+const DIALOG_HINT_RE = new RegExp(`${DIALOG_HINT_SRC}|to navigate`);
 const PROMPT_RE = /^❯(?: |\u00a0|$)/;
 const FOOTER_MAX = 14;   // footer rows under the box's bottom rule
 const BOX_MAX = 60;      // rows inside the box (a long draft)

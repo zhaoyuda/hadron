@@ -141,6 +141,15 @@ console.log("1b. claude's composer — text in the box and its footer are never 
       ok(claudeDialogHold(l) === null && s.state !== "blocked" && s.promptVisible === true, `${n}: idle at the prompt, no hold (${s.state})`);
     }
   }
+  {
+    // The plan dialog laid out like a box (its ❯ at column 0 under a rule, a rule
+    // under the options): its "ctrl+g to edit" hint row alone says dialog.
+    const plan = fixture("blocked-dialog-plan-v2");
+    const q = plan.findIndex((l) => /ready to execute/.test(l));
+    const g = plan.findIndex((l) => /ctrl\+g to edit/.test(l));
+    const boxed = [...plan.slice(0, q + 1), "❯ 1. Yes, and use auto mode", "  2. Yes, manually approve edits", "  3. Tell Claude what to change", "     shift+tab to approve with this feedback", R, plan[g]];
+    ok(findComposer(boxed) === null && claudeDialogHold(boxed) === "Needs input", `the plan dialog drawn box-like with only "ctrl+g to edit" under it: no composer, a dialog (${JSON.stringify(findComposer(boxed))}, ${claudeDialogHold(boxed)})`);
+  }
   for (const n of ["blocked-dialog-bash-v2", "blocked-dialog-write-v2", "blocked-dialog-webfetch-v2", "blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-question-v2", "blocked-dialog-plan-v2", "blocked-dialog-trust-folder", "blocked-dialog-model-disabled", "blocked-selection-4options", "blocked-plan-approval"]) {
     const l = fixture(n);
     ok(findComposer(l) === null && claudeDialogHold(l) === "Needs input" && liveDialog(l), `${n}: no composer, still a dialog`);
@@ -534,6 +543,9 @@ async function main() {
   ok(await until(() => { const d = onDisk(nkid); return d.autostartedAt && d.autostartPending === undefined; }, 3000), "typed: autostartedAt stamped, autostartPending gone");
   const stuck = onDisk(sid);
   ok(stuck.autostartPending === true && stuck.autostartedAt === undefined, "the never-answered agent of 12 keeps autostartPending on its record, no autostartedAt");
+  ok((await api("DELETE", `/api/sessions/${sid}`)).status === 200 && onDisk(sid).archived === true, "…archived with it");
+  const rst = await api("POST", `/api/sessions/${sid}/restore`);
+  ok(rst.status === 200 && onDisk(sid).autostartPending === undefined, `restored: autostartPending gone, the doctor note with it (${rst.status}, ${onDisk(sid).autostartPending})`);
 
   const re1 = await api("POST", "/api/sessions", { name: "dl-re", cwd: join(WS, "a1"), launchCommand: "cc-re1", group: "Workers", autostart: true, task: "old task" });
   ok(re1.status === 201, 'spawn dl-re with "old task" (claude at the trust list)');
@@ -551,7 +563,7 @@ async function main() {
   ok(!typedText(keysLog(LOG_RE2)).includes("old") && keysLog(LOG_RE2).filter((t) => t === "ENTER").length === 1, `…once, and the old task never reached it (${typedText(keysLog(LOG_RE2)).slice(0, 80)})`);
   ok(keysLog(LOG_RE1).length === 0, "the deleted agent's claude got nothing either");
 
-  console.log("\n15. /interrupt refuses a Needs-input screen the parser cannot read; the review trigger reads the screen before its Enter");
+  console.log("\n15. /interrupt refuses a Needs-input screen the parser cannot read and stops a retry banner; the review trigger reads the screen before its Enter");
   await idleAgain(id);
   await press(id, "M");
   ok(await until(async () => (await listed(id))?.state === "blocked", 8000), "a y/n question with no option list reads blocked");
@@ -564,6 +576,19 @@ async function main() {
   await sleep(400);
   ok(ir.status === 409 && /asking something/.test(ir.json?.error || "") && !keysLog().slice(n1).includes("ESC"), `the detector a tick behind (working) → 409, no Escape (${ir.status} "${ir.json?.error}" | ${keysLog().slice(n1).join(",")})`);
   await press(id, "1"); await idleAgain(id);
+  // A block that is no dialog (claude's API retry banner): ■ stops it.
+  await press(id, "R");
+  ok(await until(async () => (await listed(id))?.blockReason === "API error", 8000), "the retry banner reads blocked · API error");
+  ir = await api("POST", `/api/sessions/${id}/interrupt`);
+  ok(ir.status === 409 && /nothing to stop — the agent is blocked \(API error\)/.test(ir.json?.error || ""), `read blocked → 409 naming the reason (${ir.status} "${ir.json?.error}")`);
+  n1 = keysLog().length;
+  for (let i = 0; i < 5; i++) {
+    await api("PATCH", `/api/sessions/${id}`, { state: "working" });
+    ir = await api("POST", `/api/sessions/${id}/interrupt`);
+    if (!/nothing to stop/.test(ir.json?.error || "")) break;
+  }
+  ok(ir.status === 200 && await until(() => keysLog().slice(n1).includes("ESC"), 3000), `the cached state working, the screen a retry banner (no dialog) → 200 and one Escape (${ir.status} "${ir.json?.error || ""}" | ${keysLog().slice(n1).join(",")})`);
+  await idleAgain(id);
   await press(id, "P"); await until(() => keysLog().at(-1) === "P", 3000); n1 = keysLog().length;
   ok((await api("POST", `/api/sessions/${id}/annotations`, { path: "notes.md", body: "and this" })).status === 201, "another comment is drafted");
   const sent2 = await api("POST", `/api/sessions/${id}/annotations/send`);

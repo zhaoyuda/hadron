@@ -522,6 +522,20 @@ async function main() {
   tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);
   await setState(id, "idle");
   ok(await until(() => typed().includes("别在对话框里发"), 8000), "…delivered once the dialog is gone");
+  // when:"now" (the default with a requestId) is the operator's word too: it
+  // skips the wait for the turn, never the dialog check.
+  tmuxS(["send-keys", "-t", paneOf(id), "DIALOG", "Enter"]);
+  await sleep(300);
+  await setState(id, "idle");
+  const idnw = rid();
+  sn = await msg(id, { text: "现在发但有对话框", requestId: idnw });
+  ok(sn.status === 202 && sn.json.entry?.state === "queued" && /dialog/.test(sn.json.error || ""), `a requestId POST without \`when\` while a dialog is up → 202 queued, the reason said (${sn.status} "${sn.json.error}")`);
+  await sleep(500);
+  ok(!typed().includes("现在发但有对话框"), "…nothing typed into the dialog");
+  ok((await outbox(id)).find((e) => e.id === idnw)?.state === "queued", "…the entry is queued on the record");
+  tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);
+  await setState(id, "idle");
+  ok(await until(() => typed().includes("现在发但有对话框"), 8000), "…delivered once the dialog is gone");
 
   console.log("\n6. validation");
   const bad = [
@@ -627,10 +641,11 @@ async function main() {
   ok(await until(() => paneCmd(id) === "claude", 10000), `the fixture runs in the pane again (${paneCmd(id)})`);
   ok(await until(async () => (await listed(id))?.state === "idle", 15000), "…and reads idle");
   // HADRON_TEST_ENTER_FAIL: a text carrying the marker finds the step after its
-  // paste failing — the Enter (when:now reads no screen) or the pre-Enter read.
+  // paste failing: the pre-Enter read (every claude outbox path reads the
+  // screen before its Enter, when:"now" included).
   const idp = rid();
   const pres = await msg(id, { text: "ENTER-FAIL-MARK now", requestId: idp });
-  ok(pres.status === 409 && pres.json.entry?.state === "uncertain" && /Enter may not have landed/.test(pres.json.entry.error), `Enter fails → 409 uncertain "${pres.json.entry?.error}" (${pres.status} ${pres.json.entry?.state})`);
+  ok(pres.status === 409 && pres.json.entry?.state === "uncertain" && /could not be read before Enter/.test(pres.json.entry.error), `when:"now", the pre-Enter read fails → 409 uncertain "${pres.json.entry?.error}" (${pres.status} ${pres.json.entry?.state})`);
   ok(!typed().includes("ENTER-FAIL-MARK now"), "…claude got no submitted line (the text sits in its input box)");
   tmuxS(["send-keys", "-t", paneOf(id), "Enter"]); // the operator presses Enter in Primary
   ok(await until(() => typed().filter((l) => l === "ENTER-FAIL-MARK now").length === 1, 3000), "…and the operator's Enter in Primary submits exactly that text once");

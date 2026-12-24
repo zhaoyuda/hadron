@@ -28,7 +28,12 @@ const NUMBERED_RE = /^(\s*)(❯\s+)?(\d{1,2})\.\s(.*)$/;      // ` ❯ 1. Yes` /
 const UNNUMBERED_RE = /^(\s*)❯\s+(\S.*)$/;                   // ` ❯ No, exit` (folder trust)
 const DASHED_RULE_RE = /^\s*╌{8,}\s*$/;                       // section fence inside a dialog
 const SOLID_RULE_RE = /^\s*─{8,}\s*$/;                        // dialog boundary / separator
-const HINT_RE = /Esc to cancel|Enter to (select|confirm)|Tab to amend|ctrl\+g|shift\+tab|↑\/↓/;
+// Hint rows claude draws under a dialog's options. DIALOG_HINT_SRC is shared
+// with server/composer.js; "shift+tab" is the dialog parser's only: claude's
+// input-box footer says it too ("shift+tab to cycle"), so it cannot tell a
+// dialog from the box there.
+export const DIALOG_HINT_SRC = "Esc to cancel|Enter to (?:select|confirm)|Tab to amend|ctrl\\+g|↑\\/↓";
+const HINT_RE = new RegExp(`${DIALOG_HINT_SRC}|shift\\+tab`);
 // Where a dialog's body ends going upwards: claude's own transcript bullets.
 const TRANSCRIPT_MARK_RE = /^(\s*⎿|[●⏺✻]\s|❯\s(?!\d{1,2}\.\s))/;
 const TIP_RE = /^\s*Tip: /;

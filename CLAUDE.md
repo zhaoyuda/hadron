@@ -531,8 +531,9 @@ npm test
 #                            pane lock right before the paste and a dialog on it — one the detector's verdict is still a
 #                            tick behind — puts the entry back to `queued`, nothing typed into the field; a capture tmux does not
 #                            answer holds it the same way, never `failed` (warnOnce + a yellow doctor note, retried with backoff up to 30 s); a hold that cannot be saved → 500 "not queued",
-#                            off the record, never delivered), `when:now` goes
-#                            at once; POST …/outbox/:entryId/send forces a queued entry out now (200 handed / 409 unless
+#                            off the record, never delivered), `when:now` (the default with a requestId) goes
+#                            at once with the same screen checks as "Send now" (a dialog → 202 queued with the reason,
+#                            delivered once it is answered); POST …/outbox/:entryId/send forces a queued entry out now (200 handed / 409 unless
 #                            queued or when the entry is `stale` / 404) — the chat's "Send now", which overrides only the
 #                            wait for the turn: a dialog on screen or an unreadable pane → 202 still queued with the reason,
 #                            nothing typed; an auto entry held over HADRON_OUTBOX_HOLD_WARN_MS (60 s) → warnOnce
@@ -548,7 +549,7 @@ npm test
 #                            the pane's conversation changed (never dispatched); a failed/uncertain entry gives way at the cap
 #                            (makeRoom) and is pruned after a day; a failure after the paste (HADRON_TEST_ENTER_FAIL: a text
 #                            carrying the marker fails the pre-Enter capture where there is one, else the Enter) is `uncertain`
-#                            — "Enter may not have landed" for when:now, "could not be read before Enter" for auto, legacy 409
+#                            — "could not be read before Enter" for when:now and auto, legacy 409
 #                            {pasted, uncertain} — never "failed" (a retry would paste it twice), and the operator's Enter
 #                            in Primary submits it once; a record that cannot be
 #                            saved (agents dir 0o500) → 500 "not queued", nothing on the record, never delivered; dispatch
@@ -565,7 +566,8 @@ npm test
 #                            read with capture-pane -e — the pick would join it), or a paste was handed < 3 s ago; "Send now" cannot force it
 #                            (202 still queued), and anything posted after a queued entry queues behind it, re-checked under the
 #                            lock so a message cannot overtake a pick being judged (order kept); POST /interrupt sends Escape
-#                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else);
+#                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else;
+#                            "nothing to stop — the agent is blocked (<blockReason>)" while the verdict is a block);
 #                            no tmux buffers / temp files / token left behind)
 #   + test-dialog.js        (permission cards — server/dialog.js parseDialog over the pane: the dialog claude shows
 #                            (fixtures blocked-dialog-*-v2 from claude 2.1.304: Bash / Write / WebFetch permission, the
@@ -625,14 +627,19 @@ npm test
 #                            trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a turn on
 #                            screen (dispatchError, nothing typed) and reads the screen again 250 ms after typing, before
 #                            its Enter (a dialog up by then → dispatchError, no Enter), a retry types it once; /interrupt
-#                            refuses 409 on a fresh read that is a dialog or that detectState reads blocked (a Needs-input
-#                            screen the parser cannot read) while the verdict still says working — no Escape; autostart of a claude-kind launcher — or a kind-less one whose pane runs claude
+#                            refuses 409 on a fresh read that is a dialog (claudeDialogHold — a Needs-input screen the parser
+#                            cannot read included) while the verdict still says working — no Escape; a block that is no dialog
+#                            (the fixture's R: claude's API retry banner over its box) gets the Escape, and while the verdict
+#                            reads it blocked the 409 names the reason ("… blocked (API error)"); the plan dialog drawn
+#                            box-like is a dialog by its "ctrl+g to edit" row (composer.js shares dialog.js's hint list
+#                            minus "shift+tab", which the box's footer says too); autostart of a claude-kind launcher — or a kind-less one whose pane runs claude
 #                            (pane command or its direct child, 10 s) — waits for claude's empty ❯ box (1-s polls under the
 #                            pane lock, never typing into the folder-trust or any dialog, HADRON_CLAUDE_AUTOSTART_WAIT_MS,
 #                            default 120 s) — the task goes once the trust screen is answered; never ready → nothing typed,
 #                            one [autostart] log line, warnOnce autostart:<id> and runtime-only autostartError → doctor row
 #                            " · autostart: …" (yellow); `autostartPending: true` is on the record until the task is typed
-#                            (then autostartedAt is stamped) or any message is delivered, boot never types it, doctor says so
+#                            (then autostartedAt is stamped), any message is delivered, the operator types into the agent's own
+#                            terminal, or the record is revived or restored; boot never types it, doctor says so
 #                            once no launch holds the pane; an autostart stops when its agent object is no longer the live
 #                            one and DELETE releases launchLocks — spawn → force delete → spawn the same id types only the
 #                            new task, once)

@@ -478,8 +478,11 @@ function autostartAgent(id, launchCommand, task) {
   (async () => {
     try {
       const cmdLine = await launchLine(id, launcher);
-      if (!current()) return;
+      if (!current()) return; // read right before the launch line is typed
       await tmuxAsync(["send-keys", "-t", tmuxName, "--", cmdLine, "Enter"]);
+      // An archive + revive (or a delete + spawn) of the id during that await
+      // made a new record: this one is never saved over it.
+      if (!current()) return;
       const clean = task ? sanitizeForKeystrokes(task) : "";
       let typed = !clean;
       if (clean) {
@@ -1673,6 +1676,7 @@ app.post("/api/sessions/:id/restore", (req, res) => {
   if (!agent.archived) return res.status(400).json({ error: "agent is not archived" });
   delete agent.archived;
   delete agent.archivedAt;
+  delete agent.autostartPending; // a restored record's untyped task is no longer pending
   agent.state = "idle";
   agent.tmuxSession = tmuxSessionName(id);
   canonicalizeArtifactsOn(agent); // an archived record missed the boot-time passes
@@ -1940,6 +1944,7 @@ function adoptOrphanId(id) {
     : { id, name: id, group: "Workers", task: null, state: "idle", tmuxSession: tmuxSessionName(id), artifacts: [], relatedAgents: [], notes: "" };
   delete session.archived;
   delete session.archivedAt;
+  delete session.autostartPending; // a restored record's untyped task is no longer pending
   if (existing) console.log(`[orphans] adopted ${id}: restored existing record${existing.archived ? " (was archived)" : ""}`);
   sessions.set(id, session);
   saveAgent(session);
@@ -2027,8 +2032,10 @@ async function createAgentSession({ id, name, group, task, cwd, launchCommand, l
     if (Array.isArray(relatedAgents)) session.relatedAgents = relatedAgents;
     if (task !== undefined) session.task = task || null;
   }
-  // A new creation re-arms autostart.
-  if (!existing) { delete session.autostartedAt; delete session.autostartPending; }
+  // A new creation re-arms autostart; a revived record's untyped task is no
+  // longer pending (its autostart, if one still waits, belongs to the old record).
+  delete session.autostartPending;
+  if (!existing) delete session.autostartedAt;
 
   sessions.set(id, session);
   saveAgent(session);
@@ -2237,14 +2244,14 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     // Pi stops through its own extension (ctx.abort) — no keystroke that a
     // dialog could take as its answer. Without the channel: the terminal.
     if (!piControl.connected(id)) return res.status(409).json({ error: "Hadron's Pi extension is not connected — press Escape in the terminal" });
-    if (s.state !== "working") return res.status(409).json({ error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null });
+    if (s.state !== "working") return res.status(409).json({ error: nothingToStop(s), state: s.state || null });
     const r = await piControl.command(id, "abort");
     if (!r.ok) return res.status(r.noAnswer ? 504 : 409).json({ error: r.error });
     monitors.get(id)?.wake();
     ackByInput(id);
     return res.json({ ok: true, via: "pi" });
   }
-  if (s.state !== "working") return res.status(409).json({ error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null });
+  if (s.state !== "working") return res.status(409).json({ error: nothingToStop(s), state: s.state || null });
   const tmuxName = tmuxSessionName(id);
   const shell = paneShellCheck(tmuxName)();
   if (shell) return res.status(409).json({ error: `the pane is a ${shell} prompt — nothing to stop`, shell });
@@ -2253,16 +2260,18 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     // screen, and the detector reads a tick behind it: a dialog already up
     // would take the Escape as its Cancel. An unreadable screen sends nothing.
     const refused = await withPaneLock(id, async () => {
-      if (s.state !== "working") return { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
+      if (s.state !== "working") return { status: 409, body: { error: nothingToStop(s), state: s.state || null } };
       const sh = paneShellCheck(tmuxName)();
       if (sh) return { status: 409, body: { error: `the pane is a ${sh} prompt — nothing to stop`, shell: sh } };
       let lines;
       try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
       catch (e) { return { status: 503, body: { error: `the pane could not be read (${e.message}) — nothing sent` } }; }
-      // A dialog the parser reads (claude's composer rows never count) or any
-      // screen the detector reads as blocked — the prompt editor, a dialog
-      // shape the parser does not know — is no turn to stop.
-      if (liveDialog(lines) || detectState(lines).state === "blocked") return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
+      // A dialog — one the parser reads, or a "Needs input" screen it does not
+      // know (claudeDialogHold; claude's composer rows never count) — would take
+      // the Escape as its Cancel. A block that is no dialog (an API retry
+      // banner, a usage limit) takes it as "stop": the operator's way out of a
+      // retry loop.
+      if (claudeDialogHold(lines) || liveDialog(lines)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
       await tmuxAsync(["send-keys", "-t", tmuxName, "Escape"]);
       return null;
     });
@@ -2274,6 +2283,11 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+// The 409 of a ■ that finds no turn, naming the block when that is why.
+function nothingToStop(s) {
+  return `nothing to stop — the agent is ${s.state || "unknown"}${s.state === "blocked" && s.blockReason ? ` (${s.blockReason})` : ""}`;
+}
 
 // codex's ■: one Escape, which codex takes as "interrupt" while its status row
 // says "esc to interrupt". Judged on a fresh read under the pane lock — an
@@ -2477,7 +2491,9 @@ app.post("/api/sessions/:id/message", async (req, res) => {
       return res.status(202).json({ ok: true, queued: true, entry });
     }
     entry.state = "sending";
-    const done = await withPaneLock(id, () => deliverOutboxEntry(s, entry, { auto: when !== "now" }));
+    // when:"now" is the operator's word like "Send now": it skips the wait for
+    // the turn, never the screen check.
+    const done = await withPaneLock(id, () => deliverOutboxEntry(s, entry, { auto: when !== "now", sendNow: when === "now" }));
     if (done.state === "queued") {
           if (done.saveError) {
             const e = done.saveError; delete done.saveError;
@@ -2485,7 +2501,8 @@ app.post("/api/sessions/:id/message", async (req, res) => {
             saveAgentLocked(s).catch(() => {}); // best effort: the disk may still say `sending` from before the hold
             return res.status(500).json({ error: `could not save the record (${e.code || "error"}) — not queued` });
           }
-          return res.status(202).json({ ok: true, queued: true, entry: done });
+          const why = outboxHoldWhy.get(done);
+          return res.status(202).json({ ok: true, queued: true, entry: done, ...(why ? { error: `${why} — nothing was typed, it is queued until the screen allows it` } : {}) });
         }
     if (done.state !== "handed") return res.status(409).json({ error: done.error, entry: done });
     return res.json({ ok: true, bytes: Buffer.byteLength(text), entry: done });
@@ -2637,11 +2654,12 @@ async function atClaudePrompt(tmuxName) {
 // is already marked `sending` by the caller (synchronously, so a dispatcher
 // tick cannot pick it a second time while the lock is held by someone else).
 // Ends `handed` (pasted + Enter) or `failed` with the reason; saved both ways.
-// `auto` (the dispatcher and a when:"auto" POST): the pane is captured under
-// the lock and a dialog on it — one the detector has not read yet, its
-// verdict is up to a tick behind the screen — puts the entry back to `queued`
-// instead of pasting into the dialog's field. "Send now" and when:"now" skip
-// the check: the operator asked for it, dialog or not.
+// On every path (the dispatcher, a when:"auto" or when:"now" POST, "Send
+// now") the pane is captured under the lock and a dialog on it — one the
+// detector has not read yet, its verdict is up to a tick behind the screen —
+// or a screen that cannot be read puts the entry back to `queued` instead of
+// pasting into the dialog's field, and the screen is read again before the
+// Enter.
 // Does this message go to a Pi agent through Hadron's extension? Yes when the
 // channel is connected and the text is a message for the model — Pi's own
 // commands (/tree, /compact) and bash lines (!ls) are typed at its prompt
@@ -2683,9 +2701,9 @@ function noteOutboxHold(s, reason) {
     warnOnce(`outbox-hold:${s.id}`, `[outbox] ${s.id}: a queued message has been held for over ${Math.round(OUTBOX_HOLD_WARN_MS / 1000)} s — ${reason}; \`hadron doctor\` has the note`);
   }
 }
-// sendNow: the operator's "Send now" — it skips the wait for the turn to end,
-// never the dialog check: a claude screen showing a dialog (or one that cannot
-// be read) keeps the entry queued.
+// sendNow: the operator's word ("Send now", a when:"now" POST) — it skips the
+// wait for the turn to end, never the dialog check: a claude screen showing a
+// dialog (or one that cannot be read) keeps the entry queued.
 async function deliverOutboxEntry(s, entry, { auto = false, sendNow = false } = {}) {
   const tmuxName = tmuxSessionName(s.id);
   delete entry.error;
@@ -4218,6 +4236,13 @@ function ackByInput(sessionId) {
   saveAgentLocked(s).catch((e) => console.error(`[attention] ${sessionId}: ${e.message}`));
 }
 
+function clearAutostartPending(sessionId) {
+  const s = sessions.get(sessionId);
+  if (!s?.autostartPending) return;
+  delete s.autostartPending;
+  saveAgentLocked(s).catch((e) => console.error(`[autostart] ${sessionId}: ${e.message}`));
+}
+
 function persistCheckpoint(session) {
   if (session.runtime) session.runtime.lastPersistedAt = new Date().toISOString();
   saveAgent(session);
@@ -4830,7 +4855,10 @@ async function handleTerminalConnection(ws) {
   const onInput = (data) => {
     pty.write(data);
     monitors.get(sessionId)?.wake();   // keystrokes: end any capture backoff
-    if (!isShell && isKeystroke(data)) ackByInput(sessionId); // typing into the agent's pane = you have seen it
+    if (!isShell && isKeystroke(data)) {
+      ackByInput(sessionId); // typing into the agent's pane = you have seen it
+      clearAutostartPending(sessionId); // …and an untyped autostart task is the operator's now
+    }
   };
   ws.on("message", (msg) => {
     try {
