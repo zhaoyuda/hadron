@@ -18,7 +18,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
-import { quotaResetAt, trackUsageLimit, usageReady, usageWire, usageLimitBlock, usageDueAt, markUsageTry, usageStopReason, USAGE_GRACE_MS, USAGE_RETRY_MS } from "../../server/outbox.js";
+import { quotaResetAt, trackUsageLimit, usageReady, usageWire, usageLimitBlock, usageDueAt, markUsageTry, usageStopReason, usageSwitchHold, USAGE_GRACE_MS, USAGE_RETRY_MS } from "../../server/outbox.js";
 import { detectState, usageWindowHead } from "../../server/state-detector.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -244,7 +244,12 @@ function pureUsage() {
   ok(quotaResetAt(q(full("five_hour", now / 1000 - 5)), now) === null, "a reset already passed is no reset to wait for");
   const both = q(full("five_hour", now / 1000 + 600), full("seven_day", now / 1000 + 9000));
   ok(quotaResetAt(both, now) === now + 9000 * 1000, "a head naming no window (goal paused), two windows used up → the LATER reset");
-  ok(quotaResetAt(both, now, { window: "five_hour" }) === now + 600 * 1000, "a session / 5-hour head → the five_hour window's reset, not the weekly one");
+  ok(quotaResetAt(q(full("five_hour", now / 1000 + 600), { key: "seven_day", usedPct: 80, atLimit: false, resetsAt: now / 1000 + 9000 }), now, { window: "five_hour" }) === now + 600 * 1000,
+    "a session / 5-hour head → the five_hour window's reset (the weekly window not used up)");
+  ok(quotaResetAt(both, now, { window: "five_hour" }) === now + 9000 * 1000,
+    "…the weekly window used up too, resetting LATER → that later reset (a paste at the five_hour reset would meet the weekly limit)");
+  ok(quotaResetAt(q(full("five_hour", now / 1000 + 9000), full("seven_day", now / 1000 + 600)), now, { window: "five_hour" }) === now + 9000 * 1000,
+    "…another used-up window resetting EARLIER → the five_hour reset");
   ok(quotaResetAt(q(full("seven_day", now / 1000 + 9000)), now, { window: "five_hour" }) === null, "…and only five_hour: a used-up weekly window alone is no reset for a session head");
   // The receipt's own `at` is no test: the sink rewrites an unchanged picture
   // only every 5 min, and a restart during the block moves usageSince.
@@ -273,7 +278,7 @@ function pureUsage() {
   ok(!s.usageResetAt && !usageReady(s, now + 3600000) && usageWire(s).resetsAt === null && s.usageSince === now, "not armed (credits, a model's limit, a wrapper launcher …) → the receipt is not applied, reset unknown; the block's start is noted");
   trackUsageLimit(s, null, now, { armed: true });
   ok(!s.usageResetAt && !usageReady(s, now) && usageWire(s).resetsAt === null, "armed, no receipt at 100 % → unknown reset, not ready");
-  trackUsageLimit(s, q(full("five_hour", now / 1000 + 60), full("seven_day", now / 1000 + 9000)), now, { armed: true });
+  trackUsageLimit(s, q(full("five_hour", now / 1000 + 60), { key: "seven_day", usedPct: 40, atLimit: false, resetsAt: now / 1000 + 9000 }), now, { armed: true });
   const first = now + 60000 + USAGE_GRACE_MS;
   ok(USAGE_GRACE_MS === 90000 && s.usageResetAt === now + 60000 && usageDueAt(s, "e1") === first, "known reset (the session head's own window) → due at reset + 90 s grace");
   ok(!usageReady(s, now + 60000, "e1") && !usageReady(s, first - 1, "e1") && usageReady(s, first, "e1"), "…not ready at the reset itself, ready after the grace");
@@ -310,6 +315,17 @@ function pureUsage() {
   s.usageHold = { reason: "a dialog is on screen", since: 0 };
   ok(!usageWire(s, fourth + 1000).holdReason, "a hold just after the due time is not said yet");
   ok(usageWire(s, fourth + 5 * 60000 + 1).holdReason === "a dialog is on screen", "…held more than 5 min past due → holdReason on the wire");
+  // A switch (/model, /effort — idle-only) is the dispatcher's next while the head
+  // message is due: nothing is sent while it waits, and that is said like a held paste.
+  delete s.usageHold;
+  const sw = { id: "sw1", state: "queued", idleOnly: true, text: "/model opus" };
+  ok(usageSwitchHold(s, sw, "e2", fourth - 1) === null && !s.usageHold, "a queued switch ahead before the due time → no hold");
+  ok(usageSwitchHold(s, sw, "e2", fourth + 1000) === fourth && /\/model opus/.test(s.usageHold?.reason || ""), `…past due → usageHold names the switch (${s.usageHold?.reason})`);
+  ok(/\/model opus/.test(usageWire(s, fourth + 5 * 60000 + 1).holdReason || ""), "…held more than 5 min past due → the wire's holdReason names it");
+  ok(usageSwitchHold(s, { id: "e2", state: "queued", text: "hi" }, "e2", fourth + 2000) === null && !s.usageHold, "the switch gone (an ordinary entry next) → the hold is cleared");
+  s.usageHold = { reason: "a dialog is on screen", since: 0 };
+  usageSwitchHold(s, { id: "e2", state: "queued", text: "hi" }, "e2", fourth + 2000);
+  ok(s.usageHold?.reason === "a dialog is on screen", "…a hold the paste itself set is not cleared by it");
   const w = { ...s, state: "working" }; trackUsageLimit(w, null, now, { armed: false });
   ok(w.usageResetAt === s.usageResetAt && w.usageArmed && w.usageHold, "a turn in flight (the attempt's own) keeps what is known");
   const known = s.usageResetAt;
@@ -694,6 +710,14 @@ async function main() {
   ok(await until(() => typed().includes("u-second"), 10000), "a LATER five_hour reset → attempts start again: the head entry is delivered");
   await sleep(1500);
   ok(!typed().includes("u-third"), "…and only it — claude back on the limit, the next one waits");
+  // The weekly window used up too, resetting later than the five_hour one: a paste at
+  // the five_hour reset would meet the weekly limit — the wait is for the later reset.
+  const g_r5 = Math.floor(Date.now() / 1000) + 3, g_r7 = Math.floor(Date.now() / 1000) + 3600;
+  writeReceipt({ used_percentage: 100, resets_at: g_r5 }, { used_percentage: 100, resets_at: g_r7 });
+  ok(await until(async () => (await listed(g_uid))?.usageLimit?.resetsAt === new Date(g_r7 * 1000).toISOString(), 5000),
+    `five_hour and weekly both used up, the weekly resetting later → the wire waits for the weekly reset (${(await listed(g_uid))?.usageLimit?.resetsAt})`);
+  await sleep(5000);
+  ok(!typed().includes("u-third"), "…nothing sent at the five_hour reset");
   // claude still retrying on its own ("✻ … · Retrying in"): not the window head — never armed.
   tmuxS(["send-keys", "-t", paneOf(g_uid), "UNLIMITED", "Enter"]);
   await until(async () => ["idle", "done"].includes((await listed(g_uid))?.state), 8000);

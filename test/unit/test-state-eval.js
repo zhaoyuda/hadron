@@ -228,6 +228,10 @@ const EXPECTED = {
   "blocked-session-limit":             { state: "blocked", blockReason: "Usage limit" },
   // the composer border wider than the pane wraps onto a second row (an 80-column pane): still above the composer
   "blocked-session-limit-wrapped-border": { state: "blocked", blockReason: "Usage limit" },
+  // between the message and the composer: a turn-duration line whose verb is not ASCII, a
+  // finished background agent and its "⎿  1 background shell" row
+  "blocked-session-limit-turn-time-unicode": { state: "blocked", blockReason: "Usage limit" },
+  "blocked-session-limit-agent-finished": { state: "blocked", blockReason: "Usage limit" },
   "blocked-5hour-limit":               { state: "blocked", blockReason: "Usage limit" },
   "blocked-fable-limit":               { state: "blocked", blockReason: "Usage limit" },
   "blocked-usage-limit-bare":          { state: "blocked", blockReason: "Usage limit" },
@@ -242,6 +246,10 @@ const EXPECTED = {
   "idle-session-limit-continuation":   { state: null },
   "idle-usage-limit-reply-line":       { state: null },
   "idle-session-limit-draft":          { state: null },
+  // "✻ Worked for 4s · done 6:01 PM" under it: current claude ends a model REPLY with that
+  // line, so a reply that is the limit sentence must not read blocked. Pinned on purpose
+  // until a real limit screen is captured (every usage-limit fixture here is synthetic).
+  "idle-session-limit-turn-done":      { state: null },
   // the window is full: claude refuses the turn locally ("<synthetic>" record) and draws
   // "⎿  Context limit reached · /compact or /clear to continue" or "Prompt is too long";
   // "Context full", never "Usage limit" (the text carries "limit reached")

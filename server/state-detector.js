@@ -429,16 +429,24 @@ function underToolCall(lines, i) {
 // bundle beside them. No weekly head was found in any of these sources. Stricter than
 // API_ERROR_LINE_RE, because these words are ordinary prose an agent writes and quotes:
 // claude's ● / ⏺ bullet at column 0 (never the 2-space indent), AND the message is the
-// last thing drawn above the composer — after its own wrapped lines only blank rows
-// (and claude's "✻ <Verb> for 1m 3s" turn-duration line) until the box's upper ────
-// border with the ❯ row under it (lastAboveComposer). A
+// last thing drawn above the composer — after its own wrapped lines only blank rows,
+// claude's "✻ <Verb> for 1m 3s" turn-duration line (any letters: "✻ Sautéed for 2s"),
+// a finished background agent ("⏺ Agent "…" finished · 3m 10s") and its "⎿  1
+// background shell" row, until the box's upper ──── border with the ❯ row under it
+// (lastAboveComposer). The "✻ Worked for 4s · done 6:01 PM" form is NOT skipped: current
+// claude ends a model reply with it, so a reply consisting of the limit sentence would
+// read blocked (fixture idle-session-limit-turn-done; pinned until a real limit screen
+// is captured — every usage-limit fixture is synthetic). A
 // reply's continuation line quoting the words, a lone reply line, and a draft typed
 // into the box (rows below that border) never match.
 const SUB_LIMIT_RE = /^[●⏺]\uFE0F? ?You've hit your (?:(?:session|5-hour|Fable|Opus|Sonnet|usage) )?limit(?: ·|$)/;
 const RULE_RE = /^\s*─{8,}\s*$/;
-const TURN_TIME_RE = /^[✻✶✢✳✽] [A-Z][a-z]+ for \d+(?:\.\d+)?[smh](?: \d+[sm])*\s*$/;
+const TURN_TIME_RE = /^[✻✶✢✳✽] \p{Lu}\p{Ll}+ for \d+(?:\.\d+)?[smh](?: \d+[sm])*\s*$/u;
+const AGENT_DONE_ROW_RE = /^[⏺●]\uFE0F?\s+Agent ".+" finished · /;
+const SHELLS_ROW_RE = /^\s+⎿\s+\d+ background shells?(?:\s+\(.*\))?\s*$/;
+const BETWEEN_LIMIT_AND_BOX = (l) => !l.trim() || TURN_TIME_RE.test(l) || AGENT_DONE_ROW_RE.test(l) || SHELLS_ROW_RE.test(l);
 function lastAboveComposer(lines, j) {
-  while (j < lines.length && (!lines[j].trim() || TURN_TIME_RE.test(lines[j]))) j++;
+  while (j < lines.length && BETWEEN_LIMIT_AND_BOX(lines[j])) j++;
   if (j >= lines.length) return false;
   if (/^❯/.test(lines[j])) return true;
   if (!RULE_RE.test(lines[j])) return false;

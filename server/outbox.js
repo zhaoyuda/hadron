@@ -173,6 +173,13 @@ export function quotaResetAt(quota, now = Date.now(), { window = "any", since = 
     const ms = w.resetsAt * 1000;
     if (ms > now && (since === null || ms > since) && (best === null || ms > best)) best = ms;
   }
+  // Another window of the receipt used up too and resetting later (the weekly one
+  // under a session head): a paste at the named window's reset would meet that
+  // limit and the message would be used up — wait for the later reset.
+  if (window !== "any" && best !== null) {
+    const later = quotaResetAt(quota, now, { since });
+    if (later > best) best = later;
+  }
   return best;
 }
 // The first attempt goes USAGE_GRACE_MS after the reset (a server-side reset
@@ -265,6 +272,24 @@ export function usageWire(s, now = Date.now(), conv = null) {
   if (tryFor(s)) w.retry = true;
   if (s.usageHold && now - due > USAGE_HOLD_WARN_MS) w.holdReason = s.usageHold.reason;
   return w;
+}
+
+// The head ordinary entry (`headId`) is due at the reset, but the dispatcher's
+// next is a queued switch (/model, /effort — idle-only, judged first during the
+// block): nothing is sent while it waits for claude's empty prompt. Said like a
+// held paste — usageHold (`switch` marks it as this rule's) → wire holdReason
+// once it lasts, and the doctor note. Returns the due time while held, else null
+// (a hold this rule set is cleared; one the paste itself set is left alone).
+export function usageSwitchHold(s, next, headId, now = Date.now()) {
+  const due = next?.idleOnly && headId && usageLimitBlock(s) ? usageDueAt(s, headId) : null;
+  if (due !== null && now >= due) {
+    const label = String(next.text || "").split("\n")[0].trim().slice(0, 40);
+    const reason = `the queued switch "${label}" goes first and waits for claude's empty prompt — remove it (×) to let the message go`;
+    if (s.usageHold?.reason !== reason) s.usageHold = { reason, since: now, switch: next.id };
+    return due;
+  }
+  if (s.usageHold?.switch) delete s.usageHold;
+  return null;
 }
 
 // A paste handed this recently may have started a turn the detector has not

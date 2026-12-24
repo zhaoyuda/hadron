@@ -36,7 +36,7 @@ import { CursorRuntimeTracker, cursorIsUp, cursorStore, cursorTranscriptFor } fr
 import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, exchangesFromGrokExport, grokExport } from "./handoff.js";
 import { validateCheckpoint, safeCheckpoint, verifyHookClaim, applyHookClaim } from "./checkpoint.js";
 import { createConversation, readConversation, backfillBefore, conversationWire, conversationIdFor, validateDraftPatch, safeDraft, draftEmpty, PAGE_MAX, PAGE_DEFAULT, MAX_LINE } from "./conversation.js";
-import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX, usageLimitBlock, trackUsageLimit, usageReady, usageWire, usageDueAt, markUsageTry, clearUsage, USAGE_HOLD_WARN_MS } from "./outbox.js";
+import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX, usageLimitBlock, trackUsageLimit, usageReady, usageWire, usageDueAt, usageSwitchHold, markUsageTry, clearUsage, USAGE_HOLD_WARN_MS } from "./outbox.js";
 import {
   listAnnotations, createAnnotation, updateAnnotation, deleteAnnotation,
   sendAnnotations, resolveAnnotation, reopenAnnotations, retryDispatch,
@@ -2766,7 +2766,7 @@ function startOutboxDispatcher() {
       trackUsageLimit(s, armed ? quota : null, Date.now(), { armed });
     }
     for (const s of sessions.values()) {
-      if (!Array.isArray(s.outbox) || !s.outbox.length) continue;
+      if (!Array.isArray(s.outbox) || !s.outbox.length) { if (s.usageHold?.switch) delete s.usageHold; continue; }
       const pruned = pruneOutbox(s.outbox);
       if (pruned.length !== s.outbox.length) {
         if (pruned.length) s.outbox = pruned; else delete s.outbox;
@@ -2783,6 +2783,9 @@ function startOutboxDispatcher() {
       // The usage limit has reset (per the receipt): the head ordinary entry
       // goes out as if claude were at an idle prompt — once per reset.
       const usage = Boolean(next && !next.idleOnly && verdictSeen && usageReady(s, Date.now(), next.id));
+      // …unless a switch ahead of that entry is the next: said, not silent.
+      const switchDue = verdictSeen ? usageSwitchHold(s, next, queued.find((e) => !e.idleOnly)?.id) : null;
+      if (switchDue !== null && Date.now() - switchDue > USAGE_HOLD_WARN_MS) warnOnce(`usage-hold:${s.id}`, `[outbox] ${s.id}: the usage limit has reset but the queued message is still held — a queued switch goes first; \`hadron doctor\` has the note`);
       if (!next || !(usage || outboxEntryReady(s, verdictSeen, next))) continue;
       if ((next.idleOnly || usage) && outboxRecentlyHanded(s.outbox)) continue;
       if (s.outboxCaptureRetryAt && Date.now() < s.outboxCaptureRetryAt) continue; // capture failing: backed off
