@@ -35,7 +35,7 @@ import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { randomUUID } from "crypto";
 import { claudeProjectDir } from "../../server/resume.js";
-import { BLOCKS_MAX, createConversation, ingestRecord, readConversation, backfillConversation, backfillBefore, TAIL_ORD_BASE, TURN_FILES_MAX, conversationWire, conversationIdFor, clipInput, validateDraftPatch, safeDraft, TEXT_MAX, INPUT_TEXT_MAX, RESULT_TEXT_MAX, PAGE_DEFAULT } from "../../server/conversation.js";
+import { BLOCKS_MAX, createConversation, ingestRecord, readConversation, backfillConversation, backfillBefore, TAIL_ORD_BASE, TURN_FILES_MAX, stripAnsi, conversationWire, conversationIdFor, clipInput, validateDraftPatch, safeDraft, TEXT_MAX, INPUT_TEXT_MAX, RESULT_TEXT_MAX, PAGE_DEFAULT } from "../../server/conversation.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -171,6 +171,24 @@ console.log("\n[a ! command (bash mode) is a command item + its output]");
   ok(conv.items[5].text === "a\nb" && conv.items[6].text === "only err" && conv.items[7].text === "x", "a newline between the tags, stderr alone, stdout alone");
   ingestRecord(conv, user("see <bash-input>x</bash-input>", 10));
   ok(conv.items[8].kind === "user", "a prompt that merely quotes the tags stays a prompt");
+}
+
+console.log("\n[command output without terminal escapes]");
+{
+  const conv = createConversation();
+  const E = "\u001b";
+  ingestRecord(conv, user(`<bash-input>ls --color</bash-input>`, 1));
+  ingestRecord(conv, user(`<bash-stdout>${E}[01;34msrc${E}[0m  ${E}[1;32mrun.sh${E}[0m</bash-stdout><bash-stderr>${E}[31mwarn${E}[39m</bash-stderr>`, 2));
+  ingestRecord(conv, user(`<local-command-stdout>${E}]0;title${E}\\Set model to ${E}[1mOpus 5.5${E}[22m</local-command-stdout>`, 3));
+  ingestRecord(conv, { type: "system", subtype: "local_command", uuid: uid(), sessionId: SID, timestamp: T(4), content: `<local-command-stdout>${E}[2K${E}[1Gdone ${E}]8;;https://x.test${E}\\link${E}]8;;${E}\\</local-command-stdout>` });
+  ingestRecord(conv, user(`<bash-stdout>${E}[0m${E}[K</bash-stdout>`, 5));
+  const outs = conv.items.filter((it) => it.kind === "output");
+  ok(outs[0]?.text === "src  run.sh\nwarn", `colour codes stripped from <bash-stdout> + <bash-stderr> (${JSON.stringify(outs[0]?.text)})`);
+  ok(outs[1]?.text === "Set model to Opus 5.5", `an OSC title + bold stripped from <local-command-stdout> (${JSON.stringify(outs[1]?.text)})`);
+  ok(outs[2]?.text === "done link", `a local_command record: erase/cursor CSI and an OSC 8 link stripped, the link text kept (${JSON.stringify(outs[2]?.text)})`);
+  ok(outs.length === 3, `output that was nothing but escapes draws no line (${outs.length} outputs)`);
+  ok(conv.model === "Opus 5.5", `the model is still read from the stripped output (${conv.model})`);
+  ok(stripAnsi("plain 中文 text") === "plain 中文 text" && stripAnsi(`a${E}[38;5;196mb${E}[0m`) === "ab", "plain text untouched; 256-colour SGR stripped");
 }
 
 console.log("\n[clipping + odd shapes]");

@@ -70,6 +70,12 @@ const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$
 const safeAt = (t) => (typeof t === "string" && ISO_RE.test(t) ? t : null);
 const str = (v) => (typeof v === "string" ? v : "");
 
+// Terminal escapes in command output (colours, cursor moves, OSC titles and
+// links) are drawn as text by the chat: they are removed before the item is built.
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\u001b\][\s\S]*?(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -\/]*[@-~]|\u001b[@-Z\\-_]|\u009b[0-?]*[ -\/]*[@-~]/g;
+export const stripAnsi = (s) => (s.includes("\u001b") || s.includes("\u009b") ? s.replace(ANSI_RE, "") : s);
+
 function clipText(s, max) {
   if (s.length <= max) return { text: s };
   return { text: s.slice(0, max), truncated: true };
@@ -303,12 +309,12 @@ function ingestUser(conv, rec) {
   const bout = !rec.plain && BASH_OUT_RE.exec(text);
   if (bout && (bout[1] !== undefined || bout[2] !== undefined)) {
     // A command that printed nothing (`!cd x`) draws no empty output line.
-    const o = [bout[1], bout[2]].filter((x) => x && x.trim()).join("\n");
+    const o = [bout[1], bout[2]].map((x) => x && stripAnsi(x)).filter((x) => x && x.trim()).join("\n");
     if (o) push(conv, { id, kind: "output", at, ...clipText(o, TEXT_MAX) });
     return;
   }
   const out = !rec.plain && STDOUT_RE.exec(text);
-  if (out) { noteSetting(conv, out[1]); push(conv, { id, kind: "output", at, ...clipText(out[1], TEXT_MAX) }); return; }
+  if (out) { const o = stripAnsi(out[1]); noteSetting(conv, o); push(conv, { id, kind: "output", at, ...clipText(o, TEXT_MAX) }); return; }
   if (!text.trim() && !images) return;
   // A prompt typed mid-turn was drawn as claude's queue line first; once it is a
   // bubble, the queue line is its second copy.
@@ -331,8 +337,9 @@ function localCommand(conv, id, at, text) {
   }
   const out = STDOUT_RE.exec(text);
   if (out) {
-    noteSetting(conv, out[1]);
-    if (out[1].trim()) push(conv, { id, kind: "output", at, ...clipText(out[1], TEXT_MAX) });
+    const o = stripAnsi(out[1]);
+    noteSetting(conv, o);
+    if (o.trim()) push(conv, { id, kind: "output", at, ...clipText(o, TEXT_MAX) });
     return true;
   }
   return false;

@@ -478,7 +478,7 @@ npm test
 #                            over-long record read whole up to MAX_LINE else skipped WHOLE and counted); items in file
 #                            order with `ord` (position) and `rev` (change counter): user / command (<command-name>
 #                            envelope → name+args; a `! cmd` run at claude's prompt — <bash-input> — is name "!") / output (<local-command-stdout>,
-#                            or <bash-stdout> + <bash-stderr>; claude 2.1.3xx writes a local command and its output as system
+#                            or <bash-stdout> + <bash-stderr>, terminal escapes stripped (stripAnsi: CSI / OSC / 8-bit CSI); claude 2.1.3xx writes a local command and its output as system
 #                            `local_command` records with the same envelopes — /rc recorded as /remote-control) / meta / assistant (blocks
 #                            thinking|text|tool_use grouped by message.id across records, tool_result paired onto its
 #                            block — rev bumped, ord kept) / summary (isCompactSummary) / compact (compact_boundary)
@@ -1160,13 +1160,15 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            Verbose, the header's switch, `chatDensity` in the ui state; a state with the older chatExpandAll: true reads
 #                            Verbose): Standard draws a run of tool calls with nothing said between them (across assistant messages, thinking
 #                            inside the run counts; broken by a text block, any other visible item or an API error) as ONE row "Ran a command,
-#                            read a file, edited a file · +1 −1 · 1 failed" (chatGroup: counts per kind, Edit/Write/MultiEdit line totals,
+#                            read a file, edited a file · +1 −1 · 1 failed" (chatGroup: counts per kind, Edit/Write/MultiEdit line totals of
+#                            the calls whose result succeeded — a failed or pending edit adds nothing,
 #                            ✗ + red count when a call failed — failed cards are not opened for you, claude retries constantly; "· now: Bash
 #                            pwd" while the pane works) with the cards hidden until a click; the open run stays open as it grows (keyed by
 #                            its tool ids); Thinking a collapsed line; a `hadron message` (bin/hadron.js attribution "[hadron message from
 #                            NAME (id)]") is "✉ from NAME" — whole under 3 lines, else one line "✉ from NAME · first line · N lines" — the
-#                            id never drawn; a prompt over 12 lines / 1500 chars clamped with "Show all · N lines, X chars" / "Show less";
-#                            command output of ≤ 2 lines and ≤ 300 chars inline, longer a collapsed line. Compact hides Thinking; Verbose
+#                            id never drawn; a prompt taller than 12 DRAWN lines (chatMeasureClamps after layout,
+#                            so one unbroken CJK paragraph folds too) clamped with "Show all · N lines, X chars" / "Show less";
+#                            command output of ≤ 2 lines and ≤ 300 chars inline, longer a collapsed line "… +N lines" over its last 3 lines. Compact hides Thinking; Verbose
 #                            opens every card, Thinking, agent message, prompt and output with no run rows; a hand choice (m.open / m.shut)
 #                            holds through every poll and a density switch resets them all; the "files changed" card at a finished
 #                            turn's end (the server's turn `files`; CHAT_RULES.turnFiles clamps it to 8 rows at every density):
@@ -1205,6 +1207,17 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            rows, the composer says "Message codex"; a codex agent whose rollout is not there yet says "waiting
 #                            for codex's first turn"); the turn that changed files ends with a files card (README.md edited +1 −1,
 #                            NOTES.md created, old.txt deleted and not a link, no "⎇ Changes" outside a git repo))
+#   + test/e2e/m42-chat-polish.js (chat readability, one seeded conversation: diff rows one line each; a run's +N −M from
+#                            successful edits only; Delete "file deleted" / "not deleted" by result; MultiEdit "edit k of n" + a diff
+#                            each, no JSON; secondary text ≥ 4.5:1 on #0d1117 and #161b22 (.chat --text3), .ci-auto opacity .75 still
+#                            ≥ 4.5:1; reply h1/h2/h3 18/16/14px, no underline; a <system-reminder> meta record and a prompt that is
+#                            wholly a hook envelope are one "⟨⟩ <kind> · first line" row whose body opens as "name: value" text, no
+#                            tags (chatEnvelope); a 1280-char one-line CJK prompt folds at 12 drawn lines, a 248-char one has no
+#                            button; a Bash row shows input.description with the command as tooltip + in the card, no description →
+#                            the command, never repeated in the card; an open run's cards hang under it (14px, 2px rail, no card
+#                            border, the rail unbroken across messages); the hover time clear of every caret; ANSI-free output;
+#                            "… +7 lines" over rows 8-10; code Copy without the trailing newline; the "↓ N new" pill centred on the
+#                            scroll area, clear of the send button; column 860px)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

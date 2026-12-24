@@ -7,8 +7,8 @@
  *     the reply's markdown rendered (heading, list), a code block with a sticky
  *     header naming the language + Copy, a collapsed Thinking line, tool cards
  *     collapsed to one line (name + path relative to the agent's cwd, ✓ / ✗ from
- *     the result) behind a run summary row ("Read a file, edited a file · +1 −1
- *     · 1 failed") until it is opened, the Edit card expanding to a −/+ diff and
+ *     the result) behind a run summary row ("Read a file, edited a file · 1 failed" —
+ *     a failed edit adds no +/−) until it is opened, the Edit card expanding to a −/+ diff and
  *     its error result; the density switch (Verbose opens every card, Standard
  *     folds them again),
  *     the turn's duration under the reply
@@ -130,7 +130,7 @@ try {
   // Read (m1) then Edit (m2) with nothing said between: one tool run, drawn
   // as a summary row until opened (CHAT_RULES.toolRun, Standard density).
   const grp = chat.locator(".ci-group");
-  r.ok((await grp.count()) === 1 && /Read a file, edited a file/.test(await grp.textContent()) && /\+1 −1/.test(await grp.textContent()) && /1 failed/.test(await grp.textContent()) && (await grp.locator(".ci-tool-st").textContent()) === "✗", `the Read + Edit run is one summary row with counts, +/− and the failure (${(await grp.textContent()).trim()})`);
+  r.ok((await grp.count()) === 1 && /Read a file, edited a file/.test(await grp.textContent()) && !/[+−]\d/.test(await grp.textContent()) && /1 failed/.test(await grp.textContent()) && (await grp.locator(".ci-tool-st").textContent()) === "✗", `the Read + Edit run is one summary row with counts and the failure, no +/− (its only edit failed) (${(await grp.textContent()).trim()})`);
   r.ok(!(await m1.locator(".ci-tool").isVisible()) && !(await chat.locator(".ci-assistant").nth(1).locator(".ci-tool").isVisible()), "…its cards are hidden behind it");
   await grp.click();
   r.ok(await until(async () => await m1.locator(".ci-tool").isVisible()), "…a click on the row shows each card");
@@ -467,7 +467,8 @@ try {
   r.ok((await lastNotice.locator("summary").textContent()).includes('⏳ Agent "scan" is waiting on its own background work') && (await lastNotice.locator("summary").textContent()).includes("3m 3s · 3 tools"), `…the notice is one line: glyph (⏳ waiting), summary (entities decoded), duration + tools (${await lastNotice.locator("summary").textContent()})`);
   r.ok(!(await lastNotice.evaluate((d) => d.open)) && !(await lastNotice.locator("pre").isVisible()), "…collapsed");
   await lastNotice.locator("summary").click();
-  r.ok((await lastNotice.locator("pre").textContent()).includes("<task-id>bg3</task-id>"), "…a click shows the raw envelope");
+  const ntBody = await lastNotice.locator("pre").textContent();
+  r.ok(ntBody.includes("task id: bg3") && ntBody.includes('status: completed') && !/<\/?[a-z]/.test(ntBody), `…a click shows its fields as "name: value" lines, no tags (${JSON.stringify(ntBody.slice(0, 80))})`);
   r.ok((await page.locator("#chat-container .ci-bubble", { hasText: "task-notification" }).count()) === 0 && (await page.locator("#chat-container .ci-queue", { hasText: "task-notification" }).count()) === 0, "no raw <task-notification> bubble or claude-queue line (the second copy is hidden)");
   r.ok(await page.locator('#chat-container .ci-assistant[data-id="a:q3"]').evaluate((el) => el.classList.contains("ci-auto")), "…the quiet auto turn is dimmed");
   const fold = page.locator("#chat-container .chat-fold");

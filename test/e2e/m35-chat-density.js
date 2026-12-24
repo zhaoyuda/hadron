@@ -4,15 +4,15 @@
  * One seeded conversation, read at the three densities:
  *   - Standard (the default): a run of tool calls with nothing said between them
  *     (Bash → Read → Edit, across three assistant messages) is ONE summary row
- *     "Ran a command, read a file, edited a file · +1 −1 · 1 failed" with its
+ *     "Ran a command, read a file, edited a file · 1 failed" with its
  *     cards hidden; a click shows each card and the open run stays open when the
  *     run grows (a tool call appended to the transcript); Thinking is one
  *     collapsed line; a short message from another agent is drawn whole as
  *     "✉ from Beta", a long one is one line "✉ from Gamma · first line · N lines"
  *     (the agent id in the CLI's attribution line is never drawn) that opens on a
- *     click; a long prompt is clamped to 12 lines with "Show all · N lines" /
+ *     click; a long prompt is clamped to 12 drawn lines with "Show all · N lines" /
  *     "Show less"; short command output is one inline line, long output a
- *     collapsed line
+ *     collapsed line with its last 3 lines
  *     a run whose last call finished before an earlier one is still pending;
  *     a lone call opened by hand that becomes a run keeps the run open
  *   - Compact: Thinking is gone, the run row stays
@@ -114,7 +114,7 @@ try {
   const grp = chat.locator(".ci-group");
   r.ok(await until(async () => (await grp.count()) === 1), "the Bash → Read → Edit run is one summary row");
   const gtxt = (await grp.textContent()).trim();
-  r.ok(/Ran a command, read a file, edited a file/.test(gtxt) && /\+1 −1/.test(gtxt) && /1 failed/.test(gtxt), `…"Ran a command, read a file, edited a file · +1 −1 · 1 failed" (${gtxt})`);
+  r.ok(/Ran a command, read a file, edited a file/.test(gtxt) && !/[+−]\d/.test(gtxt) && /1 failed/.test(gtxt), `…"Ran a command, read a file, edited a file · 1 failed", no +/− for the failed edit (${gtxt})`);
   r.ok((await grp.locator(".ci-tool-st").textContent()) === "✗" && (await grp.evaluate((el) => el.classList.contains("err"))), "…marked ✗ — one call failed");
   r.ok((await chat.locator(".ci-tool:visible").count()) === 0, "…its three cards are hidden");
   r.ok((await chat.locator(".ci-think").count()) === 1 && !(await chat.locator(".ci-think").evaluate((d) => d.open)), "Thinking is one collapsed line");
@@ -129,12 +129,13 @@ try {
   r.ok(await until(async () => (await long.locator(".ci-amsg-body").isVisible()) && /Ship it\./.test(await long.locator(".ci-amsg-body").textContent())), "…a click opens the whole message");
 
   const prompt = chat.locator(".ci-user:not(.ci-agentmsg)").first();
-  r.ok((await prompt.locator(".ci-clamped").count()) === 1 && !/第 30 行/.test(await prompt.textContent()) && /第 12 行/.test(await prompt.textContent()), "a 30-line prompt is clamped to its first 12 lines");
+  const clampBox = await prompt.locator(".ci-clamp-txt").evaluate((t) => ({ h: t.clientHeight, sh: t.scrollHeight, lh: parseFloat(getComputedStyle(t).lineHeight) }));
+  r.ok((await prompt.locator(".ci-clamped").count()) === 1 && clampBox.sh > clampBox.h + clampBox.lh && Math.abs(clampBox.h - 12 * clampBox.lh) < clampBox.lh, `a 30-line prompt is clamped to 12 drawn lines (${JSON.stringify(clampBox)})`);
   const showAll = prompt.locator(".ci-clamp-btn");
   r.ok(/Show all · 30 lines/.test(await showAll.textContent()), `…with "Show all · 30 lines, …" (${await showAll.textContent()})`);
   await showAll.click();
   const prompt2 = chat.locator(".ci-user:not(.ci-agentmsg)").first();
-  r.ok(await until(async () => /第 30 行/.test(await prompt2.textContent()) && (await prompt2.locator(".ci-clamp-btn").textContent()) === "Show less"), "…a click shows all of it, with \"Show less\"");
+  r.ok(await until(async () => /第 30 行/.test(await prompt2.textContent()) && (await prompt2.locator(".ci-clamped").count()) === 0 && (await prompt2.locator(".ci-clamp-btn").textContent()) === "Show less"), "…a click shows all of it, with \"Show less\"");
   await prompt2.locator(".ci-clamp-btn").click();
   r.ok(await until(async () => (await chat.locator(".ci-user:not(.ci-agentmsg)").first().locator(".ci-clamped").count()) === 1), "…and Show less clamps it again");
 
