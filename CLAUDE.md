@@ -1147,10 +1147,12 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            is an idleOnly entry too — mid-turn claude would queue it as prompt text — and its row goes once
 #                            claude records the first command after the hand-off with the same args, under any name (an
 #                            alias is recorded by its full name: /rc → /remote-control, a system local_command record);
-#                            ↑ in the EMPTY composer with queued (not stale, not idleOnly) rows takes them back for editing —
-#                            the Merge path (takeBack: clipped rows filled from GET /outbox, each DELETEd, folded in only on
-#                            `removed: "queued"`, joined by a blank line, a DELETE with no answer stops with what was taken kept);
-#                            without queued rows ↑ recalls this conversation's prompts — M45)
+#                            ↑ in the EMPTY composer with queued (not stale, not idleOnly) rows takes back the NEWEST one for
+#                            editing — the Merge path (takeBack: clipped rows filled from GET /outbox, DELETEd, folded in only on
+#                            `removed: "queued"`, a DELETE with no answer stops with what was taken kept); ↑ again while the
+#                            composer holds only what was taken back takes the next one, above with a blank line (order kept);
+#                            "Took back N queued messages · Re-queue" under the composer queues the text again as one entry, the
+#                            next edit takes the line away; without queued rows ↑ recalls this conversation's prompts — M45)
 #   + test/e2e/m34-permission-cards.js (permission cards under the chat view — chat.js chatDialogCard reading
 #                            `dialog` off the 3-s sessions poll, against test/e2e/fixtures/claude-m34.sh exec'd into the
 #                            pane: a .chat-dialog card between the outbox and the composer with the kind badge + title,
@@ -1159,9 +1161,13 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            inline field → {action amend}) and Cancel (Esc); the live line says "Needs input · answer below"
 #                            (no card → "Open Primary" as before); a click POSTs with the card's key, disables the buttons
 #                            while in flight, then one line "Answered: <label>" (textContent) stands in the card's place until
-#                            the pane leaves blocked or the next dialog shows; with the card on screen and the composer EMPTY
-#                            a digit 1-9 answers that numbered option like a click and Esc is Cancel (not while the IME composes,
-#                            a modifier is held, a field in the card has focus or the option is disabled — M45); the dialog back → the card is back; the operator
+#                            the pane leaves blocked or the next dialog shows; while keyboard focus is INSIDE the card (a
+#                            keydown listener on .chat-dialog, tabindex -1: a click on its non-button area or Shift+Tab from the
+#                            composer puts it there, the card never takes focus by itself) a digit 1-9 answers that numbered
+#                            option like a click and Esc is Cancel, and the foot shows "1-9 answer · Esc cancel"; never on
+#                            auto-repeat, with a modifier, while the IME composes, from the card's own field or on a disabled
+#                            option; a key anywhere else (reply text, a file-panel button, a menu, a selection, the composer) is
+#                            no answer and other Esc handlers are untouched — M45); the dialog back → the card is back; the operator
 #                            answering in Primary while the card is stale → the click's 409 repaints the card from the
 #                            server's picture, nothing typed twice; the folder-trust list is a Choose card whose row
 #                            click sends Down, Enter, and a ↓ typed in the terminal moves the card's mark — the next
@@ -1274,24 +1280,36 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            nothing while the IME composes; ↑ with typed text only moves the caret; an edit ends recall and the
 #                            text is an ordinary draft (synced), a recalled text alone saves nothing; queued rows first: ↑ takes
 #                            them back (each DELETEd exactly once — request spy —, joined by a blank line, nothing typed into the
-#                            pane), a DELETE with no answer stops with the first text kept and "Stopped — the server did not
-#                            answer; 1 message taken back…" under the composer; Quote — a selection in a reply or a prompt bubble
+#                            pane) ONE per press, newest first, the next above with a blank line, "Took back N queued messages ·
+#                            Re-queue" (Re-queue → one queued entry with the composer's text; an edit takes the line away), a
+#                            DELETE with no answer stops with what was taken kept and "Stopped — the server did not answer; 1
+#                            message taken back…" under the composer; draft convergence — one draft PATCH in flight at a time,
+#                            a clear or a send while one is held on the wire (route delayed 1.5 s) is sent after it with the
+#                            revision it returned: the record ends cleared, no "Draft changed on another device"; a 409 carrying
+#                            this device's own deviceId is adopted (its revision) and resent; Quote — a selection in a reply or a prompt bubble
 #                            (chatQuoteButton, a button on the .chat root outside the patched nodes, selectionchange) shows
 #                            "❝ Quote" above it; a click or Enter on the focused button inserts "> " lines + a blank line at the
 #                            caret, nothing sent, saved as the draft; `<img onerror>` in the selection stays inert text; a
-#                            selection over two items is the plain text selected; capped at 4000 chars + "…"; collapsed or outside
-#                            the conversation → gone; large paste — over 8000 chars or 120 lines goes to POST …/upload as text/plain:
-#                            the server takes images only (415) → "Large paste (N lines) — attach it as a file (not attached: …)",
-#                            nothing inserted; with the route stubbed to answer {path} the path is inserted at the caret and
+#                            selection must lie wholly inside ONE reply text block or ONE prompt bubble (two messages, a tool or
+#                            plan card → no button); capped at 4000 chars + "…"; collapsed, outside the conversation → gone; a scroll of
+#                            the list or a resize hides it at once and places it again after 250 ms of quiet while the selection
+#                            is still held (placement at most once per animation frame); large
+#                            paste — over 8000 chars or 120 lines goes to POST …/upload as text/plain: the server takes images
+#                            only (415) → the text is inserted at the recorded caret through the input path (saved as the draft),
+#                            no error line, and the page stops intercepting large pastes; any other failure inserts it too with a
+#                            wrapping line "Pasted N lines as text — could not attach it as a file (<why>)"; with the route stubbed to answer {path} the path is inserted at the caret and
 #                            "Pasted N lines as <path> · Undo" puts the text back; a small paste is left to the browser; blocked
 #                            with no dialog (sessions poll stubbed) the live line carries one way out (chatBlockAction): Context
 #                            full → "Run /compact" (an idleOnly outbox entry like a typed slash command, sent only on the click,
 #                            then disabled "on its way"), Login needed → Open Primary, Usage limit / Model unavailable → "Choose
 #                            another model" opening the model picker; a codex agent: no /compact (Open Primary), the picker button
 #                            disabled with barBlock's reason; Beta's permission card: rows stacked full width with the detail under
-#                            the label (m45-card.png), a digit while the IME composes or into a non-empty composer is no answer,
-#                            "1" with the composer empty → exactly one key to claude and "Answered: Yes", the dialog back → Esc →
-#                            "ESC" and "Answered: Cancel")
+#                            the label (m45-card.png); claude gets NOTHING for a digit after clicking the reply text, a digit with a
+#                            file-panel button focused, Esc with the agent context menu or the model picker open, Esc with a
+#                            selection and Quote up, "2 files to check" typed into the empty composer (all text), a digit while
+#                            the IME composes, a lone auto-repeat or modified keydown; a click on the card's header focuses it
+#                            and shows the hint, "1" held down (three keydowns) → exactly one key and "Answered: Yes"; the
+#                            dialog back → Shift+Tab from the composer reaches the card → Esc → "ESC" once and "Answered: Cancel")
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

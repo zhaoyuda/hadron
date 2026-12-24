@@ -8,27 +8,39 @@
  *     prompts newest first, ↑ again further back, ↓ forward and back to empty;
  *     nothing while the IME composes; with typed text ↑ only moves the caret;
  *     an edit makes the text an ordinary draft (synced), and ↑ then recalls
- *     nothing. Queued messages come first: ↑ takes them back for editing — each
- *     DELETEd exactly once, joined by a blank line, nothing typed into the pane;
- *     a DELETE that fails stops it with what was taken kept in the composer
+ *     nothing. Queued messages come first: ↑ takes back the NEWEST queued row,
+ *     ↑ again the next one (put above with a blank line — order kept), each
+ *     DELETEd exactly once, nothing typed into the pane; "Took back N queued
+ *     messages · Re-queue" queues the composer's text again as one entry, an
+ *     edit takes the line away; a DELETE that fails stops it with what was taken
+ *     kept in the composer
+ *   - draft convergence: a PATCH held on the wire (route delayed) while the
+ *     composer is cleared or the text is sent → the record ends cleared, no
+ *     "Draft changed on another device"; a 409 carrying this device's own draft
+ *     is adopted and resent
  *   - Quote: a selection in a reply or a prompt bubble shows "Quote"; a click
  *     (or Enter on the focused button) puts "> " lines + a blank line in the
  *     composer, nothing sent; `<img onerror>` in the selection is inert text; a
- *     selection over two items is quoted as the text selected; capped at 4000
- *     chars + "…"; the button goes when the selection collapses or leaves the
- *     conversation
- *   - large paste: over 8000 chars / 120 lines is not inserted; the upload route
- *     refuses text/plain today → "Large paste (N lines) — attach it as a file",
- *     nothing inserted; with an upload that answers (route stubbed) the path is
- *     inserted and "Pasted N lines as <path> · Undo" puts the text back
+ *     selection over two messages offers no Quote; capped at 4000 chars + "…";
+ *     the button goes when the selection collapses or leaves the conversation,
+ *     and on a scroll of the list (back once the scroll is quiet)
+ *   - large paste: over 8000 chars / 120 lines goes to the upload route; it
+ *     refuses text/plain today (415) → the text is inserted at the caret as the
+ *     browser would have, saved as the draft, no error shown, and later large
+ *     pastes in the page are left to the browser; another failure inserts it
+ *     too with a line saying why; with an upload that answers (route stubbed) the
+ *     path is inserted and "Pasted N lines as <path> · Undo" puts the text back
  *   - blocked with no dialog: "Context full" → "Run /compact" (an idle-only
  *     outbox entry, sent only on the click), "Login needed" → Open Primary,
  *     "Usage limit" → "Choose another model" opens the model picker; a codex
  *     agent gets no /compact button and a disabled picker button with the reason
  *   - permission card: options stacked as full-width rows (number, label, scope
- *     detail under it); a digit with the composer empty answers like a click,
- *     Esc is Cancel; a digit while the IME composes or into a non-empty composer
- *     is no answer; after an answer one line "Answered: <label>" stands in its place
+ *     detail under it); digits 1-9 and Esc answer ONLY while focus is inside the
+ *     card (a click on it, Shift+Tab from the composer) — the hint "1-9 answer ·
+ *     Esc cancel" shows then; a key with focus on the reply text, a file-panel
+ *     button, a menu, a selection with Quote up, or typed into the empty composer
+ *     is no answer; auto-repeat answers once; after an answer one line
+ *     "Answered: <label>" stands in its place
  *
  * Run: node test/e2e/m45-chat-composer.js
  */
@@ -169,11 +181,24 @@ try {
   r.ok(await until(async () => (await row.count()) === 2 && (await outbox()).filter((e) => e.state === "queued").length === 2), "two messages queued while blocked");
   reqs.length = 0;
   await ta.focus();
+  const pnote = chat.locator(".chat-paste-note");
   await ta.press("ArrowUp");
-  r.ok(await until(async () => (await ta.inputValue()) === "排队一\n\n排队二" && (await row.count()) === 0), `↑ in the empty composer takes the queued messages back, joined by a blank line ("${await ta.inputValue()}")`);
+  r.ok(await until(async () => (await ta.inputValue()) === "排队二" && (await row.count()) === 1), `↑ in the empty composer takes back the NEWEST queued message only ("${await ta.inputValue()}", ${await row.count()} still queued)`);
+  r.ok(await until(async () => /^Took back 1 queued message · Re-queue$/.test((await pnote.textContent().catch(() => "")) || ""), 2000), `…"${await pnote.textContent().catch(() => "")}" under the composer`);
+  await ta.press("ArrowUp");
+  r.ok(await until(async () => (await ta.inputValue()) === "排队一\n\n排队二" && (await row.count()) === 0), `↑ again takes the next one, above with a blank line ("${await ta.inputValue()}")`);
+  r.ok(/^Took back 2 queued messages · Re-queue$/.test((await pnote.textContent().catch(() => "")) || ""), `…"${await pnote.textContent().catch(() => "")}"`);
   const dels = reqs.filter((q) => q.method === "DELETE");
   r.ok(dels.length === 2 && new Set(dels.map((q) => q.url)).size === 2, `…each row DELETEd exactly once (${dels.length} DELETEs)`);
   r.ok((await outbox()).length === 0, "…the record holds none");
+  await pnote.locator(".chat-paste-undo").click();
+  r.ok(await until(async () => (await ta.inputValue()) === "" && (await outbox()).some((e) => e.state === "queued" && e.text === "排队一\n\n排队二")), `Re-queue: the composer's text queued again as one message, the composer empty (${JSON.stringify((await outbox()).map((e) => e.text))})`);
+  r.ok((await pnote.count()) === 0, "…and the line goes");
+  await ta.focus();
+  await ta.press("ArrowUp");
+  r.ok(await until(async () => (await ta.inputValue()) === "排队一\n\n排队二" && (await row.count()) === 0), "↑ takes it back again");
+  await ta.press("End"); await ta.type("x", { delay: 20 });
+  r.ok(await until(async () => (await pnote.count()) === 0, 2000), "an edit takes the Re-queue line away");
   await ta.fill("");
   await api("PATCH", "/api/sessions/alpha", { state: "idle" });
   await wait(2500);
@@ -182,17 +207,56 @@ try {
   await api("PATCH", "/api/sessions/alpha", { state: "blocked" });
   await ta.type("保留一", { delay: 20 }); await ta.press("Enter");
   await ta.type("保留二", { delay: 20 }); await ta.press("Enter");
-  r.ok(await until(async () => (await row.count()) === 2), "two queued again");
+  r.ok(await until(async () => (await row.locator(".ob-act[data-act=now]").count()) === 2), "two queued again");
   let delN = 0;
   await page.route("**/api/sessions/alpha/outbox/*", (rt) => { if (rt.request().method() !== "DELETE") return rt.continue(); delN++; return delN === 1 ? rt.continue() : rt.abort(); });
   await ta.focus();
   await ta.press("ArrowUp");
-  r.ok(await until(async () => (await ta.inputValue()) === "保留一" && (await row.count()) === 1), `a DELETE with no answer stops: the first is in the composer, the second stays queued ("${await ta.inputValue()}")`);
+  r.ok(await until(async () => (await ta.inputValue()) === "保留二" && (await row.count()) === 1), `the first ↑ takes the newest back ("${await ta.inputValue()}")`);
+  await ta.press("ArrowUp");
+  r.ok(await until(async () => /^Stopped/.test((await chat.locator(".chat-paste-note").textContent().catch(() => "")) || "")), "the second ↑'s DELETE gets no answer");
+  r.ok((await ta.inputValue()) === "保留二" && (await row.count()) === 1, `a DELETE with no answer stops: what was taken stays in the composer, the other stays queued ("${await ta.inputValue()}")`);
   r.ok(/^Stopped — the server did not answer; 1 message taken back/.test(await chat.locator(".chat-paste-note").textContent().catch(() => "")), `…a line under the composer says so ("${await chat.locator(".chat-paste-note").textContent().catch(() => "")}")`);
   await page.unroute("**/api/sessions/alpha/outbox/*");
   await row.locator(".ob-act[data-act=cancel]").click();
   r.ok(await until(async () => (await row.count()) === 0 && (await outbox()).length === 0), "× clears the rest");
   await ta.fill("");
+  r.ok(await until(async () => !(await draft()), 8000), `the draft converges to cleared after the stopped pull-back (${JSON.stringify((await draft())?.text)}; notice "${await chat.locator(".chat-notice").textContent()}")`);
+  // a PATCH held on the wire while the composer is cleared / the text is sent
+  const conflictShown = async () => /another device/.test((await chat.locator(".chat-notice").textContent()) || "");
+  let held = 0;
+  await page.route("**/api/sessions/alpha/draft", async (rt) => { if (rt.request().method() !== "PATCH") return rt.continue(); held++; await wait(1500); return rt.continue().catch(() => {}); });
+  await ta.type("拉回一", { delay: 20 }); await ta.press("Enter");
+  r.ok(await until(async () => (await row.locator(".ob-act[data-act=now]").count()) === 1), "one queued");
+  held = 0;
+  await ta.focus(); await ta.press("ArrowUp");
+  r.ok(await until(async () => (await ta.inputValue()) === "拉回一"), "taken back");
+  r.ok(await until(() => held > 0, 5000), "…its draft PATCH is on the wire (held 1.5 s)");
+  await ta.fill("");
+  r.ok(await until(async () => !(await draft()) && held >= 2, 10000), `cleared while the PATCH was held → the record ends cleared (${JSON.stringify((await draft())?.text)}, ${held} PATCHes)`);
+  await wait(800);
+  r.ok(!(await conflictShown()), "…no \"Draft changed on another device\"");
+  held = 0;
+  await api("PATCH", "/api/sessions/alpha", { state: "blocked" });
+  await ta.type("草稿二", { delay: 20 });
+  r.ok(await until(() => held > 0, 5000), "a fresh draft's PATCH is on the wire");
+  await ta.press("Enter");
+  r.ok(await until(async () => !(await draft()) && held >= 2, 10000), `sent while its PATCH was held → the record ends cleared (${JSON.stringify((await draft())?.text)})`);
+  r.ok(!(await conflictShown()), "…no conflict notice");
+  await page.unroute("**/api/sessions/alpha/draft");
+  r.ok(await until(async () => (await outbox()).some((e) => e.text === "草稿二" && e.state === "queued")), `…the message is queued (${JSON.stringify((await outbox()).map((e) => [e.text, e.state]))})`);
+  for (const e of await outbox()) await api("DELETE", `/api/sessions/alpha/outbox/${encodeURIComponent(e.id)}`);
+  r.ok(await until(async () => (await row.count()) === 0), "…cancelled");
+  // a 409 carrying this device's own draft (another tab of this browser wrote it) is adopted
+  const devId = await page.evaluate(() => localStorage.getItem("hadron-device-id") || "");
+  if (devId) {
+    await api("PATCH", "/api/sessions/alpha/draft", { text: "另一个标签页", attachments: [], deviceId: devId, revision: 0, conversationId: null });
+    await ta.type("我的", { delay: 20 });
+    r.ok(await until(async () => (await draft())?.text === "我的", 8000), `a 409 with this device's own draft: its revision adopted, the text resent (${JSON.stringify((await draft())?.text)})`);
+    r.ok(!(await conflictShown()), "…no conflict notice");
+    await ta.fill("");
+    r.ok(await until(async () => !(await draft()), 8000), "…cleared");
+  } else r.fail("the page's device id was not found in localStorage");
   await api("PATCH", "/api/sessions/alpha", { state: "idle" });
 
   // ── 2. Quote ──
@@ -235,11 +299,15 @@ try {
     const rg = document.createRange(); rg.setStart(a, 0); rg.setEnd(b, b.childNodes.length);
     const s = getSelection(); s.removeAllRanges(); s.addRange(rg);
   });
-  r.ok(await until(async () => quoteBtn.isVisible(), 2000), "a selection over two items shows Quote");
-  await quoteBtn.click();
-  let v = await ta.inputValue();
-  r.ok(v.startsWith(`> ${P1}`) && v.includes("回答一") && v.endsWith("\n\n") && v.split("\n").filter((l) => l && !l.startsWith(">")).length === 0, `…quoted as the text selected, every line "> " (${JSON.stringify(v)})`);
-  await ta.fill("");
+  await wait(500);
+  r.ok(await quoteBtn.isHidden(), "a selection over two messages offers no Quote");
+  // a scroll of the list hides it
+  await selectIn("#chat-container .ci-assistant code");
+  r.ok(await until(async () => quoteBtn.isVisible(), 2000), "Quote again");
+  r.ok(await chat.locator(".chat-scroll").evaluate((e) => { e.dispatchEvent(new Event("scroll")); return document.querySelector("#chat-container .chat-quote").hidden; }), "…a scroll of the list hides it at once");
+  r.ok(await until(async () => quoteBtn.isVisible(), 2000), "…and it comes back once the scroll is quiet, the selection still held");
+  await page.evaluate(() => getSelection().removeAllRanges());
+  let v;
   // the cap
   await selectIn("#chat-container .ci-assistant .ci-md", 2);
   r.ok(await until(async () => quoteBtn.isVisible(), 2000), "Quote on the long reply");
@@ -258,11 +326,22 @@ try {
   r.ok((await paste("a short paste\nof two lines")) === true, "a paste under the limits is left to the browser (not prevented)");
   const big = Array.from({ length: 200 }, (_, i) => `line ${i}`).join("\n");
   r.ok((await paste(big)) === false, "a paste of 200 lines is taken over");
-  r.ok(await until(async () => /^Large paste \(200 lines\) — attach it as a file/.test((await note.textContent().catch(() => "")) || ""), 5000), `the server refuses text/plain → "${await note.textContent().catch(() => "")}"`);
-  r.ok((await ta.inputValue()) === "", "…nothing inserted");
+  r.ok(await until(async () => (await ta.inputValue()) === big, 5000), `the server refuses text/plain (415) → the text is inserted itself (${(await ta.inputValue()).length} chars)`);
+  r.ok(await until(async () => (await draft())?.text === big, 8000), "…and saved as the draft");
+  r.ok((await note.count()) === 0, `…no error line for a 415 ("${await note.textContent().catch(() => "")}")`);
+  r.ok((await paste(big)) === true, "after a 415 the page leaves large pastes to the browser");
+  await ta.fill("");
+  // any other failure: inserted too, with a line that wraps
+  await page.evaluate(() => { chatTextUploadRefused = false; });
+  await page.route("**/api/sessions/alpha/upload", (rt) => rt.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "disk full" }) }));
+  await ta.fill("前 "); await ta.press("End");
   const wide = "x".repeat(9000);
-  await paste(wide);
-  r.ok(await until(async () => /^Large paste \(1 line\)/.test((await note.textContent().catch(() => "")) || ""), 5000), "a 9000-char single line is a large paste too");
+  r.ok((await paste(wide)) === false, "a 9000-char single line is a large paste too");
+  r.ok(await until(async () => (await ta.inputValue()) === `前 ${wide}`, 5000), "a failed upload (500) inserts the text at the caret");
+  r.ok(/^Pasted 1 line as text — could not attach it as a file \(disk full\)$/.test((await note.textContent().catch(() => "")) || ""), `…"${await note.textContent().catch(() => "")}"`);
+  r.ok(await note.evaluate((e) => getComputedStyle(e).whiteSpace !== "nowrap" && getComputedStyle(e).textOverflow !== "ellipsis"), "…the line wraps, never ellipsized");
+  await page.unroute("**/api/sessions/alpha/upload");
+  await ta.fill("");
   // an upload route that takes it
   let upType = null;
   await page.route("**/api/sessions/alpha/upload", (rt) => { upType = rt.request().headers()["content-type"]; rt.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ path: "/tmp/hadron-uploads/paste-1.txt" }) }); });
@@ -328,32 +407,71 @@ try {
   const dbox = await o2.locator(".cd-detail").boundingBox(), lbox = await o2.locator(".cd-lab").boundingBox();
   r.ok(dbox.y > lbox.y, "…the detail sits under the label");
   await card.screenshot({ path: join(screenshotDir(), "m45-card.png") });
-  await ta2.focus();
   const before = keysB().length;
+  const none = async (what) => { await wait(1200); r.ok(keysB().length === before && (await card.locator(".cd-opt").count()) === 4 && !(await card.locator(".cd-receipt").count()), `${what} — claude got nothing (${JSON.stringify(keysB().slice(before))})`); };
+  const inCard = () => page.evaluate(() => { const b = document.querySelector("#chat-container .chat-dialog"); return !!b && b.contains(document.activeElement); });
+  r.ok(!(await inCard()), "the card never takes focus by itself");
+  // A: focus on the reply text
+  await chat.locator(".ci-assistant .ci-md").first().click();
+  await page.keyboard.press("2");
+  await none("A: a digit after clicking the reply text");
+  // B: a file-panel button focused
+  await page.locator("#af-chat-btn").focus();
+  await page.keyboard.press("4");
+  await none("B: a digit with a file-panel button focused");
+  // C: a menu open, Esc
+  await page.locator('.dk[data-sid="alpha"]').first().click({ button: "right" });
+  await page.keyboard.press("Escape");
+  await none("C: Esc with the agent context menu open");
+  await page.mouse.click(5, 5);
+  await chat.locator(".chat-pick-model").click();
+  await page.keyboard.press("Escape");
+  await none("C: Esc with the model picker open");
+  await page.mouse.click(5, 5);
+  // D: a selection with Quote up, Esc
+  await page.evaluate(() => { const n = document.querySelector("#chat-container .ci-assistant .ci-md"); const rg = document.createRange(); rg.selectNodeContents(n); const s = getSelection(); s.removeAllRanges(); s.addRange(rg); });
+  r.ok(await until(async () => chat.locator(".chat-quote").isVisible(), 2000), "D: Quote is up");
+  await page.keyboard.press("Escape");
+  await none("D: Esc with a selection and Quote up");
+  await page.evaluate(() => getSelection().removeAllRanges());
+  // E: typing into the empty composer the moment the card is up
+  await ta2.fill(""); await ta2.focus();
+  await page.keyboard.type("2 files to check", { delay: 15 });
+  r.ok((await ta2.inputValue()) === "2 files to check", `E: typed into the empty composer, every character is text ("${await ta2.inputValue()}")`);
+  await none("E: typing into the empty composer");
   await ta2.evaluate((el) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "1", isComposing: true, bubbles: true, cancelable: true })));
-  await wait(1500);
-  r.ok(keysB().length === before && (await card.locator(".cd-opt").count()) === 4, "a digit while the IME composes is no answer");
-  await ta2.fill("1");
-  await ta2.press("End");
-  await ta2.press("2");
-  r.ok((await ta2.inputValue()) === "12", "…a digit into a non-empty composer is text");
-  await wait(1500);
-  r.ok(keysB().length === before && !(await card.locator(".cd-receipt").count()), "…no answer reached claude");
+  await none("a digit while the IME composes");
   await ta2.fill("");
-  r.ok(await until(async () => (await ta2.inputValue()) === "", 1000), "composer empty");
-  await page.keyboard.press("1");
-  r.ok(await until(() => keysB().slice(before).includes("1"), 5000), `1 with the composer empty answers option 1 (claude got ${JSON.stringify(keysB().slice(before))})`);
-  r.ok(keysB().slice(before).length === 1, "…exactly one key");
-  r.ok((await ta2.inputValue()) === "", "…and the composer stays empty");
+  // focus inside the card: a click on its non-button area
+  const hint = card.locator(".cd-keys");
+  r.ok(await hint.isHidden(), "no key hint while the card has no focus");
+  await card.locator(".cd-hdr .cd-kind").click();
+  r.ok(await until(inCard, 1000), "a click on the card's header gives it focus");
+  r.ok(await until(async () => (await hint.isVisible()) && (await hint.textContent()) === "1-9 answer · Esc cancel", 1000), `…the hint "${await hint.textContent().catch(() => "")}" shows`);
+  await card.evaluate((b) => b.dispatchEvent(new KeyboardEvent("keydown", { key: "1", repeat: true, bubbles: true, cancelable: true })));
+  await none("an auto-repeat keydown alone");
+  await card.evaluate((b) => b.dispatchEvent(new KeyboardEvent("keydown", { key: "1", ctrlKey: true, bubbles: true, cancelable: true })));
+  await none("a digit with a modifier");
+  // held down: the first keydown answers, the repeats do nothing
+  await page.keyboard.down("1"); await page.keyboard.down("1"); await page.keyboard.down("1"); await page.keyboard.up("1");
+  r.ok(await until(() => keysB().slice(before).includes("1"), 5000), `1 with focus in the card answers option 1 (claude got ${JSON.stringify(keysB().slice(before))})`);
+  await wait(800);
+  r.ok(keysB().slice(before).length === 1, `…held down (auto-repeat), it answers once (${keysB().slice(before).length} keys)`);
+  r.ok((await ta2.inputValue()) === "", "…the composer untouched");
   const receipt = card.locator(".cd-receipt");
   r.ok(await until(async () => (await receipt.count()) === 1 && (await receipt.textContent()) === "Answered: Yes" || (await card.isHidden()), 3000), `one line "Answered: Yes" stands in the card's place (${await card.textContent().catch(() => "")})`);
   r.ok(await until(async () => card.isHidden(), 8000), "…until the pane leaves blocked");
   await api("POST", "/api/sessions/beta/send-keys", { keys: "D", enter: false });
   r.ok(await until(async () => (await card.isVisible()) && (await card.locator(".cd-opt").count()) === 4, 10000), "the dialog back → the card back");
+  // Shift+Tab from the composer reaches the card
   const b2 = keysB().length;
   await ta2.focus();
+  for (let k = 0; k < 4 && !(await inCard()); k++) await page.keyboard.press("Shift+Tab");
+  r.ok(await inCard(), "Shift+Tab from the composer reaches the card");
+  r.ok(await until(async () => hint.isVisible(), 1000), "…the hint shows");
   await page.keyboard.press("Escape");
-  r.ok(await until(() => keysB().slice(b2).includes("ESC"), 5000), `Esc with the composer empty is Cancel (claude got ${JSON.stringify(keysB().slice(b2))})`);
+  r.ok(await until(() => keysB().slice(b2).includes("ESC"), 5000), `Esc with focus in the card is Cancel (claude got ${JSON.stringify(keysB().slice(b2))})`);
+  r.ok(keysB().slice(b2).length === 1, "…exactly one key");
   r.ok(await until(async () => (await receipt.count()) === 1 && (await receipt.textContent()) === "Answered: Cancel" || (await card.isHidden()), 3000), "…receipt \"Answered: Cancel\"");
   r.ok(await until(async () => card.isHidden(), 8000), "…card gone once idle");
 

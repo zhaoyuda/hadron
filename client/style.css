@@ -3175,6 +3175,10 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .cd-status { flex: 1; min-width: 0; color: var(--text3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cd-answered .cd-status { color: var(--green, #3fb950); }
 .cd-busy .cd-status { color: var(--text2); }
+.chat-dialog:focus { outline: none; }
+.chat-dialog:focus-within { box-shadow: 0 0 0 2px var(--cd-accent); border-radius: 12px; }
+.cd-keys { flex-shrink: 0; color: var(--text3); font-size: 11px; }
+.cd-keys[hidden] { display: none; }
 .cd-receipt { flex: none; padding: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg2); font-size: 12px; }
 @media (max-width: 700px) { .chat-dialog { padding-left: 10px; padding-right: 10px; } }
 /* the live line's one way out of a block (chat.js chatBlockAction) */
@@ -3185,7 +3189,7 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-quote { position: absolute; z-index: 20; padding: 3px 9px; border-radius: 6px; border: 1px solid var(--blue); background: var(--bg3); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
 .chat-quote:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
 /* large paste attached as a file (chatComposer) */
-.chat-paste-note { grid-column: 1 / -1; font-size: 12px; color: var(--text2); padding: 2px 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-paste-note { grid-column: 1 / -1; font-size: 12px; color: var(--text2); padding: 2px 2px 0; white-space: normal; overflow-wrap: anywhere; }
 .chat-paste-undo { padding: 0; border: none; background: none; color: var(--blue); font: inherit; cursor: pointer; text-decoration: underline; }
 @media (max-width: 700px) { .chat-list, .chat-composer, .chat-outbox, .chat-notice { padding-left: 10px; padding-right: 10px; } }
 
