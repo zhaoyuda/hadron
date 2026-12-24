@@ -31,7 +31,7 @@ function renderClassicSprite(s) {
   const crew = CLASSIC_CREW[getCrewIndex(s, CLASSIC_CREW.length)];
   const rows = crew.idle;
   const palette = crew.palette;
-  const state = s.state || "idle";
+  const state = knownState(s.state); // app.js
   const stateOv = CLASSIC_STATE_OVERLAYS[state];
   const px = 3;
   const shadows = [];
@@ -66,7 +66,7 @@ const SPRITE_FRAME_COUNTS = { idle: 2, working: 6, blocked: 2, done: 2 };
 const SPRITE_ROW = { idle: 0, working: 1, blocked: 2, done: 3 };
 
 function renderPngSprite(s, size = "dk") {
-  const state = s.state || "idle";
+  const state = knownState(s.state); // app.js
   const row = SPRITE_ROW[state] ?? 0;
   const frames = SPRITE_FRAME_COUNTS[state] ?? 2;
   const idx = getCrewIndex(s, PNG_SPRITES.length);

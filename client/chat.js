@@ -955,7 +955,8 @@ function chatSig(text) { let h = 0x811c9dc5; for (let i = 0; i < text.length; i+
 function chatCount(text) { const n = (text || "").length; return n >= 1000 ? `${(n / 1000).toFixed(1)}k chars` : `${n} chars`; }
 function chatDuration(ms) { const s = Math.round(ms / 1000); return s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`; }
 function chatMarkdown(text) {
-  try { return typeof mdRender === "function" ? mdRender(text) : esc(text); } catch { return esc(text); }
+  const plain = () => `<pre class="md-plain">${esc(text)}</pre>`;
+  try { return typeof mdRender === "function" ? mdRender(text) : plain(); } catch { return plain(); }
 }
 
 const CHAT_PATH_TOOLS = new Set(["Edit", "Write", "Read", "MultiEdit", "NotebookEdit", "Delete"]);
@@ -1017,12 +1018,23 @@ function chatToolHtml(m, b, it, sess) {
 }
 
 // Code blocks in assistant markdown get a sticky header: language + Copy.
+// ▷ Run is offered only for a command every character of which is visible:
+// printable ASCII, single spaces between words, and CJK letters / punctuation
+// (Han, Hiragana, Katakana, Hangul without its blank fillers, CJK symbols
+// U+3001-U+303E without the combining tone marks, fullwidth forms). No run of
+// two spaces (a tail pushed off-screen), at most CHAT_RUN_MAX chars.
+const CHAT_RUN_CHAR = "(?![\\u115f\\u1160\\u3164\\uffa0])[\\x21-\\x7e\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u3001-\\u3029\\u3030-\\u303e\\uff01-\\uff5e]";
+const CHAT_RUN_OK = new RegExp(`^!(?:${CHAT_RUN_CHAR})*(?: (?:${CHAT_RUN_CHAR})+)*$`, "u");
+const CHAT_RUN_MAX = 300;
+function chatRunnable(text) {
+  return text.length <= CHAT_RUN_MAX && text.length > 1 && CHAT_RUN_OK.test(text);
+}
 function chatDecorateCode(root) {
   root.querySelectorAll("pre").forEach((pre) => {
     if (!pre.closest(".ci-md")) return;
-    if (pre.parentElement.classList.contains("ci-code")) return;
+    if (pre.parentElement.classList.contains("ci-code") || pre.classList.contains("md-plain")) return;
     const code = pre.querySelector("code");
-    const lang = code ? (code.className.match(/language-([\w+-]+)/) || [])[1] || "" : "";
+    const lang = code ? (code.className.match(MD_LANG_CLASS_RE) || [])[1] || "" : ""; // markdown.js
     const wrap = document.createElement("div");
     wrap.className = "ci-code";
     const hd = document.createElement("div");
@@ -1031,8 +1043,12 @@ function chatDecorateCode(root) {
     // it in this session: ▷ Run sends it through the outbox exactly as typed —
     // when claude is at its prompt. Claude's bash mode gives the command no
     // input, so a password prompt cannot be answered there (Primary can).
+    // mdSanitize rebuilds every <pre> as plain text, so the text drawn is the
+    // text Copy and Run read; Run is offered only when the whole command is
+    // visible (chatRunnable) and its <pre> wraps, so no part sits off-screen.
     const raw = (code || pre).textContent.trim();
-    const bang = /^![^\n]+$/.test(raw) ? raw : null;
+    const bang = chatRunnable(raw) ? raw : null;
+    if (bang) wrap.classList.add("ci-code-runnable");
     hd.innerHTML = `<span class="ci-code-lang">${esc(lang || "text")}</span><span class="ci-code-acts">${bang ? `<span class="ci-code-run" title="${esc(`Run in this session: ${bang}`)}">▷ Run</span>` : ""}<span class="ci-code-copy" title="Copy code">Copy</span></span>`;
     if (bang) hd.querySelector(".ci-code-run").addEventListener("click", (e) => {
       const comp = chatComposerOf.get(e.target.closest(".chat"));
@@ -1755,7 +1771,7 @@ function chatComposer(el, m, sessionId, { list }) {
           + (pc.connected && !list.length ? `<div class="chat-menu-note">Pi lists no models it has credentials for.</div>` : "")
           + `<div class="chat-menu-note">Switches Pi's model for this session.</div>`;
       } else {
-        rows = (pc.levels || []).map((e) => `<div class="chat-menu-row${pc.thinking === e ? " chat-menu-cur" : ""}" data-v="${esc(e)}">${chatCap(e)}</div>`).join("")
+        rows = (pc.levels || []).map((e) => `<div class="chat-menu-row${pc.thinking === e ? " chat-menu-cur" : ""}" data-v="${esc(e)}">${esc(chatCap(e))}</div>`).join("")
           + `<div class="chat-menu-note">Pi's thinking level for this session (clamped to what the model supports).</div>`;
       }
     } else if (sess()?.backend === "codex") {

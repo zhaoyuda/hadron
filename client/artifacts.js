@@ -1372,12 +1372,7 @@ function renderJupyterNotebookStatic(container, text, filePath) {
     const source = Array.isArray(cell.source) ? cell.source.join('') : (cell.source || '');
 
     if (cell.cell_type === 'markdown') {
-      let mdHtml;
-      if (typeof marked !== 'undefined') {
-        try { mdHtml = marked.parse(source); } catch { mdHtml = esc(source); }
-      } else {
-        mdHtml = esc(source);
-      }
+      const mdHtml = mdRender(source); // markdown.js: marked + the allowlist sanitizer
       cellsHtml += `<div class="jupyter-cell jupyter-cell-md${errCls}">${changedBadge}<div class="md-preview">${mdHtml}</div></div>`;
     } else if (cell.cell_type === 'code') {
       const execCount = cell.execution_count != null ? cell.execution_count : ' ';
@@ -1429,16 +1424,29 @@ function renderJupyterOutput(out, execCount) {
     if (type === 'execute_result' && out.execution_count != null) {
       label = `<span class="jupyter-label jupyter-label-out">Out[${esc(String(out.execution_count))}]:</span>`;
     }
+    // Outputs are notebook text, hostile like any file: text/html goes through
+    // the markdown sanitizer (a DataFrame's table stays, its <style> and any
+    // script go), an SVG is drawn as an <img> (no script runs in one), and
+    // javascript / widget outputs are never run — text/plain stands in.
+    const joined = (v) => Array.isArray(v) ? v.join('') : String(v);
     if (data['text/html']) {
-      const html = Array.isArray(data['text/html']) ? data['text/html'].join('') : data['text/html'];
-      return `<div class="jupyter-output-rich">${label}<div class="jupyter-output-html">${html}</div></div>`;
+      const html = mdSanitize(joined(data['text/html']));
+      if (html.replace(/<[^>]*>/g, '').trim() || /<(img|table|input|hr)\b/i.test(html)) {
+        return `<div class="jupyter-output-rich">${label}<div class="jupyter-output-html">${html}</div></div>`;
+      }
+    }
+    for (const mime of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) {
+      const b64 = data[mime] ? joined(data[mime]).replace(/\s+/g, '') : '';
+      if (b64 && /^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+        return `<div class="jupyter-output-rich">${label}<img class="jupyter-output-img" src="data:${mime};base64,${b64}" /></div>`;
+      }
+    }
+    if (data['image/svg+xml']) {
+      const svg = joined(data['image/svg+xml']);
+      return `<div class="jupyter-output-rich">${label}<img class="jupyter-output-img" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}" /></div>`;
     }
     if (data['text/plain']) {
-      const plain = Array.isArray(data['text/plain']) ? data['text/plain'].join('') : data['text/plain'];
-      return `<div class="jupyter-output-rich">${label}<pre class="jupyter-output-text">${esc(plain)}</pre></div>`;
-    }
-    if (data['image/png']) {
-      return `<div class="jupyter-output-rich">${label}<img class="jupyter-output-img" src="data:image/png;base64,${data['image/png']}" /></div>`;
+      return `<div class="jupyter-output-rich">${label}<pre class="jupyter-output-text">${esc(joined(data['text/plain']))}</pre></div>`;
     }
     return '';
   }

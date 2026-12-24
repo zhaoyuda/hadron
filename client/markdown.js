@@ -3,54 +3,164 @@
 // openTextEditor) and opt-in vim (openVimEditor/closeVimEditor/activeEditors), routed by the
 // "hadron-editor" localStorage pref (editorPref). Reads app.js helpers (esc, getLanguageFromPath,
 // activeSessionId, wsTokenParam) and CDN globals (marked, hljs, Terminal, FitAddon) at call time.
-// Configure marked with highlight.js integration
-if (typeof marked !== 'undefined') {
-  marked.setOptions({
-    breaks: true,
-    gfm: true,
-    highlight: function(code, lang) {
-      if (typeof hljs !== 'undefined' && lang && hljs.getLanguage(lang)) {
-        return hljs.highlight(code, { language: lang }).value;
-      }
-      return code;
-    },
+// marked: GitHub-flavoured, single newlines as <br>. Code highlighting is done
+// by mdSanitize on the sanitised tree (marked has no highlight hook).
+if (typeof marked !== 'undefined') marked.setOptions({ breaks: true, gfm: true });
+
+// Markdown and notebook HTML → HTML through an ALLOWLIST sanitizer. marked
+// ships none, and the dashboard origin holds the API token: a transcript (chat
+// view), a .md artifact or a notebook output quoting fetched/hostile content
+// must never run script, clobber `document`/`window` properties (no `id`/`name`
+// survives) or hide text from the reader (no `style`/`hidden`). The input is
+// parsed into an inert DOMParser document (nothing executes or loads there) and
+// a NEW tree is built in a second inert document from the allowed elements and
+// attributes only; it is serialised once. Elements outside the allowlist are
+// unwrapped (their text stays), except the ones in MD_DROP_SUBTREE and every
+// non-HTML namespace (SVG, MathML), which go with their whole subtree. URLs:
+// http, https, mailto, relative and #fragment on links and images, plus
+// data:image/(png|jpeg|gif|webp) on an <img>. Every <pre> is rebuilt as
+// <pre><code> holding its plain text (the language class kept): what a code
+// block shows is exactly what Copy and ▷ Run read. Code with a known language
+// is highlighted afterwards from that text (hljs escapes it). Headings get an
+// id "md-<slug>" after sanitising (mdHeadingIds), the target of a "#slug" link.
+const MD_ALLOW = {
+  H1: ["align"], H2: ["align"], H3: ["align"], H4: ["align"], H5: ["align"], H6: ["align"],
+  P: ["align"], BR: [], HR: [], DIV: ["align"], SPAN: [],
+  EM: [], STRONG: [], B: [], I: [], U: [], S: [], DEL: [], INS: [], MARK: [], SMALL: [], Q: [], ABBR: ["title"],
+  CODE: [], KBD: [], SAMP: [], VAR: [], SUB: [], SUP: [], BLOCKQUOTE: [],
+  UL: [], OL: ["start"], LI: [], DL: [], DT: [], DD: [],
+  TABLE: ["class"], CAPTION: [], THEAD: [], TBODY: [], TFOOT: [], TR: [],
+  TH: ["align", "colspan", "rowspan", "width", "height"], TD: ["align", "colspan", "rowspan", "width", "height"],
+  A: ["href", "title"], IMG: ["src", "alt", "title", "width", "height", "align"],
+  DETAILS: ["open"], SUMMARY: [], INPUT: [],
+};
+const MD_DROP_SUBTREE = new Set(["SCRIPT", "STYLE", "TEMPLATE", "IFRAME", "FRAME", "FRAMESET", "OBJECT", "EMBED", "APPLET",
+  "NOSCRIPT", "NOEMBED", "NOFRAMES", "XMP", "PLAINTEXT", "TEXTAREA", "SELECT", "OPTION", "TITLE", "HEAD", "META", "LINK", "BASE",
+  "AUDIO", "VIDEO", "SOURCE", "TRACK", "CANVAS", "MAP", "AREA", "PORTAL", "DIALOG", "SLOT"]);
+const MD_HTML_NS = "http://www.w3.org/1999/xhtml";
+function mdUrlOk(value, isImg) {
+  const v = String(value).replace(/[\u0000-\u0020\u007f-\u009f\u00ad\u200b-\u200f\u2028\u2029\u2060\ufeff]/g, "").toLowerCase();
+  const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v);
+  if (!scheme) return true; // relative, #fragment, //host
+  if (["http", "https"].includes(scheme[1])) return true;
+  if (!isImg) return scheme[1] === "mailto";
+  return /^data:image\/(png|jpeg|gif|webp)[;,]/.test(v);
+}
+function mdCleanAttrs(src, out, tag) {
+  for (const name of MD_ALLOW[tag]) {
+    if (!src.hasAttribute(name)) continue;
+    const v = src.getAttribute(name);
+    if (name === "href" || name === "src") { if (!mdUrlOk(v, tag === "IMG")) continue; }
+    else if (name === "class") { if (v.trim() !== "dataframe") continue; } // pandas' DataFrame tables
+    else if (name === "align") { if (!/^(left|right|center)$/i.test(v)) continue; }
+    else if (name === "width" || name === "height") { if (!/^\d{1,5}%?$/.test(v)) continue; }
+    else if (name === "start" || name === "colspan" || name === "rowspan") { if (!/^\d{1,5}$/.test(v)) continue; }
+    out.setAttribute(name, v);
+  }
+}
+// A code block's language class, here and in the chat's code header (chat.js).
+const MD_LANG_CLASS_RE = /(?:^|\s)language-([\w+#.-]{1,40})(?=\s|$)/;
+function mdCleanPre(src, doc) {
+  const pre = doc.createElement("pre");
+  const code = doc.createElement("code");
+  const first = src.querySelector("code");
+  const lang = first && (first.getAttribute("class") || "").match(MD_LANG_CLASS_RE);
+  if (lang) code.setAttribute("class", `language-${lang[1]}`);
+  code.textContent = src.textContent;
+  pre.appendChild(code);
+  return pre;
+}
+// Nesting past MD_MAX_DEPTH is kept as its text (a hostile 100k-deep tree must
+// not overflow the stack and take the whole preview down).
+const MD_MAX_DEPTH = 200;
+function mdCleanChildren(src, out, doc, depth = 0) {
+  if (depth > MD_MAX_DEPTH) { out.appendChild(doc.createTextNode(src.textContent)); return; }
+  for (const n of src.childNodes) {
+    if (n.nodeType === 3) { out.appendChild(doc.createTextNode(n.data)); continue; }
+    if (n.nodeType !== 1) continue; // comments, processing instructions
+    if (n.namespaceURI !== MD_HTML_NS) continue; // SVG / MathML: the whole subtree goes
+    const tag = n.tagName.toUpperCase();
+    if (MD_DROP_SUBTREE.has(tag)) continue;
+    if (tag === "PRE") { out.appendChild(mdCleanPre(n, doc)); continue; }
+    if (tag === "INPUT") {
+      // GFM task lists: a disabled checkbox, nothing else.
+      if ((n.getAttribute("type") || "").toLowerCase() !== "checkbox") continue;
+      const box = doc.createElement("input");
+      box.setAttribute("type", "checkbox");
+      box.setAttribute("disabled", "");
+      if (n.hasAttribute("checked")) box.setAttribute("checked", "");
+      out.appendChild(box);
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(MD_ALLOW, tag)) { mdCleanChildren(n, out, doc, depth + 1); continue; } // unwrap
+    const el = doc.createElement(tag.toLowerCase());
+    mdCleanAttrs(n, el, tag);
+    mdCleanChildren(n, el, doc, depth + 1);
+    out.appendChild(el);
+  }
+}
+function mdHighlight(root) {
+  if (typeof hljs === "undefined") return;
+  root.querySelectorAll("pre > code[class^='language-']").forEach((code) => {
+    const lang = code.getAttribute("class").slice(9);
+    const text = code.textContent;
+    if (text.length > 200000 || !hljs.getLanguage(lang)) return;
+    try { code.innerHTML = hljs.highlight(text, { language: lang, ignoreIllegals: true }).value; } catch {}
   });
 }
-
-// Markdown → HTML through a DOM sanitizer. marked ships none, and the dashboard
-// origin holds the API token: a transcript (chat view) or a .md artifact quoting
-// fetched/hostile content must never run script here. Active elements are
-// dropped, on* handlers and javascript:/data: URLs stripped (data:image/ on an
-// <img> stays — markdown previews embed images that way). Parsing happens in an
-// inert DOMParser document, so nothing executes on the way through.
-const MD_DROP_TAGS = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED", "FRAME", "FRAMESET", "LINK", "META", "BASE", "STYLE", "FORM", "TEMPLATE", "APPLET", "NOSCRIPT"]);
-const MD_URL_ATTRS = new Set(["href", "src", "xlink:href", "action", "formaction", "poster", "data", "background", "cite", "longdesc", "usemap"]);
-function mdSanitize(html) {
-  const doc = new DOMParser().parseFromString(String(html), "text/html");
-  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT);
-  const drop = [];
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    const tag = n.tagName.toUpperCase();
-    if (MD_DROP_TAGS.has(tag)) { drop.push(n); continue; }
-    for (const a of [...n.attributes]) {
-      const name = a.name.toLowerCase();
-      // style= is dropped whole: a fixed full-viewport layer from transcript or
-      // artifact text would cover the dashboard (clickjacking, no script needed).
-      if (name.startsWith("on") || name === "srcdoc" || name === "style") { n.removeAttribute(a.name); continue; }
-      if (!MD_URL_ATTRS.has(name)) continue;
-      const v = a.value.replace(/[\u0000-\u0020\u007f-\u009f\u200b-\u200f\u2028\u2029\ufeff]/g, "").toLowerCase();
-      const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v);
-      if (!scheme) continue;
-      const okImage = name === "src" && tag === "IMG" && /^data:image\/(png|jpe?g|gif|webp|bmp|avif)[;,]/.test(v);
-      if (!["http", "https", "mailto", "tel"].includes(scheme[1]) && !okImage) n.removeAttribute(a.name);
-    }
-  }
-  for (const n of drop) n.remove();
-  return doc.body.innerHTML;
+// Heading anchors: "md-" + the heading's text lowercased, spaces → "-", only
+// letters, numbers, "-" and "_" kept (CJK included); a repeat gets -1, -2.
+// The prefix keeps them off every id the dashboard itself uses.
+function mdSlug(text) {
+  return String(text).trim().toLowerCase().replace(/\s+/g, "-").replace(/[^\p{L}\p{N}_-]/gu, "");
+}
+function mdHeadingIds(root) {
+  const seen = new Map();
+  root.querySelectorAll("h1, h2, h3, h4, h5, h6").forEach((h) => {
+    const slug = mdSlug(h.textContent);
+    if (!slug) return;
+    const n = seen.get(slug);
+    seen.set(slug, n === undefined ? 0 : n + 1);
+    h.setAttribute("id", `md-${n === undefined ? slug : `${slug}-${n + 1}`}`);
+  });
+}
+// The browser's HTML parser is quadratic in nesting depth (50k nested <div>:
+// ~20 s of frozen page). Input with more than MD_PLAIN_MAX_LT "<" or longer
+// than MD_PLAIN_MAX_LEN is drawn as its escaped source instead, never parsed.
+// mdRender counts the markdown source (a 1 MB markdown file of tables has no
+// "<"; marked's HTML for it holds ~258k), notebook HTML is counted as given.
+// 10k nested <div> parse in ~0.6 s; a chat reply (clipped at 100k chars) can
+// hold 20k "<div>", which would cost ~2 s.
+const MD_PLAIN_MAX_LT = 10000, MD_PLAIN_MAX_LEN = 2000000;
+function mdTooBig(s) {
+  if (s.length > MD_PLAIN_MAX_LEN) return true;
+  let n = 0;
+  for (let i = s.indexOf("<"); i !== -1; i = s.indexOf("<", i + 1)) if (++n > MD_PLAIN_MAX_LT) return true;
+  return false;
+}
+// The source is drawn up to MD_PLAIN_SHOW chars (one unbroken 500k-char line
+// takes seconds to lay out); the rest is counted under it.
+const MD_PLAIN_SHOW = 100000;
+function mdPlain(s) {
+  const more = s.length - MD_PLAIN_SHOW;
+  const note = more > 0 ? `<div class="md-plain-more">${more.toLocaleString("en-US")} more characters not shown</div>` : "";
+  return `<pre class="md-plain">${esc(more > 0 ? s.slice(0, MD_PLAIN_SHOW) : s)}</pre>${note}`;
+}
+function mdSanitize(html, { counted = false } = {}) {
+  html = String(html);
+  if (!counted && mdTooBig(html)) return mdPlain(html);
+  const parsed = new DOMParser().parseFromString(html, "text/html");
+  const doc = document.implementation.createHTMLDocument("");
+  const root = doc.createElement("div");
+  mdCleanChildren(parsed.body, root, doc);
+  mdHighlight(root);
+  mdHeadingIds(root);
+  return root.innerHTML;
 }
 function mdRender(text) {
   const src = String(text == null ? "" : text);
-  try { return typeof marked !== "undefined" ? mdSanitize(marked.parse(src)) : esc(src); } catch { return esc(src); }
+  if (typeof marked === "undefined" || mdTooBig(src)) return mdPlain(src);
+  try { return mdSanitize(marked.parse(src), { counted: true }); } catch { return mdPlain(src); }
 }
 
 function isMarkdownFile(filePath) {
@@ -315,7 +425,21 @@ function toggleEditMode(container) {
   }
 }
 
+// One POSIX shell word for the vim command typed into the editor's shell: the
+// whole value in single quotes, an embedded ' as '\'' — no $( ), backquote or
+// variable expands inside. A path holding a control character (a newline would
+// be an Enter keystroke) never reaches the shell: openVimEditor refuses it.
+function shellQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+const VIM_PATH_REFUSED = /[\u0000-\u001f\u007f]/;
+
 function openVimEditor(container, filePath, showToggle = true) {
+  if (VIM_PATH_REFUSED.test(String(filePath))) {
+    openTextEditor(container, filePath, showToggle);
+    editorHint(container, "This file name holds a control character — opened in the text editor (vim is typed into a shell).", 6000);
+    return;
+  }
   const shellName = `vim-${Date.now()}`;
 
   if (showToggle) {
@@ -366,7 +490,7 @@ function openVimEditor(container, filePath, showToggle = true) {
         editorWs.send(JSON.stringify({ type: "resize", cols: editorTerm.cols, rows: editorTerm.rows }));
         // Send vim command after a short delay for shell to be ready
         setTimeout(() => {
-          editorWs.send(JSON.stringify({ type: "input", data: `while true; do vim -n "${filePath}"; done\r` }));
+          editorWs.send(JSON.stringify({ type: "input", data: `while true; do vim -n -- ${shellQuote(filePath)}; done\r` }));
         }, 300);
       }
     });
@@ -905,8 +1029,12 @@ document.addEventListener("paste", handleImagePaste);
 // or [report](../out/report.md)) opens in-place as an artifact tab of the current
 // agent — the same "open as this agent's artifact" model as clicking a terminal
 // path — instead of navigating the whole dashboard away. Links are resolved
-// against the .md file's own directory (matching rewriteRelativeImages). External
-// links (http(s)/mailto/…) open in a new tab; in-page #anchors are left alone.
+// against the .md file's own directory (matching rewriteRelativeImages). A link
+// to this dashboard's own /api/ (e.g. /api/file?path=…) opens the named file as
+// a tab, any other /api/ link does nothing: the raw response never opens, with
+// Ctrl/⌘/Shift/middle-click too. External http(s)/mailto links open in a new
+// tab. "#slug" scrolls to the heading id "md-slug" inside the same preview (or
+// the same chat), without touching the location.
 function resolveMdLinkPath(mdPath, href) {
   href = href.replace(/[?#].*$/, "");            // drop query / fragment
   try { href = decodeURIComponent(href); } catch {}
@@ -928,24 +1056,52 @@ function flashMdLinkMissing(a) {
   setTimeout(() => a.classList.remove("md-link-missing"), 1200);
 }
 
+function mdScrollToAnchor(a, frag) {
+  try { frag = decodeURIComponent(frag); } catch {}
+  const ids = [`md-${mdSlug(frag)}`, frag];
+  for (const scope of [a.closest(".md-preview"), a.closest(".chat, [data-md-path], #artifact-container")]) {
+    if (!scope) continue;
+    for (const id of ids) {
+      if (!id.startsWith("md-")) continue;
+      const el = scope.querySelector(`#${CSS.escape(id)}`);
+      if (el) { el.scrollIntoView({ block: "start" }); return true; }
+    }
+  }
+  return false;
+}
+
 function handleMdLinkClick(e) {
-  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  if (e.defaultPrevented) return;
+  if (e.type === "auxclick" ? e.button !== 1 : e.button !== 0) return;
   const a = e.target.closest && e.target.closest("a[href]");
   if (!a || !a.closest(".md-preview")) return; // only links inside a rendered preview
   const href = a.getAttribute("href") || "";
-  if (!href || href.startsWith("#")) return;    // in-page anchor → browser default
+  if (!href) return;
+  if (href.startsWith("#")) { e.preventDefault(); mdScrollToAnchor(a, href.slice(1)); return; }
+  let url = null;
+  try { url = new URL(href, location.href); } catch {}
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(href) && !/^file:/i.test(href);
+  const sameOrigin = !!url && url.origin === location.origin && (hasScheme || href.startsWith("/"));
   // External / non-file scheme → a plain new-tab anchor, don't hijack it into an
   // artifact. Left to the browser's own navigation (not window.open): an installed
   // web app keeps window.open inside its window, while an out-of-scope anchor goes
   // to the default browser.
-  if (/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^file:/i.test(href)) {
+  if (!sameOrigin && (hasScheme || href.startsWith("//"))) {
     a.target = "_blank";
     a.rel = "noopener noreferrer";
     return;
   }
-  const host = a.closest("[data-md-path]");
-  const resolved = resolveMdLinkPath(host && host.dataset.mdPath, href);
-  e.preventDefault(); // never let a preview link (e.g. "?q=1", which resolves to nothing) navigate the dashboard itself
+  e.preventDefault(); // never let a preview link (e.g. "?q=1", or /api/…) navigate or open a tab of the dashboard origin
+  let resolved;
+  if (sameOrigin && url.pathname.startsWith("/api/")) {
+    resolved = url.pathname === "/api/file" ? url.searchParams.get("path") : null;
+    if (!resolved) { flashMdLinkMissing(a); return; }
+  } else if (sameOrigin && hasScheme) {
+    flashMdLinkMissing(a); return;
+  } else {
+    const host = a.closest("[data-md-path]");
+    resolved = resolveMdLinkPath(host && host.dataset.mdPath, href);
+  }
   if (!resolved) return;
   // Confirm it exists before adding a tab, so a broken link doesn't leave junk;
   // otherwise flash the link so the click doesn't feel dead.
@@ -958,4 +1114,5 @@ function handleMdLinkClick(e) {
 }
 
 document.addEventListener("click", handleMdLinkClick);
+document.addEventListener("auxclick", handleMdLinkClick);
 
