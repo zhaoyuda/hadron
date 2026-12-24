@@ -424,15 +424,36 @@ function renderChatView(el, s) {
     const state = sess ? sess.state : null;
     root.classList.toggle("chat-working", state === "working" && !m.offline);
     root.classList.toggle("chat-claude", chatIsClaude(sess)); // ▾ "Run in claude's session" only here
-    if (m.offline || !sess || (state !== "working" && state !== "blocked")) { live.hidden = true; return; }
+    if (m.offline || !sess || (state !== "working" && state !== "blocked")) { live.hidden = true; delete live.dataset.sig; return; }
     live.hidden = false;
     if (state === "blocked") {
       live.className = "chat-live chat-live-blocked";
-      if (sess.dialog && sess.dialog.key) { live.innerHTML = `<span class="chat-live-dot chat-live-dot-warn"></span>Needs input · answer below`; return; }
-      live.innerHTML = `<span class="chat-live-dot chat-live-dot-warn"></span>Needs input — ${esc(sess.blockReason || "claude is waiting in the terminal")} · <span class="chat-open-primary" title="The dialog is in the terminal">Open Primary</span>`;
-      live.querySelector(".chat-open-primary").addEventListener("click", () => { if (typeof switchTab === "function") switchTab("terminal"); });
+      if (sess.dialog && sess.dialog.key) { live.innerHTML = `<span class="chat-live-dot chat-live-dot-warn"></span>Needs input · answer below`; delete live.dataset.sig; return; }
+      // One way out per reason (CHAT_BLOCK_ACTIONS), disabled with the reason
+      // when it is not available; nothing is sent without the click. Redrawn
+      // only when it changes, so a click is never lost to the 1-s refresh.
+      const act = chatBlockAction(sess, composer);
+      const sig = `${sess.blockReason || ""}|${act.kind}|${act.why}`;
+      if (live.dataset.sig === sig) return;
+      live.dataset.sig = sig;
+      live.innerHTML = `<span class="chat-live-dot chat-live-dot-warn"></span>Needs input — ${esc(sess.blockReason || "claude is waiting in the terminal")} · `;
+      const b = document.createElement("button");
+      b.type = "button"; b.className = `chat-block-act chat-block-${act.kind}${act.kind === "primary" ? " chat-open-primary" : ""}`; b.textContent = act.label;
+      b.title = act.why || act.title; b.disabled = !!act.why;
+      b.addEventListener("click", () => {
+        // the session as it is NOW (the drawn one may be seconds old): its reason decides
+        const cur = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
+        if (!cur || cur.state !== "blocked" || (cur.dialog && cur.dialog.key)) { delete live.dataset.sig; drawLive(); return; }
+        const now = chatBlockAction(cur, composer);
+        if (now.kind !== act.kind || now.why) { delete live.dataset.sig; drawLive(); return; }
+        if (now.kind === "primary") { if (typeof switchTab === "function") switchTab("terminal"); }
+        else if (now.kind === "compact") { composer.runCompact(); delete live.dataset.sig; drawLive(); }
+        else if (now.kind === "model") composer.openModel();
+      });
+      live.appendChild(b);
       return;
     }
+    delete live.dataset.sig;
     live.className = "chat-live";
     const last = chatLastItem(m);
     let since = "";
@@ -576,8 +597,9 @@ function renderChatView(el, s) {
     try { await composer.tick(); } catch {}
   };
   const composer = chatComposer(el, m, sessionId, { list });
-  const dialogCard = chatDialogCard(el, sessionId);
-  chatTeardown.set(el, () => { m.newOrd = null; if (stickyRaf) cancelAnimationFrame(stickyRaf); stick.disconnect(); window.removeEventListener("pointerup", onPointerUp); window.removeEventListener("pointercancel", onPointerUp); window.removeEventListener("blur", onBlur); window.removeEventListener("keydown", onKey, true); composer.flush(); composer.dispose(); if (chatActiveComposer === composer) chatActiveComposer = null; });
+  const dialogCard = chatDialogCard(el, sessionId, composer);
+  const quoteBtn = chatQuoteButton(el, list, composer);
+  chatTeardown.set(el, () => { quoteBtn.dispose(); dialogCard.dispose(); m.newOrd = null; if (stickyRaf) cancelAnimationFrame(stickyRaf); stick.disconnect(); window.removeEventListener("pointerup", onPointerUp); window.removeEventListener("pointercancel", onPointerUp); window.removeEventListener("blur", onBlur); window.removeEventListener("keydown", onKey, true); composer.flush(); composer.dispose(); if (chatActiveComposer === composer) chatActiveComposer = null; });
   // Draw what the model already holds (back from another tab) before the first
   // poll — at the reader's place when they had scrolled up, with the pill.
   if (m.items.size) {
@@ -591,6 +613,84 @@ function renderChatView(el, s) {
   composer.focus();
 }
 
+// "Quote": selecting text in a reply or a prompt bubble shows one button by the
+// selection; it puts the selected plain text into the composer as "> " lines
+// (composer.quote — never sent). The button lives in the .chat root, outside
+// the nodes the poll patches, and follows the document's selection.
+function chatQuoteButton(el, list, composer) {
+  const root = el.querySelector(".chat");
+  const btn = document.createElement("button");
+  btn.type = "button"; btn.className = "chat-quote"; btn.textContent = "❝ Quote"; btn.title = "Quote the selection in the composer"; btn.hidden = true;
+  root.appendChild(btn);
+  let text = "";
+  // Only a selection wholly inside ONE reply text block or ONE prompt bubble
+  // qualifies: one that reaches a tool card, a plan card, or a second message
+  // has no single region holding it and offers nothing.
+  const regionOf = (range) => {
+    const c = range.commonAncestorContainer;
+    const e = c && (c.nodeType === 1 ? c : c.parentElement);
+    const reg = e && e.closest(".ci-md, .ci-bubble");
+    if (!reg || !list.contains(reg) || reg.closest("details")) return null;
+    const ci = reg.closest(".ci");
+    if (!ci) return null;
+    if (reg.classList.contains("ci-md") ? !ci.classList.contains("ci-assistant") : !ci.classList.contains("ci-user")) return null;
+    return reg;
+  };
+  const hide = () => { btn.hidden = true; text = ""; };
+  let raf = 0;
+  const onSel = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; place(); }); }; // one placement per frame
+  // scrolling the list or resizing moves the text under the button: hide it at
+  // once, and place it again once the movement has been quiet for 250 ms (a
+  // selection still held gets its button back where it now is)
+  let settle = 0;
+  const onMove = () => {
+    if (!btn.hidden && document.activeElement !== btn) hide();
+    clearTimeout(settle); settle = setTimeout(onSel, 250);
+  };
+  const place = () => {
+    const sel = document.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) { if (document.activeElement !== btn) hide(); return; }
+    if (!regionOf(sel.getRangeAt(0))) { hide(); return; }
+    const t = sel.toString();
+    if (!t.trim()) { hide(); return; }
+    text = t;
+    const r = sel.getRangeAt(0).getBoundingClientRect(), box = root.getBoundingClientRect();
+    btn.hidden = false;
+    const top = Math.max(0, r.top - box.top - btn.offsetHeight - 6);
+    const left = Math.min(Math.max(0, r.left - box.left), Math.max(0, box.width - btn.offsetWidth - 4));
+    btn.style.top = `${top}px`; btn.style.left = `${left}px`;
+  };
+  btn.addEventListener("pointerdown", (e) => e.preventDefault()); // keep the selection
+  btn.addEventListener("click", () => {
+    const t = text;
+    hide();
+    if (!t || !composer) return;
+    try { document.getSelection().removeAllRanges(); } catch {}
+    composer.quote(t);
+  });
+  btn.addEventListener("blur", () => { const sel = document.getSelection(); if (!sel || sel.isCollapsed) hide(); });
+  document.addEventListener("selectionchange", onSel);
+  list.addEventListener("scroll", onMove, { passive: true });
+  const scroller = list.closest(".chat-scroll");
+  if (scroller && scroller !== list) scroller.addEventListener("scroll", onMove, { passive: true });
+  window.addEventListener("resize", onMove);
+  return { dispose: () => {
+    document.removeEventListener("selectionchange", onSel); list.removeEventListener("scroll", onMove);
+    if (scroller && scroller !== list) scroller.removeEventListener("scroll", onMove);
+    window.removeEventListener("resize", onMove); if (raf) cancelAnimationFrame(raf); clearTimeout(settle); btn.remove();
+  } };
+}
+// The live line's one button for a block with no dialog on screen.
+function chatBlockAction(sess, composer) {
+  const reason = sess.blockReason || "", be = sess.backend;
+  if (reason === "Context full" && !["cursor", "pi", "codex"].includes(be)) {
+    return { kind: "compact", label: "Run /compact", title: "Sends /compact — it runs once claude is at its prompt", why: composer ? composer.compactBlock() : "" };
+  }
+  if (reason === "Usage limit" || reason === "Model unavailable") {
+    return { kind: "model", label: "Choose another model", title: "Opens the model picker under the composer", why: composer ? composer.barBlock() : "" };
+  }
+  return { kind: "primary", label: "Open Primary", title: reason === "Login needed" ? "Sign in in the terminal" : "The dialog is in the terminal", why: "" };
+}
 function chatFirstOrd(m) { let f = null; for (const it of m.items.values()) if (f === null || it.ord < f) f = it.ord; return f; }
 function chatLastItem(m) { let l = null; for (const it of m.items.values()) if (!l || it.ord > l.ord) l = it; return l; }
 
@@ -1823,6 +1923,18 @@ function chatLocalDraft(sessionId) {
 function chatSaveLocalDraft(sessionId, d) {
   try { if (d) localStorage.setItem(`hadron-draft-${sessionId}`, JSON.stringify(d)); else localStorage.removeItem(`hadron-draft-${sessionId}`); } catch {}
 }
+// Every tab of a browser shares the device id and the saved draft (localStorage). What
+// THIS tab last sent in a draft PATCH is kept per tab (sessionStorage — it survives a
+// reload of the tab, not another tab): a 409 carrying this device's id is this tab's own
+// write only when the stored text is that one; anything else is another tab's.
+function chatTabWrote(sessionId) {
+  try { const v = sessionStorage.getItem(`hadron-draft-wrote-${sessionId}`); return v === null ? null : JSON.parse(v); } catch { return null; }
+}
+function chatSetTabWrote(sessionId, text) {
+  try { sessionStorage.setItem(`hadron-draft-wrote-${sessionId}`, JSON.stringify(String(text))); } catch {}
+}
+// The server's cap on a draft's text (server/conversation.js DRAFT_TEXT_MAX).
+const CHAT_DRAFT_TEXT_MAX = 256 * 1024;
 // An image upload finishing while no composer of this agent is on the page (the
 // operator switched away): the path goes into the saved draft — the one the next
 // composer opens with and syncs — never into a detached composer, whose input
@@ -1872,11 +1984,17 @@ function chatObserved(m, row) {
 // one that was read (another device answered, claude moved on) and the card
 // repaints from the server's answer instead of guessing. After an answer the
 // card says so until the pane stops being blocked or a NEW dialog appears.
-function chatDialogCard(el, sessionId) {
+function chatDialogCard(el, sessionId, composer) {
   const box = el.querySelector(".chat-dialog");
   const api = (path) => `/api/sessions/${encodeURIComponent(sessionId)}${path}`;
   const sess = () => (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
   let shownKey = null, shownSig = null, answered = null, busy = false, notice = "";
+  let receipt = null; // { showing, label } — what THIS card answered, drawn as "Answered: <label>"
+  // The showing keyboard focus was given to. Focus is kept across a redraw of THAT showing
+  // only (the ❯ moved, a failed delivery); an answer sent or a new showing — another dialog,
+  // or this one drawn again — drops it, so a further digit never answers a dialog it was not
+  // meant for.
+  let focusShowing = null, curShowing = null;
   const KIND = { permission: "Permission", plan: "Plan", question: "Question", select: "Choose" };
   const hide = () => { if (!box.hidden) { box.hidden = true; box.innerHTML = ""; box.className = "chat-dialog"; } shownKey = null; shownSig = null; busy = false; };
   // "answered" is this dialog's showing, not its key: the same dialog shown
@@ -1888,8 +2006,22 @@ function chatDialogCard(el, sessionId) {
   const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
   const render = (d, state) => {
     shownKey = d.key; busy = false;
+    const hadFocus = box.contains(document.activeElement) && !box.hidden;
+    const keep = hadFocus && state !== "answered" && focusShowing === showing(d);
+    curShowing = state === "answered" ? null : showing(d);
+    focusShowing = keep ? curShowing : null;
+    // dropped: a plain blur (focus goes nowhere — never into the composer, a selection there stays)
+    if (hadFocus && !keep) { const a = document.activeElement; if (a && a !== document.body && typeof a.blur === "function") a.blur(); box.removeAttribute("tabindex"); }
+    if (keep) setTimeout(() => { if (!box.hidden && !box.contains(document.activeElement) && (document.activeElement === document.body || !document.activeElement)) { box.tabIndex = -1; box.focus({ preventScroll: true }); } }, 0);
     box.innerHTML = ""; box.hidden = false; box.className = "chat-dialog";
-    box.dataset.key = d.key; box.dataset.kind = d.kind;
+    box.dataset.key = d.key; box.dataset.kind = d.kind; box.dataset.numbered = d.numbered ? "1" : "";
+    // answered from this card: one line in its place until the pane moves on
+    if (state === "answered" && receipt && receipt.showing === showing(d)) {
+      box.classList.add("cd-answered");
+      box.appendChild(node("div", "cd-status cd-receipt", `Answered: ${receipt.label}`));
+      shownSig = sigOf(d, true);
+      return;
+    }
     const hdr = node("div", "cd-hdr");
     hdr.appendChild(node("span", "cd-kind", KIND[d.kind] || "Dialog"));
     hdr.appendChild(node("span", "cd-title", d.title || ""));
@@ -1912,13 +2044,13 @@ function chatDialogCard(el, sessionId) {
     const status = node("div", "cd-status");
     const done = state === "answered";
     const setBusy = (b) => { busy = b; box.classList.toggle("cd-busy", b); for (const el2 of box.querySelectorAll("button")) el2.disabled = b || done; };
-    const answer = async (payload, label) => {
+    const answer = async (payload, label, what) => {
       if (busy || done) return;
       setBusy(true); notice = ""; status.textContent = `Sending ${label}…`;
       let r = null, j = {};
       try { r = await fetch(api("/dialog/answer"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...payload, key: d.key }) }); j = await r.json().catch(() => ({})); } catch { r = null; }
       if (!el.isConnected) return;
-      if (r && r.ok) { answered = showing(d); render(d, "answered"); return; }
+      if (r && r.ok) { answered = showing(d); receipt = { showing: answered, label: what || label }; render(d, "answered"); return; }
       setBusy(false);
       if (!r) { status.textContent = "Not sent — the server could not be reached"; return; }
       notice = r.status === 409 ? (j.error || "the dialog changed") : `Not sent — ${j.error || `HTTP ${r.status}`}`;
@@ -1951,24 +2083,27 @@ function chatDialogCard(el, sessionId) {
       if (twoDigits) b.disabled = true;
       if (o.disabled) { b.disabled = true; b.title = "Claude shows this option disabled — picking it does nothing"; }
       b.addEventListener("click", () => {
-        if (o.text) askText("What should claude do? (optional — Send with nothing to just pick this)", (t) => answer({ action: "option", n: o.n, ...(t ? { text: t } : {}) }, `${o.n}`));
-        else answer({ action: "option", n: o.n }, `${o.n}`);
+        if (o.text) askText("What should claude do? (optional — Send with nothing to just pick this)", (t) => answer({ action: "option", n: o.n, ...(t ? { text: t } : {}) }, `${o.n}`, t ? `${o.label} — ${t}` : o.label));
+        else answer({ action: "option", n: o.n }, `${o.n}`, o.label);
       });
       opts.appendChild(b);
     }
     box.appendChild(opts);
     const foot = node("div", "cd-foot");
-    if (d.amend) { const am = node("button", "cd-amend", "Amend…"); am.title = "Tab in the dialog: say what to do instead"; am.addEventListener("click", () => askText("Tell claude what to do instead", (t) => { if (t) answer({ action: "amend", text: t }, "the amendment"); })); foot.appendChild(am); }
-    if (d.cancel) { const c = node("button", "cd-cancel", "Cancel (Esc)"); c.title = "Escape in the dialog"; c.addEventListener("click", () => answer({ action: "cancel" }, "Escape")); foot.appendChild(c); }
+    if (d.amend) { const am = node("button", "cd-amend", "Amend…"); am.title = "Tab in the dialog: say what to do instead"; am.addEventListener("click", () => askText("Tell claude what to do instead", (t) => { if (t) answer({ action: "amend", text: t }, "the amendment", `amended — ${t}`); })); foot.appendChild(am); }
+    if (d.cancel) { const c = node("button", "cd-cancel", "Cancel (Esc)"); c.title = "Escape in the dialog"; c.addEventListener("click", () => answer({ action: "cancel" }, "Escape", "Cancel")); foot.appendChild(c); }
+    const keys = [d.numbered && (d.options || []).some((o) => o.n <= 9) ? "1-9 answer" : "", d.cancel ? "Esc cancel" : ""].filter(Boolean).join(" · ");
+    if (keys) { const k = node("span", "cd-keys", keys); k.hidden = true; foot.appendChild(k); }
     foot.appendChild(status);
     box.appendChild(foot);
+    keysHint();
     if (done) { status.textContent = "Answered · waiting for claude…"; box.classList.add("cd-answered"); for (const el2 of box.querySelectorAll("button")) el2.disabled = true; }
     else if (notice) status.textContent = notice;
     shownSig = sigOf(d, done);
   };
   const tick = () => {
     const s = sess();
-    if (!s || s.state !== "blocked") { hide(); answered = null; return; }
+    if (!s || s.state !== "blocked") { hide(); answered = null; receipt = null; return; }
     const d = s.dialog;
     if (!d || !d.key) {
       // blocked with no readable dialog: the live line hands over to the
@@ -1982,7 +2117,61 @@ function chatDialogCard(el, sessionId) {
     if (d.answerError && !isAnswered) notice = `Not delivered — ${d.answerError}. Check the terminal before answering again`;
     render(d, isAnswered ? "answered" : null);
   };
-  return { tick };
+  // Keys ONLY while keyboard focus is inside the card: a digit 1-9 picks that
+  // numbered option (the same click: same POST, same key), Esc is Cancel. The
+  // card never takes focus by itself — a click on its header or empty frame
+  // (tabindex -1 set then) or Shift+Tab from the composer (its buttons come right
+  // before it) puts focus there; a click on its text (the command, the question)
+  // never does, and a selection inside the card turns the keys off (Esc there is
+  // a reflex to clear it). A keystroke anywhere else — the composer, the
+  // conversation, a menu — is never an answer. Not on auto-repeat, with a
+  // modifier, while the IME composes, from the card's own text field, or on a
+  // disabled option. Listened on the card, so every other Esc handler on the page
+  // works as before.
+  const keysHint = () => {
+    const h = box.querySelector(".cd-keys");
+    if (h) h.hidden = !(box.contains(document.activeElement) && !(document.activeElement && document.activeElement.classList.contains("cd-input")));
+  };
+  const onFocus = (e) => {
+    if (e.type === "focusin") focusShowing = curShowing;
+    setTimeout(() => { keysHint(); if (!box.contains(document.activeElement)) box.removeAttribute("tabindex"); }, 0);
+  };
+  const selInBox = () => { const s = getSelection(); return !!s && !s.isCollapsed && (box.contains(s.anchorNode) || box.contains(s.focusNode)); };
+  const onKey = (e) => {
+    if (box.hidden || busy || box.classList.contains("cd-answered")) return;
+    if (e.repeat || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const t = e.target;
+    if (t && t.nodeType === 1 && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+    if (selInBox()) return;
+    if (/^[1-9]$/.test(e.key)) {
+      if (box.dataset.numbered !== "1") return;
+      const b = box.querySelector(`button.cd-opt[data-n="${e.key}"]`);
+      if (!b) return;
+      e.preventDefault(); e.stopPropagation();
+      if (!b.disabled) b.click();
+    } else if (e.key === "Escape") {
+      const c = box.querySelector("button.cd-cancel");
+      if (!c || c.disabled) return;
+      e.preventDefault(); e.stopPropagation();
+      c.click();
+    }
+  };
+  // a click on the card's header or empty frame gives it focus (keys + hint); a click on its
+  // text takes focus OUT of the card (the tabindex goes, so the browser focuses nothing)
+  const onDown = (e) => {
+    if (box.hidden || e.target.closest?.("button, input, a, textarea")) return;
+    if (e.target.closest?.(".cd-body, .cd-status, .cd-receipt")) {
+      box.removeAttribute("tabindex");
+      if (box.contains(document.activeElement)) document.activeElement.blur();
+      return;
+    }
+    box.tabIndex = -1; box.focus({ preventScroll: true });
+  };
+  box.addEventListener("keydown", onKey);
+  box.addEventListener("focusin", onFocus);
+  box.addEventListener("focusout", onFocus);
+  box.addEventListener("pointerdown", onDown);
+  return { tick, dispose: () => { box.removeEventListener("keydown", onKey); box.removeEventListener("focusin", onFocus); box.removeEventListener("focusout", onFocus); box.removeEventListener("pointerdown", onDown); } };
 }
 
 // The composer bar's pickers. Aliases are claude's own (/model sonnet|opus|haiku|fable,
@@ -2002,6 +2191,10 @@ function chatCap(s) { return s === "xhigh" ? "XHigh" : s.charAt(0).toUpperCase()
 // "claude-opus-5-5" → "Opus 5.5", "claude-fable-5-1[1m]" → "Fable 5.1 (1M context)";
 // a label claude printed ("Opus 5.5 (1M context)") is shown as it is.
 // Mirrors server/outbox.js SWITCH_BLOCKS.
+// A text paste over either limit is attached as a file (chatComposer).
+const CHAT_PASTE_MAX_CHARS = 8000, CHAT_PASTE_MAX_LINES = 120;
+let chatTextUploadRefused = false; // the upload route answered 415 to text: this page stops asking
+const CHAT_QUOTE_MAX = 4000;
 const CHAT_SWITCH_BLOCKS = new Set(["Model unavailable", "Usage limit", "Context full", "Login needed"]);
 function chatModelLabel(model) {
   if (!model) return "";
@@ -2025,6 +2218,8 @@ function chatComposer(el, m, sessionId, { list }) {
   // ── draft ──
   let local = chatLocalDraft(sessionId); // { text, revision, conversationId, synced, at }
   let touched = false, timer = null, firstEdit = 0, inflight = false, offline = false, lastTry = 0, conflict = null;
+  // a text the server will not take (over its cap, or a 400): said once, not sent again until the text changes
+  let refused = null; // { text, why }
   const autosize = () => {
     ta.style.height = "auto";
     const max = Math.max(80, Math.floor((root.clientHeight || 600) * 0.4));
@@ -2070,6 +2265,7 @@ function chatComposer(el, m, sessionId, { list }) {
     if (ta.offsetParent !== null && typeof imageErrors !== "undefined" && imageErrors.has(sessionId)) { showImgErr(imageErrors.get(sessionId)); imageErrors.delete(sessionId); }
     if (imgErr) { status.textContent = imgErr; status.className = "chat-draft-st chat-draft-off chat-img-err"; return; }
     if (conflict) t = "";
+    else if (local && refused && refused.text === local.text) t = refused.why ? `Draft not synced — ${refused.why} (kept on this device)` : "Draft too long to sync (kept on this device)";
     else if (local && (local.text || !local.synced)) t = inflight ? "Saving draft…" : local.synced ? "Draft synced" : offline ? "Offline — draft saved locally" : "Draft saved locally";
     status.textContent = t;
     status.className = `chat-draft-st${offline && local && !local.synced ? " chat-draft-off" : ""}`;
@@ -2080,15 +2276,16 @@ function chatComposer(el, m, sessionId, { list }) {
     const c = conflict;
     const span = document.createElement("span"); span.className = "chat-notice-txt";
     if (c.kind === "stale") span.textContent = `Draft from an earlier conversation: “${c.draft.text.slice(0, 80)}${c.draft.text.length > 80 ? "…" : ""}”`;
-    else span.textContent = `Draft changed on another device: “${(c.draft?.text || "").slice(0, 80)}${(c.draft?.text || "").length > 80 ? "…" : ""}”`;
+    else span.textContent = `Draft changed ${c.sameDevice ? "in another tab" : "on another device"}: “${(c.draft?.text || "").slice(0, 80)}${(c.draft?.text || "").length > 80 ? "…" : ""}”`;
     notice.appendChild(span);
     const btn = (label, title, fn) => { const b = document.createElement("span"); b.className = "chat-notice-btn"; b.textContent = label; b.title = title; b.addEventListener("click", fn); notice.appendChild(b); };
     if (c.kind === "stale") {
       btn("Restore", "Put that draft in the composer, for this conversation", () => { conflict = null; ta.value = c.draft.text; touched = true; local = { text: c.draft.text, revision: c.draft.revision, conversationId: m.conversationId || null, synced: false, at: Date.now() }; chatSaveLocalDraft(sessionId, local); autosize(); drawNotice(); sync(); });
       btn("Discard", "Forget that draft", () => { conflict = null; local = { text: "", revision: c.draft.revision, conversationId: null, synced: false, at: Date.now() }; drawNotice(); sync(); });
     } else {
-      btn("Use this device", "Keep what is in the composer here; the other device's draft is replaced", () => { conflict = null; local = { ...(local || { text: ta.value, conversationId: m.conversationId || null }), revision: c.draft ? c.draft.revision : 0, synced: false, at: Date.now() }; chatSaveLocalDraft(sessionId, local); drawNotice(); sync(); });
-      btn("Use other device", "Replace the composer with the other device's draft", () => { conflict = null; const d = c.draft; ta.value = d ? d.text : ""; local = d ? { text: d.text, revision: d.revision, conversationId: d.conversationId || null, synced: true, at: Date.now() } : null; chatSaveLocalDraft(sessionId, local); autosize(); drawNotice(); drawStatus(); });
+      const where = c.sameDevice ? "tab" : "device";
+      btn(`Use this ${where}`, `Keep what is in the composer here; the other ${where}'s draft is replaced`, () => { conflict = null; local = { ...(local || { text: ta.value, conversationId: m.conversationId || null }), revision: c.draft ? c.draft.revision : 0, synced: false, at: Date.now() }; chatSaveLocalDraft(sessionId, local); drawNotice(); sync(); });
+      btn(`Use other ${where}`, `Replace the composer with the other ${where}'s draft`, () => { conflict = null; const d = c.draft; ta.value = d ? d.text : ""; local = d ? { text: d.text, revision: d.revision, conversationId: d.conversationId || null, synced: true, at: Date.now() } : null; chatSaveLocalDraft(sessionId, local); autosize(); drawNotice(); drawStatus(); });
     }
   };
   const schedule = () => {
@@ -2107,6 +2304,8 @@ function chatComposer(el, m, sessionId, { list }) {
   const sync = async () => {
     clearTimeout(timer); timer = null; firstEdit = 0;
     if (inflight || conflict || !local || local.synced) return;
+    if (refused && refused.text === local.text) return;
+    if (local.text.length > CHAT_DRAFT_TEXT_MAX) { refused = { text: local.text, why: "" }; drawStatus(); return; }
     inflight = true; lastTry = Date.now(); drawStatus();
     catchUp();
     const snap = { ...local };
@@ -2116,6 +2315,7 @@ function chatComposer(el, m, sessionId, { list }) {
     const cur = chatLocalDraft(sessionId);
     if (cur && cur.at === local.at) chatSaveLocalDraft(sessionId, { ...cur, sent: true });
     let r = null, j = null;
+    chatSetTabWrote(sessionId, snap.text);
     try {
       r = await fetch(api("/draft"), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: snap.text, attachments: [], deviceId, revision: snap.revision, conversationId: snap.conversationId || m.conversationId || null }) });
       j = await r.json().catch(() => ({}));
@@ -2151,12 +2351,18 @@ function chatComposer(el, m, sessionId, { list }) {
       const d = j.draft || null;
       if (!d) { if (local) { local.revision = 0; schedule(); } } // cleared on another device (sent, probably): our newer typing stands
       else if (local && d.text === snap.text) { local = { ...local, revision: d.revision, synced: local.text === snap.text }; if (!local.synced) schedule(); chatSaveLocalDraft(sessionId, local); }
-      else { conflict = { kind: "conflict", draft: d }; drawNotice(); }
-    } else if (r.status === 401) { offline = true; }
+      // written by THIS tab (an answer this composer never saw — a reload mid-PATCH, a retired
+      // copy's PATCH): take its revision and send what is here. Another tab of this browser
+      // shares the device id but not this tab's record of what it sent: a conflict like any other.
+      else if (local && d.deviceId === deviceId && chatTabWrote(sessionId) === d.text) { local = { ...local, revision: d.revision, synced: false }; chatSaveLocalDraft(sessionId, local); schedule(); }
+      else { conflict = { kind: "conflict", draft: d, sameDevice: d.deviceId === deviceId }; drawNotice(); }
+    } else if (r.status === 400 && local && local.text === snap.text) { refused = { text: snap.text, why: snap.text.length > CHAT_DRAFT_TEXT_MAX ? "" : String(j.error || "refused by the server").slice(0, 120) }; }
+    else if (r.status === 401) { offline = true; }
     drawStatus();
   };
   const onInput = () => {
-    touched = true;
+    touched = true; recall = null;
+    if (pasteNote && pasteNote.endsOnEdit) clearPasteNote();
     // An upload swap already wrote this exact text into the saved draft (chatDraftReplace):
     // take that record whole — its revision and lineage — so sync() can tell it from typing.
     const st = chatLocalDraft(sessionId);
@@ -2165,12 +2371,96 @@ function chatComposer(el, m, sessionId, { list }) {
     // lineage (one per PATCH, not one per keystroke) so that PATCH, answered after this composer
     // was retired, still moves the saved draft to its new revision however much was typed since.
     else local = { text: ta.value, revision: local ? local.revision : 0, conversationId: m.conversationId || null, synced: false, from: local ? [...(Array.isArray(local.from) ? local.from : []), ...(local.sent ? [local.at] : [])].slice(-20) : [], at: Date.now() };
-    if (!local.text && !local.revision) local = null;
+    // Emptied before anything was saved: nothing to clear — unless a PATCH is out right now,
+    // whose answer creates a record this empty text must then clear (sent with that answer's revision).
+    if (!local.text && !local.revision && !inflight) local = null;
     chatSaveLocalDraft(sessionId, local);
     autosize(); drawStatus();
     if (local) schedule();
   };
   ta.addEventListener("input", onInput);
+  // Put text at the caret as if typed: one input event, so it is an ordinary
+  // draft (recall ends, the draft path saves it).
+  const insertAtCaret = (text) => {
+    const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a;
+    ta.setRangeText(text, a, b, "end");
+    onInput();
+  };
+
+  // ── one line under the composer: a large paste's Undo, a pull-back's Re-queue, a stop ──
+  let pasteNote = null; // { el, timer?, endsOnEdit? }
+  const clearPasteNote = () => { if (pasteNote) { pasteNote.el.remove(); clearTimeout(pasteNote.timer); pasteNote = null; } };
+  // act: { label, title, fn } — a button after the text; without one the line ages out after 15 s.
+  // endsOnEdit: the next edit of the composer takes the line away.
+  const showPasteNote = (msg, act, endsOnEdit = false) => {
+    clearPasteNote();
+    const n = document.createElement("div"); n.className = "chat-paste-note";
+    const t = document.createElement("span"); t.className = "chat-paste-txt"; t.textContent = msg; n.appendChild(t);
+    pasteNote = { el: n, endsOnEdit };
+    if (act) {
+      const b = document.createElement("button"); b.type = "button"; b.className = "chat-paste-undo"; b.textContent = act.label; b.title = act.title;
+      b.addEventListener("click", act.fn); n.appendChild(document.createTextNode(" · ")); n.appendChild(b);
+    } else pasteNote.timer = setTimeout(clearPasteNote, 15000);
+    status.before(n);
+  };
+  // ── a large text paste is attached as a file ──
+  // Over CHAT_PASTE_MAX_CHARS or CHAT_PASTE_MAX_LINES the text goes up as a
+  // .txt through the upload route and its path is inserted like an image's,
+  // with "Pasted N lines as <path> · Undo". The route takes images only today:
+  // its 415 (or any failure) inserts the text itself at the caret, as the
+  // browser would have, and after a 415 this page stops trying.
+  ta.addEventListener("paste", (e) => {
+    const cd = e.clipboardData;
+    if (!cd || [...(cd.items || [])].some((it) => it.kind === "file")) return; // an image: markdown.js uploads it
+    const text = cd.getData("text/plain") || "";
+    const lines = text.split("\n").length;
+    if (text.length <= CHAT_PASTE_MAX_CHARS && lines <= CHAT_PASTE_MAX_LINES) return; // under the limits: the browser inserts it
+    if (chatTextUploadRefused) return; // the server said it takes no text: the browser inserts it
+    e.preventDefault();
+    const a = ta.selectionStart ?? ta.value.length, b = ta.selectionEnd ?? a, v0 = ta.value;
+    const what = `${lines} line${lines === 1 ? "" : "s"}`;
+    showPasteNote(`Attaching the paste (${what})…`);
+    // Where the caret was at the paste; when the text was edited while the upload ran, where
+    // the caret is now (the recorded offsets no longer name the same place).
+    const putAt = (s) => {
+      const [x, y] = ta.value === v0 ? [a, b] : [ta.selectionStart ?? ta.value.length, ta.selectionEnd ?? ta.value.length];
+      const at = Math.min(x, ta.value.length);
+      ta.setRangeText(s, at, Math.min(Math.max(y, at), ta.value.length), "end");
+      onInput();
+    };
+    // This composer was retired (an agent switch) before the answer: the text goes to the
+    // agent's composer on screen as typing, else onto the end of its saved draft — the one the
+    // next composer opens with and syncs.
+    const putAway = (s) => {
+      const live = [...document.querySelectorAll(".chat-input")].find((t) => t !== ta && t.dataset.sid === sessionId && t.offsetParent !== null);
+      if (live) { live.setRangeText(`${live.value && !/\s$/.test(live.value) ? "\n" : ""}${s}`, live.value.length, live.value.length, "end"); live.dispatchEvent(new Event("input", { bubbles: true })); return; }
+      const d = chatLocalDraft(sessionId);
+      const base = d ? d.text : "";
+      chatSaveLocalDraft(sessionId, { text: `${base}${base && !/\s$/.test(base) ? "\n" : ""}${s}`, revision: d ? d.revision : 0, conversationId: d ? d.conversationId : null, synced: false, from: d ? [...(Array.isArray(d.from) ? d.from : []), d.at].filter(Boolean).slice(-20) : [], at: Date.now() });
+    };
+    // not attached: the text goes in where the caret was, through the input path (draft saved)
+    const asText = (why) => {
+      if (!el.isConnected || !ta.isConnected) { putAway(text); return; }
+      putAt(text);
+      if (why) showPasteNote(`Pasted ${what} as text — could not attach it as a file (${why})`); else clearPasteNote();
+    };
+    fetch(api("/upload"), { method: "POST", headers: { "Content-Type": "text/plain" }, body: new Blob([text], { type: "text/plain" }) })
+      .then(async (r) => {
+        const j = await r.json().catch(() => ({}));
+        if (r.status === 415) { chatTextUploadRefused = true; asText(null); return; } // the expected answer today
+        if (!r.ok || typeof j.path !== "string" || !j.path) { asText(j.error || `HTTP ${r.status}`); return; }
+        const ins = `${j.path} `;
+        if (!el.isConnected || !ta.isConnected) { putAway(ins); return; }
+        putAt(ins);
+        showPasteNote(`Pasted ${what} as ${j.path}`, { label: "Undo", title: "Take the path out and insert the text itself", fn: () => {
+          const i = ta.value.indexOf(ins);
+          clearPasteNote();
+          if (i >= 0) { ta.setRangeText(text, i, i + ins.length, "end"); onInput(); ta.focus(); }
+          else insertAtCaret(text);
+        } });
+      })
+      .catch(() => asText("the server could not be reached"));
+  });
   // What the server has, once, when the composer opens: a newer draft from
   // another device fills an untouched composer; one for an earlier
   // conversation is offered, not pasted in; unsynced local typing is sent.
@@ -2186,11 +2476,12 @@ function chatComposer(el, m, sessionId, { list }) {
     if ((chatLocalDraft(sessionId)?.revision || 0) > seenRev) { if (local && !local.synced) sync(); drawStatus(); return; }
     if (!d) {
       if (local && !local.synced && local.text) sync();
-      else if (local && local.synced) { local = null; chatSaveLocalDraft(sessionId, null); if (!touched) { ta.value = ""; autosize(); } }
+      else if (local && local.synced) { local = null; chatSaveLocalDraft(sessionId, null); if (!touched && !recall) { ta.value = ""; autosize(); } }
     } else if (d.stale) {
       if (!ta.value.trim() && !conflict) { conflict = { kind: "stale", draft: d }; drawNotice(); }
     } else if (!local || d.revision > local.revision) {
-      if (!local || (local.synced && !touched) || !ta.value) {
+      if (!local || (local.synced && !touched) || !ta.value || recall) {
+        recall = null; // a draft from the server ends recall before it takes the composer
         ta.value = d.text; local = { text: d.text, revision: d.revision, conversationId: d.conversationId || null, synced: true, at: Date.now() };
         chatSaveLocalDraft(sessionId, local); autosize();
       } else if (local.text === d.text) { local = { ...local, revision: d.revision, synced: true }; chatSaveLocalDraft(sessionId, local); }
@@ -2302,6 +2593,28 @@ function chatComposer(el, m, sessionId, { list }) {
     for (const r of rows) { const e = list.find((x) => x.id === r.id); if (e) { r.text = e.text; r.truncated = false; } else r.gone = true; }
     return rows.every((r) => !r.truncated || r.gone); // a row the record no longer has is the merge loop's 404, not a failed read
   };
+  // Take queued rows back off the record, in order — Merge and ↑ in an empty
+  // composer share this. Clipped rows are filled from GET /outbox first; each
+  // row is DELETEd, and folded in only when the DELETE says it was still
+  // waiting (removed: "queued") — one the record says went out must not be
+  // sent twice; one being delivered right now is left alone. A DELETE the
+  // server does not answer stops the loop: what was taken is returned with
+  // stopped, the rows after it stay queued. Null when the record could not be read.
+  const takeBack = async (rows, what) => {
+    if (!(await fullText(rows))) { status.textContent = `Could not read the whole messages from the server — ${what}`; return null; }
+    const parts = [];
+    let stopped = false;
+    for (const q of rows) {
+      let r = null, j = {};
+      try { r = await fetch(api(`/outbox/${encodeURIComponent(q.id)}`), { method: "DELETE" }); j = await r.json().catch(() => ({})); } catch {}
+      if (r && r.status === 409) { q.state = "sending"; continue; } // going out right now: not ours to fold in
+      if (r && r.status === 404) { m.outbox.delete(q.id); m.outboxGone.set(q.id, Date.now()); continue; } // already gone
+      if (!r || !r.ok) { stopped = true; break; } // the server did not answer: the rows after this one stay as they are
+      m.outbox.delete(q.id); m.outboxGone.set(q.id, Date.now());
+      if (j.removed === "queued") parts.push(q.text);
+    }
+    return { parts, stopped };
+  };
   const action = async (name, row) => {
     if (name === "cancel" || name === "edit") {
       if (name === "edit" && !(await fullText([row]))) { status.textContent = "Could not read the whole message from the server — try again"; return; }
@@ -2332,21 +2645,9 @@ function chatComposer(el, m, sessionId, { list }) {
       // `row` is the queued list, in order. Each is cancelled (one being
       // delivered right now is left alone and out of the merge), then the
       // texts go out as one new entry through the normal path.
-      if (!(await fullText(row))) { status.textContent = "Could not read the whole messages from the server — not merged"; return; }
-      const parts = [];
-      let stopped = false;
-      for (const q of row) {
-        let r = null, j = {};
-        try { r = await fetch(api(`/outbox/${encodeURIComponent(q.id)}`), { method: "DELETE" }); j = await r.json().catch(() => ({})); } catch {}
-        if (r && r.status === 409) { q.state = "sending"; continue; } // going out right now: not ours to fold in
-        if (r && r.status === 404) { m.outbox.delete(q.id); m.outboxGone.set(q.id, Date.now()); continue; } // already gone
-        if (!r || !r.ok) { stopped = true; break; } // the server did not answer: the rows after this one stay as they are
-        m.outbox.delete(q.id); m.outboxGone.set(q.id, Date.now());
-        // Only a message that was still waiting is folded in — one the record
-        // says went out (handed, failed) must not be sent a second time.
-        if (j.removed === "queued") parts.push(q.text);
-      }
-      if (!el.isConnected) return;
+      const got = await takeBack(row, "not merged");
+      if (!got || !el.isConnected) return;
+      const { parts, stopped } = got;
       if (stopped) {
         // Nothing is lost and nothing is reordered: what was taken off the
         // record goes back into the composer, the rest stays queued.
@@ -2367,20 +2668,104 @@ function chatComposer(el, m, sessionId, { list }) {
     // The draft is cleared on this device at once and on the record right after;
     // the message is a separate thing from here on.
     ta.value = ""; touched = true; autosize();
+    // A PATCH still out (the text pulled back a moment ago, say) creates a record when it is
+    // answered: keep an empty draft to send after it, with the revision that answer returns.
     const rev = local ? local.revision : 0;
-    local = rev ? { text: "", revision: rev, conversationId: null, synced: false, at: Date.now() } : null;
+    local = rev || inflight ? { text: "", revision: rev, conversationId: null, synced: false, at: Date.now() } : null;
     chatSaveLocalDraft(sessionId, local); drawStatus();
     if (rev) sync();
-    // A slash command (/rc, /compact …) pasted mid-turn would be queued by
-    // claude as prompt TEXT: it waits for the prompt, like the bar's /model.
-    const s = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
+    recall = null; clearPasteNote();
+    enqueue(text);
+    ta.focus();
+  };
+  // The one way a message goes out: a slash command (/rc, /compact …) pasted
+  // mid-turn would be queued by claude as prompt TEXT, so it waits for the
+  // prompt (idleOnly), like the bar's /model. The live line's "Run /compact"
+  // goes through here too.
+  const enqueue = (text) => {
+    const s = sess();
     const command = CHAT_SLASH_RE.test(text) && !(s && ["cursor", "pi", "codex"].includes(s.backend));
     const row = { id: chatRequestId(), text, state: "pending", at: new Date().toISOString(), server: false, ...(command ? { idleOnly: true } : {}) };
     m.outbox.set(row.id, row);
     post(row);
-    ta.focus();
+    return row;
+  };
+  // ── prompt recall: ↑ in an EMPTY composer walks back through this
+  // conversation's prompts (newest first), ↓ comes forward and back to empty.
+  // The recalled text is not a draft until it is edited (the input event ends
+  // recall and saves it like any typing). Queued messages come first: the
+  // first ↑ takes them back for editing through the Merge path (takeBack).
+  let recall = null, pulling = false; // recall: { list, i }
+  const recallList = () => {
+    const out = [];
+    const items = [...m.items.values()].filter((it) => it.kind === "user" && typeof it.text === "string" && it.text.trim() && !it.images && !chatAgentMessage(it.text) && !chatEnvelope(it.text)).sort((a, b) => b.ord - a.ord);
+    for (const it of items) if (out[out.length - 1] !== it.text) out.push(it.text);
+    return out;
+  };
+  const caretLine = () => {
+    if (ta.selectionStart !== ta.selectionEnd) return null;
+    const v = ta.value, p = ta.selectionStart;
+    return { first: v.lastIndexOf("\n", p - 1) === -1, last: v.indexOf("\n", p) === -1 };
+  };
+  const showRecall = (atStart) => {
+    ta.value = recall.i < 0 ? "" : recall.list[recall.i];
+    autosize();
+    const p = atStart ? 0 : ta.value.length;
+    ta.setSelectionRange(p, p);
+  };
+  const queuedRows = () => [...m.outbox.values()].filter((r) => r.state === "queued" && !r.stale && !r.idleOnly).sort((a, b) => Date.parse(a.at || 0) - Date.parse(b.at || 0));
+  // One press takes back the NEWEST queued row; a press again (the composer
+  // still holding only what was taken back) takes the next one and puts it
+  // above with a blank line, so the order stays. "Took back N · Re-queue"
+  // sends the composer's text back as one queued entry; an edit ends it.
+  let pulled = null; // { text, n } — what the composer holds from pull-backs, untouched since
+  const pullQueued = async (rows) => {
+    pulling = true;
+    try {
+      const got = await takeBack([rows[rows.length - 1]], "not taken back");
+      if (!got || !el.isConnected) return;
+      const { parts, stopped } = got;
+      if (parts.length) {
+        const n = (pulled && ta.value === pulled.text ? pulled.n : 0) + 1;
+        ta.value = ta.value ? `${parts[0]}\n\n${ta.value}` : parts[0];
+        onInput(); ta.focus(); ta.setSelectionRange(0, 0);
+        pulled = { text: ta.value, n };
+        showPasteNote(`Took back ${n} queued message${n === 1 ? "" : "s"}`, { label: "Re-queue", title: "Queue what is in the composer again, as one message", fn: () => {
+          const t = ta.value.trim();
+          clearPasteNote(); pulled = null;
+          if (!t) return;
+          ta.value = ""; onInput(); enqueue(t); drawOutbox(); ta.focus();
+        } }, true);
+      }
+      if (stopped) showPasteNote(`Stopped — the server did not answer${pulled && ta.value === pulled.text ? `; ${pulled.n} message${pulled.n === 1 ? "" : "s"} taken back into the composer` : ""}`);
+      drawOutbox();
+    } finally { pulling = false; }
   };
   ta.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      if (e.isComposing || e.keyCode === 229 || pulling) return; // the IME's own arrows
+      const cl = caretLine();
+      if (!cl) return;
+      if (e.key === "ArrowUp") {
+        if (!cl.first) return;
+        if (!recall) {
+          const q = queuedRows();
+          const onlyPulled = pulled && ta.value === pulled.text;
+          if (q.length && (ta.value === "" || onlyPulled)) { e.preventDefault(); pullQueued(q); return; }
+          if (ta.value !== "") return; // text the user typed: the caret moves, nothing is recalled
+          const list = recallList();
+          if (!list.length) return;
+          recall = { list, i: -1 };
+        }
+        if (recall.i + 1 >= recall.list.length) { e.preventDefault(); return; } // the oldest: stay
+        e.preventDefault(); recall.i++; showRecall(true);
+      } else {
+        if (!recall || !cl.last) return;
+        e.preventDefault(); recall.i--; showRecall(false);
+        if (recall.i < 0) recall = null;
+      }
+      return;
+    }
     if (e.key !== "Enter") return;
     if (e.isComposing || e.keyCode === 229) return; // the IME is composing: Enter commits the candidate, never sends
     if (e.shiftKey) return; // newline
@@ -2578,11 +2963,57 @@ function chatComposer(el, m, sessionId, { list }) {
   const flush = () => { clearTimeout(timer); timer = null; if (local && !local.synced) sync(); };
   const focus = () => { try { if (!matchMedia("(pointer: coarse)").matches) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } } catch {} };
   drawOutbox();
-  const dispose = () => document.removeEventListener("pointerdown", onDocDown, true);
-  // ▾ Run in claude's session: an idle-only entry — the server holds it until claude is at its
+  // Another tab of this browser saved this agent's draft (a storage event never fires in the
+  // writing tab): what this tab calls "Draft synced" is checked against the record — the same
+  // text stays synced, another text is the conflict notice (both offered), a cleared record
+  // makes this tab's text unsynced again (sent from there, probably: this text stands).
+  let checking = false, recheck = false;
+  const onStorage = async (e) => {
+    if (e.key !== `hadron-draft-${sessionId}` || !el.isConnected) return;
+    if (!local || !local.synced || conflict) return;
+    if (checking) { recheck = true; return; }
+    checking = true;
+    try {
+      do {
+        recheck = false;
+        let d;
+        try { const r = await fetch(api("/draft")); if (!r.ok) break; d = (await r.json()).draft; } catch { break; }
+        if (!el.isConnected || !local || !local.synced || conflict) break;
+        if (d && d.text === local.text) { if (d.revision > local.revision) local = { ...local, revision: d.revision }; continue; }
+        if (!d) { local = { ...local, revision: 0, synced: false }; drawStatus(); schedule(); break; }
+        local = { ...local, synced: false };
+        conflict = { kind: "conflict", draft: d, sameDevice: d.deviceId === deviceId };
+        drawNotice(); drawStatus(); break;
+      } while (recheck);
+    } finally { checking = false; }
+  };
+  window.addEventListener("storage", onStorage);
+  const dispose = () => { document.removeEventListener("pointerdown", onDocDown, true); window.removeEventListener("storage", onStorage); };
+  // ▷ Run: an idle-only entry — the server holds it until claude is at its
   // prompt with an empty box (a `!` line typed mid-turn would be a message).
   const run = (text) => choose(text);
-  const c = { tick, flush, focus, dispose, run, sessionId };
+  // "> " per line, a blank line after, at the caret — never sent.
+  const quote = (text) => {
+    let t = String(text || "").replace(/\r\n?/g, "\n").replace(/^\n+|\s+$/g, "");
+    if (!t) return;
+    if (t.length > CHAT_QUOTE_MAX) t = `${t.slice(0, CHAT_QUOTE_MAX)}…`;
+    const q = t.split("\n").map((l) => (l ? `> ${l}` : ">")).join("\n") + "\n\n";
+    if (recall) { ta.value = ""; recall = null; }
+    const a = ta.selectionStart ?? ta.value.length;
+    const before = ta.value.slice(0, a);
+    ta.focus();
+    insertAtCaret(before && !before.endsWith("\n") ? `\n\n${q}` : before && !before.endsWith("\n\n") ? `\n${q}` : q);
+    autosize();
+  };
+  // The live line's ways out of a block (renderChatView drawLive).
+  const compactBlock = () => {
+    if (!m.conversationId) return "No claude conversation in this agent";
+    if (pending("/compact")) return "/compact is on its way — waiting for claude";
+    return "";
+  };
+  const runCompact = () => { if (!compactBlock()) { enqueue("/compact"); drawOutbox(); } };
+  const openModel = () => { if (menuKind !== "model") openMenu("model"); pickModel.focus(); };
+  const c = { tick, flush, focus, dispose, run, sessionId, quote, compactBlock, runCompact, openModel, barBlock, empty: () => ta.value === "", input: ta };
   chatActiveComposer = c;
   chatComposerOf.set(root, c);
   return c;
