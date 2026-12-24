@@ -238,10 +238,20 @@ async function main() {
     ok(r.status === 400, "http(s) URL path rejected (400)");
     const r2 = await POST(annUrl("no-such-agent"), { path: "a.md", body: "x" });
     ok(r2.status === 404, "unknown agentId rejected (404)");
-    const r3 = await POST(annUrl(A), { path: "/tmp/outside-the-workspace.md", body: "x" });
+    // A file outside the workspace is annotated once the file jail lets it be
+    // opened (here: pinned to the agent); before that the route answers 403.
+    const outDir = mkdtempSync(join(tmpdir(), "hadron-anno-out-"));
+    const outside = join(outDir, "outside-the-workspace.md");
+    writeFileSync(outside, "# outside\n");
+    const r0 = await POST(annUrl(A), { path: outside, body: "x" });
+    ok(r0.status === 403, `absolute path outside the workspace, not pinned → 403 (file jail) (${r0.status})`);
+    await POST(`/api/sessions/${A}/artifacts`, { type: "file", value: outside });
+    const r3 = await POST(annUrl(A), { path: outside, body: "x" });
     const j3 = await r3.json();
-    ok(r3.status === 201 && j3.comment.scope === "external" && j3.comment.file.startsWith("/"), "absolute path outside workspace → scope external, stored absolute");
+    ok(r3.status === 201 && j3.comment.scope === "external" && j3.comment.file.startsWith("/"), "pinned absolute path outside workspace → scope external, stored absolute");
     await DEL(annUrl(A, `/${j3.comment.id}`));
+    await fetch(`${BASE}/api/sessions/${A}/artifacts`, { method: "DELETE", headers: authHeaders(), body: JSON.stringify({ value: outside }) });
+    rmSync(outDir, { recursive: true, force: true });
   }
 
   console.log("\n[anchor relocation]");

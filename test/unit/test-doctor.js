@@ -128,7 +128,7 @@ async function waitForServer() {
   throw new Error("server did not come up");
 }
 async function killServer() {
-  if (!server || server.exitCode !== null) return;
+  if (!server || server.exitCode !== null || server.signalCode !== null) return; // a SIGKILLed child has exitCode null
   const gone = new Promise((r) => server.once("exit", r));
   server.kill("SIGKILL");
   await gone;
@@ -327,6 +327,7 @@ async function main() {
   ok(cli.code === 1, `hadron doctor exits 1 when red rows exist (exit ${cli.code})`);
   ok(/no session id \(.*shared cwd cannot be scraped/.test(cli.stdout), "CLI output shows the shared-cwd red row");
   ok(/untracked/.test(cli.stdout), "CLI output shows the untracked red row");
+  ok(/file jail: home folder rule on/.test(cli.stdout) && !/HADRON_PIN_ROOTS entr/.test(cli.stdout), `hadron doctor names the home rule in force, no pin-roots row without bad entries (${(cli.stdout.match(/^.*home folder rule.*$/m) || [""])[0]})`);
   ok(/resumes as correlated/.test(cli.stdout), "CLI output shows the green row");
   ok(/resumes as registry/.test(cli.stdout) && /· registry: matched/.test(cli.stdout) && /^registry \d+ live claude records in .*\(2 records \(claude 2\.1\.212\) lack the tmux field — upgrade claude \(2\.1\.284 verified\); 1 not under a pane of this tmux server \(a claude outside tmux never writes the field\); 1 stale \(process exited or pid reused\)\)/m.test(cli.stdout) && !cli.stdout.includes(outsideSid) && !cli.stdout.includes(deadSid2) && !cli.stdout.includes("2.1.281"), `CLI header counts only the old claudes under a pane as "upgrade" (sanitised version), names the live claude under none of its panes without calling it fine, the dead one stale, and leaks none of the new records' ids or the outside version (${(cli.stdout.match(/^registry .*/m) || [""])[0]})`);
   ok(!/unreadable\)/.test(cli.stdout) && !cli.stdout.includes(oldSid) && !cli.stdout.includes(badSid) && !cli.stdout.includes("sk-ant"), "CLI header no longer calls a tmux-less record \"unreadable\" and leaks no id or token-shaped version");
@@ -583,7 +584,11 @@ async function main() {
   // first boot are all still live/dead exactly as before, but now nothing can
   // be placed under a pane — the header and the per-agent row must say so
   // instead of "upgrade" or "not under a pane" (silent-failure rule).
-  bootServer({ XPC_SERVICE_NAME: "com.example.hadron", HADRON_TEST_DOCTOR_PANE_LIST_FAIL: "1" });
+  // HADRON_PIN_ROOTS with entries that must not open anything: relative, `/`,
+  // HOME itself, a folder above HOME, one in a system folder; one good entry.
+  mkdirSync(join(HOME, "pins"), { recursive: true });
+  const pinRootsEnv = ["rel/x", "/", HOME, dirname(HOME), "/etc/ssl", join(HOME, "pins")].join(":");
+  bootServer({ XPC_SERVICE_NAME: "com.example.hadron", HADRON_TEST_DOCTOR_PANE_LIST_FAIL: "1", HADRON_PIN_ROOTS: pinRootsEnv, HADRON_PIN_HOME: "0" });
   await waitForServer();
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();
   // Before the tracker settles (3 one-second polls; this fetch follows the
@@ -655,6 +660,11 @@ async function main() {
   ok((serverLog.match(/\[doctor\] tmux list-panes failed — tmux-less registry records cannot be placed under a pane/g) || []).length === 1,
     `the unreadable pane list is warned exactly once across the doctor calls since the restart (${(serverLog.match(/list-panes failed/g) || []).length})`);
   const cli2 = runCli(["doctor"]);
+  ok(doc2.pinRoots && doc2.pinRoots.bad === 5 && doc2.pinRoots.roots === 1, `doctor payload: 5 bad HADRON_PIN_ROOTS entries (relative, /, HOME, above HOME, /etc/ssl), 1 used (${JSON.stringify(doc2.pinRoots)})`);
+  ok(/\[file\] 5 HADRON_PIN_ROOTS entries/.test(serverLog) && (serverLog.match(/HADRON_PIN_ROOTS entries/g) || []).length === 1, `the bad entries are warned once in the log (${(serverLog.match(/\[file\][^\n]*PIN_ROOTS[^\n]*/) || [""])[0]})`);
+  ok(/file jail: 5 HADRON_PIN_ROOTS entries ignored/.test(cli2.stdout), `hadron doctor shows a row for them (${(cli2.stdout.match(/^.*PIN_ROOTS.*$/m) || [""])[0]})`);
+  ok(doc2.pinRoots.home && doc2.pinRoots.home.on === false && /HADRON_PIN_HOME=0/.test(doc2.pinRoots.home.why || ""), `doctor payload: the home rule is off by HADRON_PIN_HOME=0 (${JSON.stringify(doc2.pinRoots.home)})`);
+  ok(/file jail: home folder rule off \(HADRON_PIN_HOME=0\)/.test(cli2.stdout), `hadron doctor names the home rule in force (${(cli2.stdout.match(/^.*home folder rule.*$/m) || [""])[0]})`);
   ok(cli2.code === 1, `hadron doctor exits 1 with the demoted-green red rows (exit ${cli2.code})`);
   ok(/^registry \d+ live claude records in .*\(3 lack the tmux field — old claude or outside tmux, the pane list could not be read; 1 stale \(process exited or pid reused\)\)/m.test(cli2.stdout) && !/upgrade claude/.test((cli2.stdout.match(/^registry .*/m) || [""])[0]) && !cli2.stdout.includes(outsideSid) && !cli2.stdout.includes(deadSid2) && !cli2.stdout.includes("2.1.281") && !/2\.1\.212/.test((cli2.stdout.match(/^registry .*/m) || [""])[0]),
     `CLI header with an unreadable pane list says so and never "upgrade" / "not under a pane", leaks no id and names no version (${(cli2.stdout.match(/^registry .*/m) || [""])[0]})`);

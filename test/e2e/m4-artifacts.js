@@ -14,6 +14,9 @@
  * Run: node test/e2e/m4-artifacts.js
  */
 import { WebSocket } from "ws";
+import { execFileSync } from "child_process";
+import { writeFileSync } from "fs";
+import { join } from "path";
 import { bootWorkspace, reporter } from "./harness.js";
 
 const r = reporter("M4 Artifact editor lifecycle");
@@ -33,9 +36,10 @@ async function until(fn, timeout = 5000) {
   return fn();
 }
 
-function openShell(shellName) {
+function openShell(shellName, file) {
   const port = env.baseUrl.split(":").pop();
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=hadron&shell=${encodeURIComponent(shellName)}&token=${encodeURIComponent(env.token)}`);
+  const f = file ? `&file=${encodeURIComponent(file)}` : "";
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?session=hadron&shell=${encodeURIComponent(shellName)}${f}&token=${encodeURIComponent(env.token)}`);
   return new Promise((resolve, reject) => {
     ws.on("open", () => resolve(ws));
     ws.on("error", reject);
@@ -46,7 +50,9 @@ try {
   // ── vim editor shell: reaped on WS close (the leak guard) ──
   const vimName = `vim-${Date.now()}`;
   const vimSession = `${prefix}-hadron-${vimName}`;
-  const vimWs = await openShell(vimName);
+  // An editor pane starts vim on a file from an argv: the WS names the file.
+  writeFileSync(join(env.ws, "m4-edit.md"), "# m4\n");
+  const vimWs = await openShell(vimName, "m4-edit.md");
   r.ok(await until(() => tmuxHas(vimSession)), "opening an editor creates its vim tmux session");
   await new Promise((res) => { vimWs.on("close", res); vimWs.close(); });
   r.ok(await until(() => !tmuxHas(vimSession)), "closing the editor WS reaps the vim tmux session (no orphan on reload)");

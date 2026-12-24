@@ -232,6 +232,23 @@ function renderMarkdownArtifact(container, text, filePath) {
   if (typeof annotationsOnPreviewRendered === "function") annotationsOnPreviewRendered(container, filePath);
 }
 
+// A failed /api/file answer as the line to show. A 403 is the file jail's
+// refusal and carries its reason ("… outside the workspace and no agent's
+// folder — pin it to open it", a credential store, the access token).
+function fileErrorText(r, filePath) {
+  if (r && r.status === 403) return r.json().catch(() => ({})).then((j) => j.error || `${filePath} cannot be opened here`);
+  return Promise.resolve(`Could not load file: ${filePath}`);
+}
+// HEAD answers carry no body: a GET fetches the reason.
+function fileErrorTextFor(filePath) {
+  return fetch(`/api/file?path=${encodeURIComponent(filePath)}`)
+    .then((r) => (r.ok ? `Could not load file: ${filePath}` : fileErrorText(r, filePath)))
+    .catch(() => `Could not load file: ${filePath}`);
+}
+function showFileError(container, msg) {
+  container.innerHTML = `<div class="artifact-file-error">${esc(msg)}</div>`;
+}
+
 function renderHTMLArtifact(container, filePath, mtime) {
   container.style.cssText = "position:relative;width:100%;height:100%;overflow:hidden;";
   container.dataset.htmlPath = filePath;
@@ -246,6 +263,14 @@ function renderHTMLArtifact(container, filePath, mtime) {
   iframe.sandbox = "allow-scripts allow-forms allow-popups allow-downloads";
   iframe.dataset.htmlIframe = "1";
   container.appendChild(iframe);
+  // No mtime: the caller's HEAD failed or never ran. A refused file shows the
+  // jail's reason in place of the iframe (which would paint the JSON).
+  if (!mtime) {
+    fetch(`/api/file?path=${encodeURIComponent(filePath)}`, { method: "HEAD" })
+      .then((r) => (r.status === 403 ? fileErrorTextFor(filePath) : null))
+      .then((msg) => { if (msg && container.contains(iframe)) showFileError(container, msg); })
+      .catch(() => {});
+  }
 }
 
 // Re-set the HTML artifact iframe src with a fresh cache-buster (in-place
@@ -478,8 +503,16 @@ function openVimEditor(container, filePath, showToggle = true) {
   editorTerm.loadAddon(editorFit);
   editorTerm.open(termDiv);
 
+  // The server starts vim on the file from an argv (nothing is typed into a
+  // shell). A name with a control character is never sent: in a terminal it is
+  // a keystroke, and the server refuses it too.
+  if (/[\x00-\x1f\x7f-\x9f]/.test(filePath)) {
+    editorTerm.write("\r\nThis file name has a control character in it — open it from the agent's terminal.\r\n");
+    activeEditors.set(container, { term: editorTerm, fitAddon: editorFit, ws: null, shellName, resizeObserver: null });
+    return;
+  }
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const editorWs = new WebSocket(`${protocol}//${location.host}/ws?session=${encodeURIComponent(activeSessionId)}&shell=${encodeURIComponent(shellName)}${wsTokenParam()}`);
+  const editorWs = new WebSocket(`${protocol}//${location.host}/ws?session=${encodeURIComponent(activeSessionId)}&shell=${encodeURIComponent(shellName)}&file=${encodeURIComponent(filePath)}${wsTokenParam()}`);
 
   editorTerm.onData((data) => {
     if (editorWs.readyState === WebSocket.OPEN) {
@@ -492,10 +525,6 @@ function openVimEditor(container, filePath, showToggle = true) {
       editorFit.fit();
       if (editorWs.readyState === WebSocket.OPEN) {
         editorWs.send(JSON.stringify({ type: "resize", cols: editorTerm.cols, rows: editorTerm.rows }));
-        // Send vim command after a short delay for shell to be ready
-        setTimeout(() => {
-          editorWs.send(JSON.stringify({ type: "input", data: `while true; do vim -n -- ${shellQuote(filePath)}; done\r` }));
-        }, 300);
       }
     });
   };
@@ -612,6 +641,7 @@ function openTextEditor(container, filePath, showToggle = true) {
   }
 
   function draft() { return editorDrafts.get(filePath); }
+  let readOnly = false;
 
   // Persistent note in the editor bar (restored-draft / oversize warnings) —
   // toasts alone are too transient for high-risk states (codex QA P3).
@@ -622,6 +652,7 @@ function openTextEditor(container, filePath, showToggle = true) {
   }
 
   function syncDirtyUi() {
+    if (readOnly) return;
     const dirty = isDraftDirty(filePath);
     ta.dataset.dirty = dirty ? "1" : "0";
     discardBtn.style.display = dirty ? "" : "none";
@@ -651,9 +682,23 @@ function openTextEditor(container, filePath, showToggle = true) {
   // switch, reload or crash) is then restored ON TOP, never silently replaced.
   fetch(`/api/file?path=${encodeURIComponent(filePath)}`)
     .then((r) => r.ok
-      ? r.text().then((text) => ({ text, rev: r.headers.get("X-File-Revision") }))
-      : Promise.reject(new Error("could not load file")))
-    .then(({ text, rev }) => {
+      ? r.text().then((text) => ({ text, rev: r.headers.get("X-File-Revision"), ro: r.headers.get("X-File-Read-Only") }))
+      : fileErrorText(r, filePath).then((msg) => Promise.reject(new Error(msg))))
+    .then(({ text, rev, ro }) => {
+      // A file the file API reads but will not write (outside the workspace,
+      // .hadron internals) opens read-only and says why, before any Save.
+      if (ro) {
+        readOnly = true;
+        ta.value = text;
+        ta.readOnly = true;
+        ta.disabled = false;
+        saveBtn.style.display = "none";
+        discardBtn.style.display = "none";
+        ta.dataset.readonly = "1";
+        setStatusNote(ro === "hadron" ? ".hadron internals are read-only here" : "outside the workspace — read-only here; edit it in the terminal", "note");
+        restoreEditPos(filePath, ta);
+        return;
+      }
       const stored = getDraft(filePath);
       if (stored && stored.content !== stored.baseline) {
         // Keep the draft's ORIGINAL baseline + revision. Rebasing baselineRev
@@ -681,7 +726,7 @@ function openTextEditor(container, filePath, showToggle = true) {
       restoreEditPos(filePath, ta); // focus() can scroll-to-caret; re-apply
       syncDirtyUi();
     })
-    .catch(() => { status.textContent = "Could not load file"; });
+    .catch((e) => { status.textContent = (e && e.message) || "Could not load file"; });
 
   ta.addEventListener("input", onEdited);
   const posSave = () => { if (!ta.disabled) saveEditPos(filePath, ta); };
@@ -794,6 +839,7 @@ function openTextEditor(container, filePath, showToggle = true) {
   }
 
   function saveTextEditor() {
+    if (readOnly) return;
     if (ta.disabled || saving) return; // no concurrent saves racing themselves
     const d = draft();
     doConditionalSave(ta.value, d ? d.baselineRev : undefined);
@@ -1055,9 +1101,10 @@ function resolveMdLinkPath(mdPath, href) {
   return parts.join("/");
 }
 
-function flashMdLinkMissing(a) {
+function flashMdLinkMissing(a, msg) {
   a.classList.add("md-link-missing");
   setTimeout(() => a.classList.remove("md-link-missing"), 1200);
+  if (msg && typeof showCenterMessage === "function") showCenterMessage(msg, "warn");
 }
 
 function mdScrollToAnchor(a, frag) {
@@ -1112,6 +1159,7 @@ function handleMdLinkClick(e) {
   fetch(`/api/file?path=${encodeURIComponent(resolved)}`, { method: "HEAD" })
     .then((r) => {
       if (r.ok && typeof addArtifact === "function") addArtifact("file", resolved);
+      else if (r.status === 403) fileErrorTextFor(resolved).then((msg) => flashMdLinkMissing(a, msg));
       else flashMdLinkMissing(a);
     })
     .catch(() => flashMdLinkMissing(a));

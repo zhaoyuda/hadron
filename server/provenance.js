@@ -2,14 +2,13 @@
 // working tree the user just pulled. Computed once at boot (git calls are
 // bounded by a timeout and never throw): `commit`/`dirty` describe the tree
 // the process was started from, not the tree as it is now.
-import { execFileSync } from "child_process";
+import { safeGitSync } from "./safe-git.js";
 import { readFileSync } from "fs";
 import { join } from "path";
 
 export function gitInfo(root, { timeoutMs = 5000 } = {}) {
-  const runRaw = (args) => execFileSync("git", ["-C", root, ...args], {
-    encoding: "utf-8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"],
-  });
+  // safe-git.js: the checkout's own config runs nothing (fsmonitor, filters).
+  const runRaw = (args) => safeGitSync(root, args, { timeout: timeoutMs });
   const run = (args) => runRaw(args).trim();
   let commit = null;
   try { commit = run(["rev-parse", "HEAD"]) || null; } catch { return { commit: null, dirty: null }; }

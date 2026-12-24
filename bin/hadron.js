@@ -944,6 +944,16 @@ async function main() {
         if (doctor.serverLog.ok) local.push({ level: "green", message: "server.log: console mirrored to .hadron/server.log" });
         else local.push({ level: "yellow", message: `server.log: not written (${doctor.serverLog.error || "?"}) — the console is not mirrored; check that .hadron/server.log is writable` });
       }
+      if (doctor && doctor.pinRoots && doctor.pinRoots.bad > 0) {
+        local.push({ level: "yellow", message: `file jail: ${doctor.pinRoots.bad} HADRON_PIN_ROOTS entr${doctor.pinRoots.bad === 1 ? "y" : "ies"} ignored (each must be an absolute existing folder below HOME's level, not /, not HOME or above it, not a system folder) — files there stay closed to the panel; server.log names the count` });
+      }
+      if (doctor && doctor.pinRoots && doctor.pinRoots.home) {
+        const h = doctor.pinRoots.home;
+        local.push({ level: "info", message: h.on ? `file jail: home folder rule on — ${h.why || "home files open"}; HADRON_PIN_HOME=0 turns it off` : `file jail: home folder rule off (${h.why || "?"}) — outside the workspace only HADRON_PIN_ROOTS and agents' folders open` });
+      }
+      if (doctor && doctor.pinRoots && Array.isArray(doctor.pinRoots.recordedNoGrant) && doctor.pinRoots.recordedNoGrant.length) {
+        local.push({ level: "info", message: `file jail: ${doctor.pinRoots.recordedNoGrant.join(", ")} — recorded folder is /, HOME or a system folder, so the panel reads and writes there only under the general rules` });
+      }
       if (doctor && doctor.perfLog && !doctor.perfLog.ok) {
         local.push({ level: "yellow", message: `perf log: not written (${doctor.perfLog.error || "?"}) — \`hadron perf\` has nothing new; check that .hadron/logs/ is writable` });
       }

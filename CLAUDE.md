@@ -155,7 +155,12 @@ npm test
 #                            accepts its own IP for GET / too; every /api GET but /api/health and /api/sessions → 401
 #                            without the token (workspace, archived, whoami, orphans, kernels, browse, suggest,
 #                            resolve-path, file GET + HEAD, annotations) and a walk over EVERY app.get/app.head route under
-#                            /api in server/index.js (read from the source, :params filled) proves the same for all of them;
+#                            /api in server/index.js (read from the source, :params filled) proves the same for all of them,
+#                            and a probe GETs every /api path server/, client/ and bin/ name in any quote style (app.get/
+#                            post/all/use, fetch templates; ${…} and :params filled) plus /api, /api/, /API/SESSIONS/x,
+#                            /api//workspace, trailing-slash and ../ spellings and both proxies → 401 for all but the two
+#                            open GETs, and OPEN_API_GETS in the source is exactly {/api/health, /api/sessions}, never
+#                            changed at run time;
 #                            GET / sets hadron_token_<port>=<64-hex HMAC-SHA256(token, "hadron-cookie-v1:" + a per-boot
 #                            nonce)> — never the token — Max-Age=604800; HttpOnly; SameSite=Strict; Path=/ (+ Secure under
 #                            X-Forwarded-Proto https); the cookie's value is 401 as X-Hadron-Token, Bearer, ?token=, the
@@ -181,12 +186,63 @@ npm test
 #                            its process is killed; a forced-adopted session id is in no open or
 #                            token GET (sessions, whoami, archived — no `runtime` key); POST /api/file keeps 0750 / 0600
 #                            mode bits, writes through a symlink to its target with the link kept, leaves no temp file; a
-#                            file with two hard links is written in place (both names, one inode); a folder swapped for a
+#                            file with two hard links is refused 409 "… has several hard links — edit it in the terminal"
+#                            with both names untouched — a workspace hard link to .hadron/config.json or to the token is
+#                            never written through (the jail judges the name, the inode may be anywhere); a folder swapped for a
 #                            symlink between the check and the rename (HADRON_TEST_SWAP_PARENT_BEFORE_WRITE hook) → 409, a
 #                            log line naming the path, the original untouched;
-#                            /api/kernels PUT/PATCH reject a non-object / non-string map (400), write config.json atomically)
+#                            /api/kernels PUT/PATCH reject a non-object / non-string map (400), write config.json atomically;
+#                            the file jail (server/file-jail.js judge, over canonicalRealpath): (a) a workspace file is served
+#                            by absolute and relative path, a file outside the workspace and every agent's folder → 403
+#                            "… is outside the workspace and no agent's folder — pin it to open it" on GET/HEAD, POST 403
+#                            "… is outside the workspace — read-only here; edit it in the terminal" with the file untouched
+#                            (writes happen only inside the workspace), a MISSING outside path 403 too (no existence
+#                            oracle; inside → 404), a workspace symlink to an outside file or folder → 403 for read and
+#                            write, ../ escapes (relative and absolute) → 403, a .. that lands back inside → 200; (b) a shell
+#                            agent whose pane cd's outside (the detector's cwd follows) makes that folder readable (never
+#                            writable) only when it is in an allowed outside root (outsideRoot: tmp, home with no dot
+#                            component below it, HADRON_PIN_ROOTS — colon-separated absolute folders, real-pathed at boot; a bad
+#                            entry is ignored with warnOnce "pin-roots:-" and a yellow doctor row from /api/doctor.pinRoots
+#                            {roots, bad}, not exercised by a suite) — a cwd of <home>/.config/app or /proc grants nothing
+#                            (403 "outside the folders Hadron opens" / "system folder"), a cwd of / grants nothing, archiving
+#                            the agent takes it back; the hard-deny list wins
+#                            over (b): with HADRON_CREDENTIAL_HOME = a mkdtemp HOME-like folder of FAKE stores, ~/.ssh/<key>,
+#                            ~/.netrc, ~/.codex/auth.json in an agent's folder → 403 "credential store", never written, a
+#                            plain file beside them 200; a workspace symlink or HARD link (nlink > 1, dev:ino against the
+#                            token and every file of the stores — linkDenied) to a store file → 403; .hadron/token GET/HEAD/
+#                            POST → 403 "access token", through a symlink or a hard link too; resolve-path never lights a
+#                            store up (404), nor a dot-folder path or /proc/self/status (404 for anything neither readable
+#                            nor pinnable); identity, not spelling: judge with platform darwin and a case-folding stat seam
+#                            refuses <ws>/.HADRON/token and <home>/.SSH/id_x (case-folded lexical compare + dev:ino of the
+#                            target and each parent against the tokens, stores and .hadron dirs on every request); a hard link
+#                            to ANOTHER instance's token (HADRON_HOME/servers record → <ws>/.hadron/token) → 403 "access
+#                            token"; linkDenied stats the single-file stores directly and walks each store dir on its own
+#                            2000-entry budget — 2100 files in .ssh no longer hide a hard link to .netrc, and a linked file a
+#                            walk cannot finish is 403 "could not be checked against the credential stores"; annotation create + list on a jailed file → 403; server.log says "[file]
+#                            refused a read of a path in the temp folder (outside)" once per kind, reason and agent (" for <id>"
+#                            when the route has one), credential/token refusals likewise, never the path or the token;
+#                            the file-jail round 4: writes under any .git component (any depth/case), .claude/settings(.local).json and
+#                            under .claude/hooks → 403 naming the class, .claude/notes.md/.envrc/package.json stay writable; browser profiles
+#                            and keychains (SECRET_STORES: Cookies, Login Data, key4.db, *.keychain-db, chrome-profile, ~/snap, ~/Library
+#                            on darwin) never read or pinned, case-folded; homeRule (HADRON_PIN_HOME=0, HOME empty/relative/"/" → off);
+#                            pinRoots refuses /, HOME, above HOME and system folders; workspace == HOME: .git-credentials, .config/gh,
+#                            .docker/config.json, .kube, .npmrc, .pypirc refused, the 7 shell startup files unwritable, .env writable;
+#                            a FIFO → quick 400 with /api/health answering meanwhile, HEAD too, a 21 MB file → 413 with its size; .hadron
+#                            reads 403 except .hadron/uploads/** (read-only); the vim editor: a file named "+!touch X" opens in vim from
+#                            an argv (screen shows the file, nothing runs), an editor upgrade naming a C0/C1 name → 400 with no tmux
+#                            session, outside the jail → 403, missing → 404; pins with Ctrl-O / DEL → 400; an agent's RECORDED folder
+#                            outside the workspace (record seeded before a restart) is writable, its .git/config is not, and a live
+#                            pane folder elsewhere outside stays read-only; round 5: the recorded folder is the record's spawnCwd
+#                            (written at spawn / handoff peer only, never by the detector) — a workspace agent whose pane cd'ed outside
+#                            is still read-only there after a restart, a seeded spawnCwd outside grants across restarts with the pane
+#                            elsewhere, a pre-field record takes its saved cwd once ("taken as its recorded folder" logged, saved, not
+#                            again on the next boot — a one-time acceptance), a spawnCwd of /, HOME or /etc grants nothing and doctor
+#                            lists it, a malformed one grants nothing and is kept; writes of .mcp.json / .claude.json (any level),
+#                            .cursor/mcp.json, .codex/config.toml and ~/.gitconfig + ~/.config/git/** → 403 agent-config, reads 200;
+#                            a hard link in the workspace to .hadron/config.json or .hadron/agents/<id>.json → 403, HEAD too)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
-#                            bare-shell pane is refused 409 unless force — no paste into zsh)
+#                            bare-shell pane is refused 409 unless force — no paste into zsh; an annotation on a file
+#                            outside the workspace is 403 until the file is pinned, then scope external, stored absolute)
 #   + test-resume.js        (v0.9 auto-resume gate: checkpoint, tombstone, scrape validation; tracker
 #                            drops a correlated id whose transcript is gone (injectable fileExists);
 #                            claude's session registry (server/session-registry.js: ~/.claude/sessions/
@@ -208,10 +264,20 @@ npm test
 #                            write path (append, PATCH, session-create seed) + canonical path contract
 #                            incl. symlink escapes, DELETE 409, store-level lock FIFO barrier; a url artifact must be an
 #                            absolute http(s) URL (a relative one → 400 saying so) and must not point at this server —
-#                            127.0.0.1 / localhost (any case) / 127.x / [::1] / *.localhost on Hadron's port → 400 "points
+#                            127.0.0.1 / localhost (any case) / 127.x / [::1] / *.localhost / IPv4-mapped IPv6 ([::ffff:
+#                            127.0.0.1] = [::ffff:7f00:1], isOwnOrigin reads the embedded IPv4) on Hadron's port → 400 "points
 #                            at this Hadron server" on POST, PATCH and session create, the same host on another port is
 #                            accepted; client/artifacts.js frames both url iframes through urlArtifactSandbox, which drops
-#                            allow-same-origin for a same-origin url)
+#                            allow-same-origin for a same-origin url; on a private tmux socket; file jail (c): a file outside
+#                            the workspace is 403 until pinned, then GET/HEAD 200 with X-File-Read-Only: readonly and POST 403
+#                            read-only, while its sibling stays 403, unpin → 403 again, the pinned name swapped for a symlink to the sibling → 403 (a pin
+#                            is the real path at pin time), the pinning agent archived → 403, restored → 200; pinning a
+#                            credential store file or folder (HADRON_CREDENTIAL_HOME fakes), ~/.netrc, .hadron/token or a
+#                            workspace symlink to a store → 400 "… is a credential store or a Hadron token — it cannot be
+#                            pinned" on POST, whole-array PATCH and session-create seed, nothing on the record; a pin outside the
+#                            allowed outside roots (a home dot-folder file or folder, /etc/hostname "system folder") → 400 with
+#                            the reason on the same three paths, <home>/notes/ok.md pins and reads; a legacy dot-folder pin
+#                            seeded before boot stays on the record through a whole-array PATCH and reads 403)
 #   + test-agent-ops.js     (agent ops: pinned AND parked strict-boolean PATCH + absent-unless-true persistence;
 #                            coreDismissed PATCH = array of path strings (400 on any other shape, NUL/newline, > 4096
 #                            chars, > 200 entries), de-duplicated, replaced whole, absent on disk when empty, on the
@@ -383,7 +449,11 @@ npm test
 #                            manual" — transcript-verified unless force, 400 malformed / 404 unverifiable,
 #                            never demoted by a later scrape, survives a restart; a launchd-managed server
 #                            (XPC_SERVICE_NAME) is green like systemd; CLI exits 1 on any red row (incl.
-#                            hand-started server) and reports "server unreachable" first)
+#                            hand-started server) and reports "server unreachable" first;
+#                            file jail rows: the home rule in force is an info row ("home folder rule on" / "off (HADRON_PIN_HOME=0)"),
+#                            payload pinRoots {roots, bad, home {on, why}, recordedNoGrant}; HADRON_PIN_ROOTS with a relative entry, /,
+#                            HOME, a folder above HOME and /etc/ssl → 5 bad, 1 used, one "[file] 5 HADRON_PIN_ROOTS entries" log line
+#                            and a yellow "file jail: 5 HADRON_PIN_ROOTS entries ignored" row)
 #   + test-watchdog.js      (`hadron watchdog`: heartbeat file + exit-code contract 0/1/2/3; SIGSTOP'd server
 #                            → wedged, --restart SIGKILLs it; every kill guard has a not-killed case)
 #   + test-cli-flags.js     (unknown --flags exit 1 with `unknown option: --x`; `hadron <cmd> --help` prints
@@ -455,7 +525,18 @@ npm test
 #                            …/changes/diff?path= (one changed file's unified diff — untracked via --no-index
 #                            with a repo-relative header; 400 no path, 404 for anything outside the change
 #                            set incl. ../ escapes and gitignored files — a diff viewer, not a file reader;
-#                            clipped at 512 KB with truncated); nothing on the record, no session id on the wire)
+#                            clipped at 512 KB with truncated); nothing on the record, no session id on the wire; file
+#                            jail (d): a /tmp file the session's transcript WROTE is served by /api/file, a POST to it →
+#                            403 "… is outside the workspace — read-only here; edit it in the terminal" with the file
+#                            untouched, a /tmp file the transcript only READ → 403; the grant matches canonical paths only — a
+#                            written path whose parent was swapped for a symlink elsewhere afterwards → 403; with the workspace
+#                            a git repo that does not ignore .hadron, /changes lists .hadron/agents/ but never .hadron/token and
+#                            its diff is refused (judge(read) + linkDenied on the real path before gitDiffFile, hard-denied rows
+#                            dropped from the list, a repo root the jail would not let be read → 403);
+#                            server/safe-git.js: a repo whose config plants core.fsmonitor, diff.external, a diff driver command +
+#                            textconv, core.pager and filter.x.clean/smudge/process (with .gitattributes naming them) runs none of
+#                            them on /changes or /changes/diff; ?path=:(glob)** is a literal path (404); no .hadron/ row is listed
+#                            and a .hadron diff is 404; a FIFO in the tree neither hangs the count nor the diff)
 #   + test-checkpoint.js    (`hadron checkpoint` + claude's SessionStart hook — server/checkpoint.js: (A) the agent's
 #                            own handoff {goal,next,blocked,outputs,at} — strings ≤ 500 chars, control chars rejected,
 #                            ≤ 20 output paths, `at` is the server clock, all-empty clears; POST /api/sessions/:id/checkpoint
@@ -970,13 +1051,16 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #   + test/e2e/m4-artifacts.js   (editor WS close → vim tmux reaped; shells preserved)
 #   + test/e2e/m5-data-preview.js (CSV stats strip + notebook error/changed cells)
 #   + test/e2e/m6-copy.js        (Copy/Download buttons + tab context menu)
-#   + test/e2e/m7-editor.js      (text/vim editor toggle, save, paste-image flow)
+#   + test/e2e/m7-editor.js      (text/vim editor toggle, save, paste-image flow; a file named `a$(touch pwned).md`
+#                                 opens in vim with the name single-quoted — nothing runs, no pwned file, vim reaped)
 #   + test/e2e/m8-annotations.js (review loop: comment → send → resolve → reopen)
 #   + test/e2e/m9-artifact-reload.js (mtime poller baseline + HTML update pill, tab & split; a tab opened before the
 #                                    file exists paints it when it appears; live jupyter iframes get the pill +
 #                                    cache-busted proxy reload (marimo --watch reloads itself); a directory-as-file
 #                                    artifact is not re-rendered every poll — proxies route-stubbed, no kernels needed; a png
-#                                    artifact is an <img> (renderImageArtifact — IMAGE_EXTS = the server's IMAGE_MIMES minus svg, which stays
+#                                    artifact is an <img> (renderImageArtifact — an image whose first GET is 401 (the cookie is stale
+#                                    for a few seconds after a restart; route-stubbed) waits for the token-bearing HEAD and retries once
+#                                    with a cache-buster, then paints; IMAGE_EXTS = the server's IMAGE_MIMES minus svg, which stays
 #                                    an editor file (markdown previews still get it served as an image), cache-busted by mtime, the poller's silent
 #                                    reload repaints it, split panes watched like HTML panes via data-img-path; before, the
 #                                    text editor painted the bytes as garbage); the
@@ -1061,7 +1145,14 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                                 reads "Pinned", the button "+ pin a file", `hadron help` documents `hadron artifacts
 #                                 pin` (add = alias); wire: `files` {changed, core, total, complete, truncated?,
 #                                 partial?} and `coreDismissed` on the token-bearing list only, /files 401 without the
-#                                 token, null for a shell agent, no session id anywhere)
+#                                 token, null for a shell agent, no session id anywhere; file jail in the panel: a /tmp
+#                                 text file the transcript wrote is a Changed row whose click opens it with its text in a
+#                                 read-only editor (no Save, status "outside the workspace — read-only here; edit it in the
+#                                 terminal"), typing and Ctrl+S change nothing on disk; switchTab("file:<outside file>")
+#                                 paints .artifact-file-error with the server's "… outside the workspace and no agent's
+#                                 folder — pin it to open it" and no editor (fileErrorText in markdown.js: a 403's error
+#                                 text replaces "Could not load file" in the tab, the split pane, the image and HTML
+#                                 artifacts, the text editor and a markdown link's flash))
 #   + test/e2e/m27-changes-view.js (Changes view: "⎇ Changes" by "+ pin a file" opens a tab with git's picture of the
 #                                 agent's cwd — branch, rows in git status order with status letter + path + "+2 −1",
 #                                 no written-by-this-session dot for a shell agent; a row click paints the unified diff
