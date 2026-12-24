@@ -205,7 +205,14 @@ npm test
 #                            an argv (screen shows the file, nothing runs), an editor upgrade naming a C0/C1 name → 400 with no tmux
 #                            session, outside the jail → 403, missing → 404; pins with Ctrl-O / DEL → 400; an agent's RECORDED folder
 #                            outside the workspace (record seeded before a restart) is writable, its .git/config is not, and a live
-#                            pane folder elsewhere outside stays read-only)
+#                            pane folder elsewhere outside stays read-only; round 5: the recorded folder is the record's spawnCwd
+#                            (written at spawn / handoff peer only, never by the detector) — a workspace agent whose pane cd'ed outside
+#                            is still read-only there after a restart, a seeded spawnCwd outside grants across restarts with the pane
+#                            elsewhere, a pre-field record takes its saved cwd once ("taken as its recorded folder" logged, saved, not
+#                            again on the next boot — a one-time acceptance), a spawnCwd of /, HOME or /etc grants nothing and doctor
+#                            lists it, a malformed one grants nothing and is kept; writes of .mcp.json / .claude.json (any level),
+#                            .cursor/mcp.json, .codex/config.toml and ~/.gitconfig + ~/.config/git/** → 403 agent-config, reads 200;
+#                            a hard link in the workspace to .hadron/config.json or .hadron/agents/<id>.json → 403, HEAD too)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
 #                            bare-shell pane is refused 409 unless force — no paste into zsh; an annotation on a file
 #                            outside the workspace is 403 until the file is pinned, then scope external, stored absolute)

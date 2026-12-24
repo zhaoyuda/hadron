@@ -930,6 +930,29 @@ async function main() {
       ok((await post(rel, "edited\n")).status === 200, `write ${rel} → 200 (editing the workspace is the product)`);
     }
     ok((await get(".claude/settings.json")).status === 200, "….claude/settings.json still reads");
+    // (round 5, 3) MCP servers, other agents' settings: run commands later → never written.
+    for (const rel of [".mcp.json", "sub/deep/.mcp.json", ".claude.json", "proj/.claude.json", ".cursor/mcp.json", ".codex/config.toml"]) {
+      put(rel, "orig\n");
+      const r = await post(rel, "{\"mcpServers\":{\"x\":{\"command\":\"touch\"}}}\n");
+      const e = await errOf(r);
+      ok(r.status === 403 && /agent|tool configuration/i.test(e) && readFileSync(join(WS, rel), "utf-8") === "orig\n", `write ${rel} → 403 naming the class (${r.status}: ${e})`);
+      ok((await get(rel)).status === 200, `…${rel} still reads`);
+    }
+    for (const rel of [".claude/commands/x.md", ".vscode/tasks.json", "Makefile", ".gitattributes"]) {
+      put(rel, "orig\n");
+      ok((await post(rel, "edited\n")).status === 200, `write ${rel} → 200 (the documented line: editing the workspace is the product)`);
+    }
+    // (round 5, 2) a hard link to Hadron's own records is refused like the records.
+    for (const target of [join(".hadron", "config.json"), join(".hadron", "agents", "vimmer.json")]) {
+      const link = `link-${target.split("/").pop()}`;
+      rmSync(join(WS, link), { force: true });
+      linkSync(join(WS, target), join(WS, link));
+      const r = await get(link);
+      const e = await errOf(r);
+      ok(r.status === 403 && /\.hadron/.test(e), `a hard link in the workspace to ${target} → 403 (${r.status}: ${e})`);
+      ok((await get(link, "HEAD")).status === 403, `…HEAD too`);
+      rmSync(join(WS, link), { force: true });
+    }
 
     // (2) browser profiles, keychains, ~/snap: a hard deny wherever they are.
     for (const rel of ["chrome-profile/Default/Preferences", "work/Cookies", "work/COOKIES", "work/Login Data", "b/Google/Chrome/Default/History", "login.keychain-db", "ff/firefox/Profiles/x.default/key4.db", "u/User Data/Default/Web Data"]) {
@@ -979,6 +1002,14 @@ async function main() {
         ok(reason(v) === "startup", `workspace == home: write ~/${rel} → startup (${reason(v)})`);
       }
       ok(reason(J.judge(join(X, ".bashrc"), { mode: "read", workspace: X, agents: () => [], env: env8 })) === "ok", "…~/.bashrc still reads");
+      for (const rel of [".gitconfig", ".config/git/config", ".config/git/attributes", ".claude.json"]) {
+        mkdirSync(dirname(join(X, rel)), { recursive: true }); writeFileSync(join(X, rel), "x");
+        v = J.judge(join(X, rel), { mode: "write", workspace: X, agents: () => [], env: env8 });
+        ok(reason(v) === "agent-config", `workspace == home: write ~/${rel} → agent-config (${reason(v)})`);
+        ok(reason(J.judge(join(X, rel), { mode: "read", workspace: X, agents: () => [], env: env8 })) === "ok", `…~/${rel} still reads`);
+      }
+      mkdirSync(join(X, "proj"), { recursive: true }); writeFileSync(join(X, "proj", ".gitconfig"), "x");
+      ok(reason(J.judge(join(X, "proj", ".gitconfig"), { mode: "write", workspace: X, agents: () => [], env: env8 })) === "ok", "…a .gitconfig in a project folder is a file like any other");
       mkdirSync(join(X, "proj"), { recursive: true }); writeFileSync(join(X, "proj", ".bashrc"), "x"); writeFileSync(join(X, ".env"), "A=1\n");
       ok(reason(J.judge(join(X, "proj", ".bashrc"), { mode: "write", workspace: X, agents: () => [], env: env8 })) === "ok", "…a .bashrc in a project folder is a file like any other");
       ok(reason(J.judge(join(X, ".env"), { mode: "write", workspace: X, agents: () => [], env: env8 })) === "ok" && reason(J.judge(join(X, ".env"), { mode: "read", workspace: X, agents: () => [], env: env8 })) === "ok", "….env reads and writes");
@@ -1117,6 +1148,84 @@ async function main() {
     ok((await rawGet(`/api/file?path=${encodeURIComponent(join(LIVE, "b.md"))}`, { "x-hadron-token": TOKEN })).status === 200, "…which still reads");
     r = await post(join(REC, "a.md"), "again\n");
     ok(r.status === 200, `the recorded folder stays writable after the pane moved (${r.status})`);
+
+    // (round 5, 1) The recorded folder is the record's spawnCwd. A record from
+    // before the field takes its saved cwd once (the migration), logged.
+    const rec0 = JSON.parse(readFileSync(join(WS, ".hadron", "agents", "outsider.json"), "utf-8"));
+    ok(rec0.spawnCwd === REC, `migration: the record without spawnCwd took its saved cwd as spawnCwd (${rec0.spawnCwd})`);
+    ok(/outsider: .*rec taken as its recorded folder/.test(serverOut), "migration: one log line names the folder as taken as its recorded folder");
+    const restart = async () => {
+      server.kill("SIGKILL");
+      await new Promise((res) => server.once("exit", res));
+      startServer();
+      await waitForServer();
+    };
+    const waitCwd = async (id, dir, send) => {
+      const sessN = `hadron-${WS.split("/").pop()}-${id}`;
+      for (let i = 0; i < 60; i++) {
+        if (send && i % 10 === 0) try { execFileSync("tmux", ["-S", SOCK, "send-keys", "-t", sessN, `cd ${dir}`, "Enter"], { env: tmuxEnv, stdio: "ignore" }); } catch {}
+        await new Promise((res) => setTimeout(res, 200));
+        const list = await (await fetch(`${BASE}/api/sessions`, { headers: authHeaders() })).json();
+        const a = (Array.isArray(list) ? list : list.sessions || []).find((x) => x.id === id);
+        if (a && a.cwd && realpathSync(a.cwd) === realpathSync(dir)) return true;
+      }
+      return false;
+    };
+    const persistLive = async (id) => { // any record save writes the pane's live cwd
+      await fetch(`${BASE}/api/sessions/${id}`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ pinned: true }) });
+      await fetch(`${BASE}/api/sessions/${id}`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ pinned: false }) });
+    };
+    // the pane is in LIVE now and the record saved that cwd: a restart keeps REC.
+    await persistLive("outsider");
+    ok(realpathSync(JSON.parse(readFileSync(join(WS, ".hadron", "agents", "outsider.json"), "utf-8")).cwd) === realpathSync(LIVE), "the record's saved cwd is the pane's live folder");
+    await restart();
+    ok(await waitCwd("outsider", LIVE, false), "after a restart the pane is still in the live folder");
+    r = await post(join(LIVE, "b.md"), "edited\n");
+    ok(r.status === 403, `after a restart the pane's last live folder is still read-only (${r.status})`);
+    r = await post(join(REC, "a.md"), "after-restart\n");
+    ok(r.status === 200, `after a restart the recorded folder is still writable (${r.status})`);
+    ok(!/outsider: .*taken as its recorded folder/.test(serverOut.slice(serverOut.lastIndexOf("Workspace:"))), "the migration ran once (no line on the second boot)");
+
+    // The reviewer's case: an agent made in the workspace, its pane cd'ed outside, a restart.
+    const ROAM = join(OUT, "roam");
+    mkdirSync(ROAM, { recursive: true }); writeFileSync(join(ROAM, "c.md"), "orig\n");
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "roamer", launchCommand: "shell" }) });
+    ok(await waitCwd("roamer", ROAM, true), "a workspace agent's pane cd'ed to an outside folder");
+    ok((await post(join(ROAM, "c.md"), "edited\n")).status === 403, "…writing there → 403 before a restart");
+    await persistLive("roamer");
+    await restart();
+    r = await post(join(ROAM, "c.md"), "edited\n");
+    ok(r.status === 403 && readFileSync(join(ROAM, "c.md"), "utf-8") === "orig\n", `…and still 403 after a restart (${r.status})`);
+    const recR = JSON.parse(readFileSync(join(WS, ".hadron", "agents", "roamer.json"), "utf-8"));
+    ok(recR.spawnCwd && realpathSync(recR.spawnCwd) === realpathSync(WS), `…its spawnCwd is the workspace it was made in (${recR.spawnCwd})`);
+
+    // A record with spawnCwd outside the workspace, its cwd elsewhere.
+    const SP = join(OUT, "sp"), EL = join(OUT, "el");
+    mkdirSync(SP, { recursive: true }); mkdirSync(EL, { recursive: true });
+    writeFileSync(join(SP, "d.md"), "orig\n"); writeFileSync(join(EL, "e.md"), "orig\n");
+    const seed = (id, extra) => writeFileSync(join(WS, ".hadron", "agents", `${id}.json`), JSON.stringify({ id, name: id, group: "Workers", artifacts: [], relatedAgents: [], notes: "", launchCommand: "shell", ...extra }));
+    seed("spawner", { spawnCwd: SP, cwd: EL });
+    // hand-edited spawnCwd of /, HOME, a system folder; and malformed shapes
+    seed("rootish", { spawnCwd: "/", cwd: "/" });
+    seed("homeish", { spawnCwd: CRED, cwd: CRED });
+    seed("etcish", { spawnCwd: "/etc", cwd: "/etc" });
+    seed("badshape", { spawnCwd: "rel/dir", cwd: SP });
+    writeFileSync(join(CRED, "h.md"), "orig\n");
+    await restart();
+    r = await post(join(SP, "d.md"), "edited\n");
+    ok(r.status === 200, `spawnCwd outside the workspace → write inside it 200 (${r.status})`);
+    ok((await post(join(EL, "e.md"), "edited\n")).status === 403, "…its saved cwd elsewhere → 403");
+    ok(await waitCwd("spawner", EL, true), "…its pane is in the other folder");
+    await persistLive("spawner");
+    await restart();
+    ok((await post(join(SP, "d.md"), "again\n")).status === 200, "…after a restart with the pane elsewhere, spawnCwd still 200");
+    ok((await post(join(EL, "e.md"), "again\n")).status === 403, "…and the pane's folder still 403");
+    ok((await post(join(CRED, "h.md"), "edited\n")).status === 403, "a hand-edited spawnCwd of HOME grants no write");
+    ok((await post(join(SP, "d.md"), "x\n")).status === 200 && JSON.parse(readFileSync(join(WS, ".hadron", "agents", "badshape.json"), "utf-8")).spawnCwd === "rel/dir", "a malformed spawnCwd grants nothing and is not replaced by the saved cwd");
+    const doc = await (await fetch(`${BASE}/api/doctor`, { headers: authHeaders() })).json();
+    const ng = doc.pinRoots?.recordedNoGrant || [];
+    ok(["rootish", "homeish", "etcish"].every((id) => ng.includes(id)), `doctor lists the agents whose recorded folder grants nothing (${JSON.stringify(ng)})`);
+    for (const id of ["rootish", "homeish", "etcish", "badshape", "spawner", "roamer", "outsider"]) await fetch(`${BASE}/api/sessions/${id}`, { method: "DELETE", headers: authHeaders() }).catch(() => {});
   }
 
   console.log(`\n${failed === 0 ? "PASS" : "FAIL"}: ${passed} passed, ${failed} failed`);

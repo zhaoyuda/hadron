@@ -22,7 +22,7 @@ import { syncSkills } from "./skills.js";
 import { collectProvenance } from "./provenance.js";
 import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, readTranscriptFiles, filesWire, FILES_CHUNK_BYTES, FILES_MAX_LINE, FILES_CORE } from "./transcript.js";
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
-import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots, homeRule, cwdGrants, openRegular, readRegular, FILE_READ_MAX } from "./file-jail.js";
+import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots, homeRule, cwdGrants, spawnCwdShape, openRegular, readRegular, FILE_READ_MAX } from "./file-jail.js";
 import { parseDialog } from "./dialog.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
 import { detectCodexState, codexPasteHold, codexIsUp, codexStore, resolveCodex } from "./codex-state.js";
@@ -1811,7 +1811,7 @@ app.post("/api/sessions/:id/restore", (req, res) => {
   agent.tmuxSession = tmuxSessionName(id);
   canonicalizeArtifactsOn(agent); // an archived record missed the boot-time passes
   migrateFolderPinsOn(agent);
-  agent.recordedCwd = agent.cwd || null; // the record's folder (runtime-only; see createAgentSession)
+  takeRecordedCwd(agent);
   sessions.set(id, agent);
   saveAgent(agent);
   startMonitorSafe(id);
@@ -2076,7 +2076,7 @@ function adoptOrphanId(id) {
   delete session.archived;
   delete session.archivedAt;
   if (existing) console.log(`[orphans] adopted ${id}: restored existing record${existing.archived ? " (was archived)" : ""}`);
-  session.recordedCwd = session.cwd || null; // the record's folder (runtime-only; see createAgentSession)
+  takeRecordedCwd(session, { record: !!existing }); // no record: nothing outside the workspace
   sessions.set(id, session);
   saveAgent(session);
   startMonitorSafe(id);
@@ -2131,6 +2131,38 @@ app.post("/api/orphans/kill-all", (req, res) => {
 
 // Create (or revive a closed record of) an agent and its tmux session — the
 // body of POST /api/sessions after validation, shared with the handoff route.
+// recordedCwd (runtime) from the record's spawnCwd — the folder an operator
+// chose at spawn, never the pane's live folder. Returns true when the record
+// changed and must be saved. A record from before spawnCwd takes its saved cwd
+// ONCE, when that folder exists and could grant (inside the workspace, or
+// cwdGrants), logged; otherwise the workspace. A record that names no spawnCwd
+// of the right shape grants nothing (and is not re-migrated from its live cwd).
+function takeRecordedCwd(agent, { record = true } = {}) {
+  if (!record) { agent.spawnCwd = WORKSPACE; agent.recordedCwd = WORKSPACE; return true; }
+  if (agent.spawnCwd !== undefined && agent.spawnCwd !== null) {
+    if (typeof agent.spawnCwd !== "string") {
+      warnOnce(`spawn-cwd:${agent.id}`, `[file] ${agent.id}: spawnCwd on its record is not a string — replaced by the workspace`);
+      agent.spawnCwd = WORKSPACE; agent.recordedCwd = WORKSPACE; return true;
+    }
+    if (spawnCwdShape(agent.spawnCwd)) { agent.recordedCwd = agent.spawnCwd; return false; }
+    warnOnce(`spawn-cwd:${agent.id}`, `[file] ${agent.id}: spawnCwd on its record is not an absolute path without control characters — it grants nothing`);
+    agent.recordedCwd = null;
+    return false;
+  }
+  const saved = agent.cwd;
+  let ok = false;
+  if (spawnCwdShape(saved)) {
+    try {
+      const real = realpathSync(saved);
+      ok = statSync(real).isDirectory() && (under(real, canonicalRealpath(WORKSPACE)) || cwdGrants(saved));
+    } catch {}
+  }
+  agent.spawnCwd = ok ? saved : WORKSPACE;
+  agent.recordedCwd = agent.spawnCwd;
+  if (ok) console.log(`[file] ${agent.id}: ${saved} taken as its recorded folder (once, for a record from before spawnCwd)`);
+  return true;
+}
+
 async function createAgentSession({ id, name, group, task, cwd, launchCommand, launchers = getLaunchers(), relatedAgents, seedArtifacts, freshConversation = false }) {
   const existing = loadAgent(id);
   const session = existing
@@ -2165,9 +2197,11 @@ async function createAgentSession({ id, name, group, task, cwd, launchCommand, l
   }
   // A new creation re-arms autostart.
   if (!existing) delete session.autostartedAt;
-  // The folder on the record — the detector moves session.cwd with the pane,
-  // the jail grants writes only inside this one (runtime-only, never saved).
-  if (cwd !== undefined) session.recordedCwd = cwd || null; else if (session.recordedCwd === undefined) session.recordedCwd = session.cwd || null;
+  // The folder the agent was spawned in (spawnCwd, persisted) — the detector
+  // moves session.cwd with the pane and never touches this one; the jail
+  // grants reads and writes outside the workspace only inside it.
+  if (cwd !== undefined || !existing) { session.spawnCwd = cwd || WORKSPACE; session.recordedCwd = session.spawnCwd; }
+  else takeRecordedCwd(session);
 
   sessions.set(id, session);
   saveAgent(session);
@@ -3856,7 +3890,7 @@ app.get("/api/file", (req, res) => {
     }
     const linked = linkDenied(stat, WORKSPACE);
     if (linked) {
-      warnOnce(`file-jail:link-${linked}:-`, `[file] refused a read of a hard link ${linked === "token" ? "to a .hadron token" : linked === "credential" ? "to a credential store" : "that could not be checked against the credential stores"} — answered 403`);
+      warnOnce(`file-jail:link-${linked}:-`, `[file] refused a read of a hard link ${linked === "token" ? "to a .hadron token" : linked === "hadron" ? "to a file in .hadron" : linked === "credential" ? "to a credential store" : "that could not be checked against the credential stores"} — answered 403`);
       return res.status(403).json({ error: refusalText(raw, linked, "read") });
     }
     const ext = filePath.split(".").pop().toLowerCase();
@@ -5306,7 +5340,7 @@ server.listen(PORT, HADRON_HOST, () => {
     // A `sending` entry at boot is the restart case: the paste may have landed.
     const ob = safeOutbox(agent.outbox, { boot: true });
     if (ob.length) agent.outbox = ob; else delete agent.outbox;
-    agent.recordedCwd = agent.cwd || null; // the record's folder (runtime-only; see createAgentSession)
+    if (takeRecordedCwd(agent)) saveAgent(agent);
     sessions.set(id, agent);
     activeCount++;
   }

@@ -193,6 +193,11 @@ export function saveAgent(agent) {
   if (archived && archivedAt) data.archivedAt = archivedAt;
   if (deletable === false) data.deletable = false;
   if (cwd) data.cwd = cwd;
+  // The folder the agent was spawned in — the file jail's recorded folder.
+  // Written where an operator-chosen folder is validated, never by the state
+  // detector (which moves cwd with the pane). Kept as found when malformed:
+  // index.js takeRecordedCwd grants nothing from it then.
+  if (typeof agent.spawnCwd === "string" && agent.spawnCwd) data.spawnCwd = agent.spawnCwd;
   if (launchCommand) data.launchCommand = launchCommand;
   // Which CLI the agent runs (absent = claude): picks the screen reader and the
   // claude-only machinery (resume, chat, dialog cards) — never the pane command.

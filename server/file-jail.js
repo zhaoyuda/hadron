@@ -300,7 +300,7 @@ export function refusalText(raw, reason, mode) {
   if (reason === "secret") return `${raw} is a browser profile, keychain or secret store — Hadron never serves, edits or pins it`;
   if (reason === "hadron") return mode === "write" ? ".hadron internals cannot be edited through the file API" : `${raw} is in .hadron (Hadron's own records) — the file API serves only the pasted images under .hadron/uploads`;
   if (reason === "git") return `${raw} is inside a .git folder — git runs what its config names, so the file API never writes there; use git in the terminal`;
-  if (reason === "agent-config") return `${raw} is claude's agent settings or hooks — they run in every agent, so the file API never writes them; edit them in the terminal`;
+  if (reason === "agent-config") return `${raw} is agent or tool configuration that runs commands (agent settings, hooks, MCP servers, git config) — the file API never writes it; edit it in the terminal`;
   if (reason === "startup") return `${raw} is a shell startup file in your home folder — the file API never writes it; edit it in the terminal`;
   if (reason === "notfile") return `${raw} is not a regular file`;
   if (reason === "readonly") return `${raw} is outside the workspace — read-only here; edit it in the terminal`;
@@ -315,10 +315,18 @@ export function refusalText(raw, reason, mode) {
 
 // The write refusals that hold wherever the path is: "git", "agent-config",
 // "startup" or null. Component names are case-folded on every platform.
+// agent-config = configuration an agent or git runs commands from: claude's
+// settings and hooks, MCP server lists (.mcp.json, .claude.json), cursor's and
+// codex's own config, and the home folder's git config.
+const AGENT_CONFIG_NAMES = [".mcp.json", ".claude.json"];
+const AGENT_CONFIG_PAIRS = [[".cursor", "mcp.json"], [".codex", "config.toml"]];
 function writeRefused(lexical, canonical, home) {
   for (const p of [lexical, canonical]) {
     const c = parts(lower(p));
     if (c.includes(".git")) return "git";
+    const last = c[c.length - 1];
+    if (AGENT_CONFIG_NAMES.includes(last)) return "agent-config";
+    if (c.length >= 2 && AGENT_CONFIG_PAIRS.some(([d, f]) => c[c.length - 2] === d && last === f)) return "agent-config";
     for (let i = 0; i < c.length - 1; i++) {
       if (c[i] !== ".claude") continue;
       if (i === c.length - 2 && (c[i + 1] === "settings.json" || c[i + 1] === "settings.local.json")) return "agent-config";
@@ -326,10 +334,18 @@ function writeRefused(lexical, canonical, home) {
     }
     if (home) {
       const h = lower(home).replace(/\/+$/, "");
-      if (STARTUP_FILES.some((s) => lower(p) === `${h}/${s}`)) return "startup";
+      const lp = lower(p);
+      if (STARTUP_FILES.some((s) => lp === `${h}/${s}`)) return "startup";
+      if (lp === `${h}/.gitconfig` || lp.startsWith(`${h}/.config/git/`)) return "agent-config";
     }
   }
   return null;
+}
+
+// The shape a record's spawnCwd must have to grant anything: an absolute path
+// string without control characters.
+export function spawnCwdShape(v) {
+  return typeof v === "string" && v.length > 0 && v.length <= 4096 && isAbsolute(v) && !/[\x00-\x1f\x7f-\x9f]/.test(v);
 }
 
 // Whether a folder may grant anything as an agent's folder: never `/`, the home
@@ -425,6 +441,7 @@ export function linkDenied(stat, workspace, env = process.env) {
   if (!stat || stat.nlink <= 1) return null;
   const same = (p) => { try { const t = statSync(p); return t.dev === stat.dev && t.ino === stat.ino; } catch { return false; } };
   for (const ws of [workspace, ...otherWorkspaces(env)]) if (same(join(ws, ".hadron", "token"))) return "token";
+  if (hadronInodes(workspace).has(`${stat.dev}:${stat.ino}`)) return "hadron";
   let unchecked = false;
   for (const store of credentialPaths(env)) {
     const root = canonicalRealpath(store);
@@ -450,6 +467,44 @@ export function linkDenied(stat, workspace, env = process.env) {
     if (walk(root)) return "credential";
   }
   return unchecked ? "unchecked" : null;
+}
+
+// The device:inode of every file in the workspace's .hadron folder and its
+// direct subfolders (uploads aside — those images are served), cached per
+// folder by its mtime: a hard link elsewhere to an agent record, the config or
+// a log is refused like the file itself. Bounded by HADRON_INODE_MAX per folder.
+const HADRON_INODE_MAX = 5000;
+const hadronInodeCache = new Map(); // dir → { mtimeMs, keys:Set }
+function dirInodes(dir) {
+  let st;
+  try { st = lstatSync(dir); } catch { hadronInodeCache.delete(dir); return null; }
+  if (!st.isDirectory()) return null;
+  const hit = hadronInodeCache.get(dir);
+  if (hit && hit.mtimeMs === st.mtimeMs) return hit;
+  const keys = new Set(), subdirs = [];
+  let names = [];
+  try { names = readdirSync(dir); } catch {}
+  for (const n of names.slice(0, HADRON_INODE_MAX)) {
+    try {
+      const s = lstatSync(join(dir, n));
+      if (s.isFile()) keys.add(`${s.dev}:${s.ino}`);
+      else if (s.isDirectory()) subdirs.push(n);
+    } catch {}
+  }
+  const entry = { mtimeMs: st.mtimeMs, keys, subdirs };
+  hadronInodeCache.set(dir, entry);
+  return entry;
+}
+function hadronInodes(workspace) {
+  const root = join(canonicalRealpath(workspace), ".hadron");
+  const top = dirInodes(root);
+  const all = new Set(top ? top.keys : []);
+  for (const sub of top ? top.subdirs : []) {
+    if (sub === "uploads") continue;
+    const e = dirInodes(join(root, sub));
+    if (e) for (const k of e.keys) all.add(k);
+  }
+  return all;
 }
 
 // The largest file the file routes read into memory.
