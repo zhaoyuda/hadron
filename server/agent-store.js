@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync, readdirSync, unlinkSync, mkdirSync, existsSync, renameSync, statSync, realpathSync, chmodSync } from "fs";
-import { join } from "path";
+import { join, dirname, basename } from "path";
 import { warnOnce } from "./log.js";
 import { isValidId } from "./tmux.js";
 
@@ -14,9 +14,9 @@ export function initWorkspace(workspaceDir) {
   if (!existsSync(AGENTS_DIR)) mkdirSync(AGENTS_DIR, { recursive: true });
 
   const configPath = join(hadronDir, "config.json");
+  removeStaleConfigTemps(configPath);
   if (!existsSync(configPath)) {
-    const name = workspaceDir.split("/").pop() || "workspace";
-    writeConfigFile(configPath, { name });
+    writeConfigFile(configPath, { name: defaultConfigName() });
   }
   // A config.json that does not parse (a hand-edit typo, a 0-byte file left by
   // an older non-atomic write) used to throw here, inside listen's callback —
@@ -24,7 +24,7 @@ export function initWorkspace(workspaceDir) {
   // file exactly as it is for the operator to fix, refuses every config write
   // until then (updateWorkspaceConfig), and says so (warnOnce + `hadron doctor`).
   const r = readWorkspaceConfig({ quiet: true });   // index.js reads it again once server.log is open, and warns
-  return r.config || { name: workspaceDir.split("/").pop() || "workspace" };
+  return r.config || { name: defaultConfigName() };
 }
 
 // ── .hadron/config.json ───────────────────────────────────────────────────
@@ -49,12 +49,31 @@ function writeConfigFile(path, data) {
     throw e;
   }
 }
+// <config>.<pid>.tmp left by a writer killed between write and rename (beside
+// the link's target when config.json is a symlink): removed at boot when that
+// pid is gone; a live process's file is its write in flight.
+function removeStaleConfigTemps(path) {
+  let dest = path;
+  try { dest = realpathSync(path); } catch {}
+  const dir = dirname(dest), base = basename(dest);
+  let names = [];
+  try { names = readdirSync(dir); } catch { return; }
+  for (const f of names) {
+    if (!f.startsWith(`${base}.`) || !f.endsWith(".tmp")) continue;
+    const pid = f.slice(base.length + 1, -4);
+    if (!/^\d{1,10}$/.test(pid) || Number(pid) === process.pid) continue;
+    try { process.kill(Number(pid), 0); continue; } catch (e) { if (e.code !== "ESRCH") continue; }
+    try { unlinkSync(join(dir, f)); } catch {}
+  }
+}
+const defaultConfigName = () => (WORKSPACE_DIR || "").split("/").pop() || "workspace";
 let configProblem = null;   // { error, at } while config.json does not parse
 export function readWorkspaceConfig({ quiet = false } = {}) {
   const path = configPathOf();
   let text;
   try { text = readFileSync(path, "utf-8"); } catch (e) {
-    if (e.code === "ENOENT") { configProblem = null; return { config: {} }; }
+    // Missing: the defaults, and a write creates it with the workspace's name.
+    if (e.code === "ENOENT") { configProblem = null; return { config: { name: defaultConfigName() } }; }
     return noteConfigProblem(`cannot be read (${e.code || "error"})`, quiet);
   }
   try {

@@ -19,11 +19,23 @@
  *     one is open keeps the open tab on its file — live (next poll), and across
  *     a reload whose array changed while the page was closed (ui state
  *     `artValues`). Before, the tab silently showed the next file over.
+ *  4. Two dashboard tabs: a remap one tab broadcasts is not applied twice by
+ *     the other.
+ *  5. Split layout: after an unpin from outside, the removed file's pane goes,
+ *     the other panes stay (the same elements — nothing rebuilt, unsaved edits
+ *     kept) and each pane's × closes its own file.
+ *  6. The "Server unreachable" pill needs 2 failed polls in a row; polls the
+ *     server answers with an HTTP error say "Server error (HTTP 500)" /
+ *     "Server refused the dashboard (HTTP 401)".
+ *  7. A config.json that does not parse: GET /api/workspace says
+ *     configProblem: true, the page loads without a dialog and makes no
+ *     automatic group save, a #config-problem banner says so, a group the user
+ *     creates is refused with an alert; the banner goes once the file parses.
  *
  * Run: node test/e2e/m41-restart-reconnect.js
  */
 import { chromium } from "playwright";
-import { writeFileSync, mkdirSync } from "fs";
+import { writeFileSync, mkdirSync, readFileSync } from "fs";
 import { join } from "path";
 import { bootWorkspace, authHeaders, reporter, waitPaneProvisioned } from "./harness.js";
 
@@ -96,8 +108,9 @@ try {
 
   // ── 1. restart with the tab open ──
   for (const signal of ["SIGTERM", "SIGKILL"]) {
-    const restarting = env.restart({ signal, downMs: 6000 });
-    const shown = await until(() => page.locator("#server-offline").isVisible(), 6000);
+    // The pill needs two failed polls in a row (3-s cadence): down long enough for both.
+    const restarting = env.restart({ signal, downMs: 10000 });
+    const shown = await until(() => page.locator("#server-offline").isVisible(), 10000);
     r.ok(shown, `${signal}: "Server unreachable" pill while the server is down`);
     r.ok(await page.evaluate(() => document.body.classList.contains("server-offline")
       && parseFloat(getComputedStyle(document.getElementById("deck-groups")).opacity) < 1), `${signal}: deck dimmed while down`);
@@ -202,6 +215,117 @@ try {
   r.ok(tabs.every((t) => t === "artifact:2"), `both tabs name b.md's new index (${tabs.join(", ")})`);
   const shown = [await shownIn(page), await shownIn(page2)];
   r.ok(shown.every((t) => t === "doc B"), `both tabs still show b.md (${shown.join(", ")})`);
+  await page2.close();
+
+  // ── 4b. a tab named for a pin this page has not polled yet waits for the poll ──
+  // The sessions poll is held while d.md is pinned and another tab's message
+  // names it: the tab is pending (not dropped, not opened on a wrong index),
+  // and opens on d.md once the held poll answers.
+  writeFileSync(join(env.ws, "out", "d.md"), "# doc D\n\nbody of d\n");
+  const held = [];
+  let holding = true;
+  await page.route("**/api/sessions", (route) => (holding ? held.push(route) : route.continue()));
+  await wait(3500);   // a poll in flight before the route answered
+  await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, {
+    method: "POST", headers: authHeaders(env.token), body: JSON.stringify({ type: "file", value: "out/d.md" }),
+  });
+  const pending = await page.evaluate(() => {
+    const arts = sessions.find((s) => s.id === "alpha").artifacts;
+    const bVal = arts.find((a) => /b\.md$/.test(a.value)).value;
+    const dVal = bVal.replace(/b\.md$/, "d.md");
+    const before = arts.some((a) => a.value === dVal);
+    uiSync.onmessage({ data: { sessionId: "alpha", activeTab: "artifact:3", layoutMode: "tabs", openTabs: ["artifact:2", "artifact:3"], artValues: { 2: bVal, 3: dVal } } });
+    return { before, pending: !!pendingArtTabs.alpha?.values?.has(dVal), open: [...(openTabsPerSession.alpha || [])].includes("artifact:3") };
+  });
+  r.ok(!pending.before && pending.pending && !pending.open, `cross-tab: d.md unknown to this page is pending, no tab opened on index 3 (${JSON.stringify(pending)})`);
+  holding = false;
+  for (const route of held.splice(0)) await route.continue();
+  await page.unroute("**/api/sessions");
+  r.ok(await until(async () => (await shownIn(page)) === "doc D", 8000), `cross-tab: the pending tab opens on d.md after the poll (${await shownIn(page)})`);
+  r.ok(await page.evaluate(() => activeTab === "artifact:3" && openTabsPerSession.alpha.has("artifact:3")), "cross-tab: and names its index");
+  del = await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, {
+    method: "DELETE", headers: authHeaders(env.token), body: JSON.stringify({ value: "out/d.md" }),
+  });
+  r.ok(del.status === 200, "d.md unpinned again");
+  await until(() => page.evaluate(() => (sessions.find((s) => s.id === "alpha")?.artifacts || []).length === 3), 6000);
+
+  // ── 5. split layout: panes follow a remap without being rebuilt ──
+  // [dir, a, b] → pin c → [dir, a, b, c]; a, b, c open as split panes; unpin a
+  // → [dir, b, c]: a's pane goes, b's and c's stay (same elements), and each
+  // pane's × closes its own file.
+  await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, {
+    method: "POST", headers: authHeaders(env.token), body: JSON.stringify({ type: "file", value: "out/c.md" }),
+  });
+  await until(() => page.evaluate(() => (sessions.find((s) => s.id === "alpha")?.artifacts || []).length === 4), 6000);
+  await page.evaluate(() => { for (const i of [1, 2, 3]) switchTab(`artifact:${i}`); cycleLayout(); });
+  const paneDocs = () => page.evaluate(() => [...document.querySelectorAll(".split-pane-wrap")]
+    .map((w) => w.querySelector("h1")?.textContent).filter(Boolean).sort().join("|"));
+  r.ok(await until(async () => (await paneDocs()) === "doc A|doc B|doc C", 6000), `split: a, b and c as panes (${await paneDocs()})`);
+  await page.evaluate(() => {
+    for (const w of document.querySelectorAll(".split-pane-wrap")) if (/doc [BC]/.test(w.querySelector("h1")?.textContent || "")) w.querySelector(".split-pane").__kept = true;
+  });
+  del = await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, {
+    method: "DELETE", headers: authHeaders(env.token), body: JSON.stringify({ value: "out/a.md" }),
+  });
+  r.ok(del.status === 200, "a.md unpinned from outside while split");
+  r.ok(await until(async () => (await paneDocs()) === "doc B|doc C", 8000), `split: the removed file's pane is gone (${await paneDocs()})`);
+  r.ok(await page.evaluate(() => [...document.querySelectorAll(".split-pane")].filter((p) => p.__kept).length === 2), "split: the other panes were not rebuilt");
+  await page.evaluate(() => {
+    const w = [...document.querySelectorAll(".split-pane-wrap")].find((x) => x.querySelector("h1")?.textContent === "doc B");
+    w.querySelector(".split-pane-close").click();
+  });
+  await wait(400);
+  r.ok(await paneDocs() === "doc C", `split: b's × closed b, c stays (${await paneDocs()})`);
+  r.ok(await page.evaluate(() => { const o = openTabsPerSession.alpha; return o.has("artifact:2") && !o.has("artifact:1"); }), "split: the open set names c's index, not b's");
+  await page.evaluate(() => { cycleLayout(); cycleLayout(); });
+
+  // ── 6. the offline pill: one failed poll is no outage; an HTTP error says so ──
+  await page.evaluate(() => {
+    window.__pillSeen = [];
+    const el = document.getElementById("server-offline");
+    new MutationObserver(() => { if (!el.hidden) window.__pillSeen.push(el.textContent); })
+      .observe(el, { attributes: true, childList: true, characterData: true, subtree: true });
+  });
+  let failLeft = 1, failStatus = 500;
+  await page.route("**/api/sessions", (route) => {
+    if (failLeft > 0) { failLeft--; return route.fulfill({ status: failStatus, contentType: "application/json", body: "{}" }); }
+    return route.continue();
+  });
+  await wait(7000);
+  r.ok(await page.evaluate(() => window.__pillSeen.length === 0), `one failed poll raises no pill (${await page.evaluate(() => JSON.stringify(window.__pillSeen))})`);
+  failLeft = 1e9;
+  r.ok(await until(async () => (await page.locator("#server-offline").isVisible()) && (await page.locator("#server-offline").textContent()) === "Server error (HTTP 500)", 9000),
+    `polls answered 500 → "Server error (HTTP 500)" (${await page.locator("#server-offline").textContent()})`);
+  failStatus = 401;
+  r.ok(await until(async () => (await page.locator("#server-offline").textContent()) === "Server refused the dashboard (HTTP 401)", 6000),
+    `polls answered 401 → its own wording (${await page.locator("#server-offline").textContent()})`);
+  failLeft = 0;
+  r.ok(await until(async () => !(await page.locator("#server-offline").isVisible()), 6000), "the pill goes on the next answered poll");
+  await page.unroute("**/api/sessions");
+
+  // ── 7. a broken config.json: no dialog on load or on automatic saves, one quiet banner ──
+  const CONFIG = join(env.ws, ".hadron", "config.json");
+  const cfgText = readFileSync(CONFIG, "utf-8");
+  writeFileSync(CONFIG, "");
+  const dialogs = [], patches = [];
+  page.on("dialog", (d) => { dialogs.push(d.message()); d.dismiss().catch(() => {}); });
+  page.on("request", (q) => { if (q.method() === "PATCH" && /\/api\/workspace$/.test(q.url())) patches.push(q.url()); });
+  const wsInfo = await (await fetch(`${env.baseUrl}/api/workspace`, { headers: authHeaders(env.token) })).json();
+  r.ok(wsInfo.configProblem === true && !("groups" in wsInfo), `GET /api/workspace says configProblem: true (${JSON.stringify(Object.keys(wsInfo))})`);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await until(() => page.evaluate(() => typeof sessions !== "undefined" && sessions.length > 0), 8000);
+  await wait(1500);
+  r.ok(dialogs.length === 0, `no dialog on load (${JSON.stringify(dialogs)})`);
+  r.ok(patches.length === 0, `no automatic group save while the config is broken (${patches.length} PATCH)`);
+  r.ok(await page.locator("#config-problem").isVisible(), "a banner says the workspace config does not parse");
+  await page.evaluate(() => syncGroupList());
+  await wait(800);
+  r.ok(dialogs.length === 0 && patches.length === 0, "an automatic sync stays silent");
+  await page.evaluate(() => createEmptyGroup("Brand New"));
+  await until(() => dialogs.length > 0, 4000);
+  r.ok(dialogs.length === 1 && /^Groups not saved: \.hadron\/config\.json is empty/.test(dialogs[0]), `a group the user creates is refused out loud (${JSON.stringify(dialogs)})`);
+  writeFileSync(CONFIG, cfgText);
+  r.ok(await until(async () => !(await page.locator("#config-problem").isVisible()), 15000), "the banner goes once the file parses again");
 } catch (e) {
   r.fail(`unexpected error: ${e.stack || e.message}`);
 } finally {

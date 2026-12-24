@@ -867,9 +867,20 @@ npm test
 #                            SIGTERM right after it was answered, no temp file left; a runtime checkpoint the 30-s throttle
 #                            still holds is written at SIGTERM (flushRuntimeSaves in cleanupSubprocesses); a 0600 config stays
 #                            0600 and a symlinked config is written through to its target (the link stays); the boot-time warning
-#                            reaches .hadron/server.log; an agent on a custom launcher defined in the broken config is not
-#                            auto-resumed (resumeWaitsForConfig — the fallback would be bare claude, another provider) and the
-#                            log says why; private tmux socket)
+#                            reaches .hadron/server.log; an agent with a checkpoint on a custom launcher defined in the broken
+#                            config is not auto-resumed (the fallback would be bare claude, another provider): the resume is HELD
+#                            — runtime.resumeHeld {generation, at, launcher} on the record, warnOnce `resume-config:<id>` (only
+#                            when decideResume says resume; an agent with nothing to resume gets no hold and no line), a red
+#                            `hadron doctor` row "resume held: its launcher … does not parse" — and retried on the 3-s tick: once
+#                            the file parses the held session resumes by itself, exactly one `--resume <id>` with the launcher's
+#                            own argv, restoreAttempt ready, hold gone; a pane used meanwhile (not a shell, or its screen changed
+#                            from the shot taken at the hold) drops the hold with a log line and never types into it; a fixed file
+#                            without that launcher drops it too; a restart in the same machine boot keeps the hold (the pane is
+#                            still there), a hold from an earlier boot is replaced by that boot's own decision; a healthy boot
+#                            with the custom launcher launches once; no session id in the log; a stale config.json.<pid>.tmp of a
+#                            dead pid is removed at boot (a live pid's is kept); a write onto a removed config recreates it with
+#                            `name` = the workspace basename; GET /api/workspace carries `configProblem: true` (a boolean, the
+#                            reason is on the token-gated doctor payload) while the file does not parse; private tmux socket)
 ```
 
 ### Reliability gate
@@ -1189,8 +1200,10 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            rows, the composer says "Message codex"; a codex agent whose rollout is not there yet says "waiting
 #                            for codex's first turn")
 #   + test/e2e/m41-restart-reconnect.js (restart under an open page on a PRIVATE tmux (bootWorkspace privateTmux + env.restart({signal,
-#                            downMs})): SIGTERM and SIGKILL with 6 s down — "Server unreachable" pill (#server-offline, from the
-#                            /api/sessions poll) and a dimmed deck while down, the quota widget keeps its picture on a network
+#                            downMs})): SIGTERM and SIGKILL with 10 s down — "Server unreachable" pill (#server-offline, from the
+#                            /api/sessions poll, after TWO failed polls in a row: one failed poll raises nothing, while the M30
+#                            Dock badge freezes on the first; a poll answered 5xx reads "Server error (HTTP 500)", 401/403
+#                            "Server refused the dashboard (HTTP 401)") and a dimmed deck while down, the quota widget keeps its picture on a network
 #                            failure, pill gone once it answers, the terminal keeps its content, one live primary + one shell-tab
 #                            WebSocket, keystrokes reach the pane; a collapsed folder group and a toggled folder artifact survive a
 #                            reload and a restart (ui state `artFolders`); tabs named by index (`artifact:<i>`) follow their
@@ -1200,7 +1213,15 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            on one agent: a broadcast carries the value behind each index and the receiver translates it to its
 #                            own array (artTabTranslator), so a remap is never applied twice; the folder toggles merge per key
 #                            across dashboard tabs (noteArtFolderToggle); a remap that keeps the shown file only relabels the tabs
-#                            and restarts the mtime watch — an editor or split pane with unsaved edits is not rebuilt)
+#                            and restarts the mtime watch — an editor or split pane with unsaved edits is not rebuilt; a tab
+#                            another dashboard tab names for a value this page has not polled yet is pending and opens on it when
+#                            the next poll answers (resolvePendingArtTabs), never on the index it was sent with; in split layout
+#                            a remap renames each pane's tab id in place (its × reads it at click time) and removes the pane of an
+#                            unpinned file unless it holds unsaved edits (remapSplitPanes); the add/remove routes' answers go
+#                            through the same remap (adoptArtifacts), an unpinned folder drops its `dirart:` toggle; with a
+#                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
+#                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,
+#                            gone once the file parses), and a group the user creates is refused with one alert naming the file)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

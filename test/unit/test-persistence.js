@@ -9,7 +9,12 @@
  *     file by hand clears both without a restart. Writes leave no temp file.
  *  2. A 0-byte config.json at boot: the server comes up on the built-in
  *     defaults (before: initWorkspace threw inside listen's callback and the
- *     process died) and the file is left as it was.
+ *     process died) and the file is left as it was. An agent on a custom
+ *     launcher with a resumable checkpoint is HELD (runtime.resumeHeld, red
+ *     doctor row, nothing launched), the hold survives a server restart in the
+ *     same boot, and the hand fix resumes it once through its launcher; a pane
+ *     used meanwhile drops the hold instead; an agent with no checkpoint is not
+ *     held; a healthy boot resumes through the launcher exactly once.
  *  3. Every 2xx write is on disk across SIGKILL and SIGTERM: agent fields
  *     (name, task, notes, group, icon, pinned, parked, coreDismissed, artifacts
  *     incl. a dir pin, related), checkpoint, composer draft, workspace landing
@@ -28,6 +33,8 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
+import { randomUUID } from "crypto";
+import { claudeProjectDir } from "../../server/resume.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -58,7 +65,9 @@ for (const d of [HOME, FIX, WS, HD, join(WS, "docs")]) mkdirSync(d, { recursive:
 writeFileSync(join(HOME, ".profile"), `export PATH="${FIX}:$PATH"\n`);
 writeFileSync(join(HOME, ".bashrc"), `export PATH="${FIX}:$PATH"\n`);
 writeFileSync(join(WS, "docs", "a.md"), "# a\n");
-writeFileSync(join(FIX, "claude"), "#!/usr/bin/env bash\nexec -a claude sleep 300\n");
+const ARGV_LOG = join(T, "argv.log");
+// A process NAMED claude that records its argv (a resume is `<launcher argv> --resume <id>`).
+writeFileSync(join(FIX, "claude"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> '${ARGV_LOG}'\nexec -a claude sleep 300\n`);
 chmodSync(join(FIX, "claude"), 0o755);
 
 const SEED = {
@@ -69,11 +78,11 @@ const SEED = {
 writeFileSync(CONFIG, JSON.stringify(SEED, null, 2));
 
 let server = null, TOKEN = "", serverLog = "";
-function boot() {
+function boot(bootId = "persist") {
   const env = {
     ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", HOME, SHELL: "/bin/bash",
     PATH: `${FIX}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(HOME, ".claude"),
-    HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: "persist", INVOCATION_ID: "", XPC_SERVICE_NAME: "",
+    HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: bootId, HADRON_RESUME_READY_POLLS: "5", INVOCATION_ID: "", XPC_SERVICE_NAME: "",
   };
   delete env.TMUX; delete env.TMUX_PANE;
   server = spawn("node", [join(REPO, "server", "index.js"), WS], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -157,35 +166,108 @@ try {
   ok(!doc.configProblem, "fixed by hand → the finding clears without a restart");
   r = await call("PATCH", "/api/workspace", { landing: "chat" });
   ok(r.status === 200 && JSON.parse(readFileSync(CONFIG, "utf-8")).landing === "chat", "writes accepted again");
+  // A config removed while the server runs: the next write creates it with the workspace's name.
+  rmSync(CONFIG);
+  r = await call("PATCH", "/api/workspace", { landing: "terminal" });
+  const recreated = JSON.parse(readFileSync(CONFIG, "utf-8"));
+  ok(r.status === 200 && recreated.name === WS_NAME && recreated.landing === "terminal", `a write onto a missing config.json carries the name (${JSON.stringify(recreated)})`);
+  writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));
   await stop("SIGKILL");
 
   // ── 2. 0-byte config at boot ──────────────────────────────────────────
-  console.log("\n2. a 0-byte config.json does not stop the server");
+  console.log("\n2. a 0-byte config.json does not stop the server; a custom-launcher resume is held, then resumed");
   writeFileSync(CONFIG, "");
-  // An agent on a custom launcher (defined in the config that is now empty):
-  // its pane is created at boot, and auto-resume must not fall back to bare claude.
-  writeFileSync(join(HD, "agents", "pc.json"), JSON.stringify({ id: "pc", name: "pc", group: "Workers", cwd: WS, launchCommand: "cc-x", artifacts: [] }));
+  // Agents on a custom launcher (defined in the config that is now empty), each
+  // with a resumable checkpoint (authoritative id, fresh, transcript on disk):
+  // pc is resumed once the file is fixed, pu's pane is used meanwhile (hold
+  // dropped, nothing typed), pn has no checkpoint (nothing to hold, no warning).
+  const argvLines = () => (existsSync(ARGV_LOG) ? readFileSync(ARGV_LOG, "utf-8").split("\n").filter(Boolean) : []);
+  const seedAgent = (id, withCheckpoint) => {
+    const cwd = join(WS, id); mkdirSync(cwd, { recursive: true });
+    const rec = { id, name: id, group: "Workers", cwd, launchCommand: "cc-x", artifacts: [] };
+    if (withCheckpoint) {
+      const sid = randomUUID();
+      const pdir = join(HOME, ".claude", "projects", claudeProjectDir(cwd));
+      mkdirSync(pdir, { recursive: true });
+      writeFileSync(join(pdir, `${sid}.jsonl`), JSON.stringify({ type: "user", sessionId: sid, cwd, message: { role: "user", content: "hi" } }) + "\n");
+      const now = new Date().toISOString();
+      rec.runtime = { desiredRuntime: "claude", observedRuntime: "claude", sessionId: sid, confidence: "authoritative", lastObservedAt: now, lastPersistedAt: now };
+      rec._sid = sid;
+    }
+    const { _sid, ...disk } = rec;
+    writeFileSync(join(HD, "agents", `${id}.json`), JSON.stringify(disk));
+    return _sid;
+  };
+  const SID_PC = seedAgent("pc", true), SID_PU = seedAgent("pu", true);
+  // Temp files a killed writer left (config.json.<pid>.tmp): a dead pid's is
+  // removed at boot, a live process's is not touched.
+  const deadPid = spawnSync("true").pid;
+  const DEAD_TMP = `${CONFIG}.${deadPid}.tmp`, LIVE_TMP = `${CONFIG}.${process.pid}.tmp`;
+  writeFileSync(DEAD_TMP, "{"); writeFileSync(LIVE_TMP, "{");
+  seedAgent("pn", false);
+  const resumesOf = (sid) => argvLines().filter((l) => l === `--x --resume ${sid}`).length;
+  const waitFor = async (pred, ms) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (pred()) return true; await sleep(250); } return pred(); };
+  const docRow = async (id) => (((await (await call("GET", "/api/doctor")).json()).agents || []).find((a) => a.id === id) || {}).finding;
   serverLog = "";
   boot();
   const up = await waitUp();
   ok(up, `server boots (exit ${server.exitCode ?? "-"}${up ? "" : `; log: ${serverLog.split("\n").filter((l) => /Error|config/.test(l)).slice(0, 2).join(" | ")}`})`);
   if (up) {
     ok(readFileSync(CONFIG, "utf-8") === "", "the 0-byte file is left as it is");
+    ok(!existsSync(DEAD_TMP) && existsSync(LIVE_TMP), "boot removed a dead writer's config.json.<pid>.tmp, kept a live one's");
+    rmSync(LIVE_TMP, { force: true });
     doc = await (await call("GET", "/api/doctor")).json();
     ok(/is empty \(0 bytes\)/.test(doc.configProblem?.error || ""), "doctor payload says it is empty");
     r = await call("PATCH", "/api/workspace", { landing: "terminal" });
     ok(r.status === 409 && readFileSync(CONFIG, "utf-8") === "", "writes refused while it is empty");
     const fileLog = (() => { try { return readFileSync(join(HD, "server.log"), "utf-8"); } catch { return ""; } })();
     ok(/\[config\] \.hadron\/config\.json is empty \(0 bytes\)/.test(fileLog), "the boot-time warning is in .hadron/server.log");
-    let waited = false;
-    for (let i = 0; i < 50 && !waited; i++) { waited = /\[resume\] pc: not resumed — its launcher "cc-x"/.test(serverLog); if (!waited) await sleep(100); }
-    ok(waited, "custom-launcher agent: auto-resume waits for the config (logged)");
-    ok(!/\[resume\] pc: (skip|launch|resum)/i.test(serverLog), "no resume attempt for it");
+    ok(await waitFor(() => /\[resume\] pc: resume held — its launcher "cc-x"/.test(serverLog), 5000), "pc: resume held (logged)");
+    ok(/\[resume\] pu: resume held/.test(serverLog), "pu: resume held (logged)");
+    ok(!/\[resume\] pn: resume held/.test(serverLog), "pn (no checkpoint): no hold, no warning");
+    ok(onDisk("pc").runtime?.resumeHeld?.generation === "boot-persist", "the hold is on the checkpoint (this boot)");
+    const row = await docRow("pc");
+    ok(row?.level === "red" && /^resume held: its launcher "cc-x" is defined in \.hadron\/config\.json/.test(row?.message || ""), `doctor row for pc: red "resume held" (${row?.level}: ${row?.message})`);
+    ok(await waitFor(() => onDisk("pc").runtime?.resumeHeld?.paneHash && onDisk("pu").runtime?.resumeHeld?.paneHash, 15000), "the fresh shell's screen is recorded for both holds");
+    ok(resumesOf(SID_PC) === 0 && resumesOf(SID_PU) === 0, "nothing launched while the config is broken");
+    ok(!serverLog.includes(SID_PC) && !serverLog.includes(SID_PU), "server log never carries a session id");
+
+    // A restart while held (same boot, panes still there): the hold carries on.
+    await stop("SIGKILL");
+    serverLog = "";
+    boot();
+    ok(await waitUp(), "server restarted while held");
+    await sleep(4000);
+    ok(onDisk("pc").runtime?.resumeHeld?.paneHash && resumesOf(SID_PC) === 0, "restart while held: hold kept, nothing launched");
+    ok((await docRow("pc"))?.message?.startsWith("resume held"), "doctor row still says the resume is held");
+    // pu's pane is used meanwhile.
+    tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pu`, "-l", "--", "echo typed-by-hand"]);
+    tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pu`, "Enter"]);
+    ok(await waitFor(() => /\[resume\] pu: resume hold dropped — the pane was used/.test(serverLog), 10000), "pu: the pane was used → hold dropped (logged)");
+
+    writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));   // fixed by hand
+    ok(await waitFor(() => resumesOf(SID_PC) === 1, 15000), "fixed by hand → pc resumed automatically through its launcher (--x --resume <id>)");
+    ok(/\[resume\] pc: \.hadron\/config\.json parses again — resuming the held session/.test(serverLog), "log says the held session is resumed");
+    ok(await waitFor(() => onDisk("pc").runtime?.restoreAttempt?.state === "ready", 15000), `pc: restoreAttempt ready (${onDisk("pc").runtime?.restoreAttempt?.state})`);
+    ok(!onDisk("pc").runtime?.resumeHeld, "the hold is gone from the checkpoint");
+    await sleep(3500);
+    ok(resumesOf(SID_PC) === 1 && resumesOf(SID_PU) === 0, "exactly one launch for pc, none for pu");
+    ok(!((await docRow("pc"))?.message || "").startsWith("resume held"), "doctor row no longer says held");
   }
+  await stop("SIGKILL");
+  // A healthy boot (next machine boot: panes gone) resumes through the custom launcher once.
+  for (const id of ["pc", "pu", "pn"]) { try { tmuxS(["kill-session", "-t", `hadron-${WS_NAME}-${id}`]); } catch {} }
+  rmSync(join(HD, "agents", "pu.json"), { force: true });
+  rmSync(join(HD, "agents", "pn.json"), { force: true });
+  serverLog = "";
+  boot("persist-2");
+  ok(await waitUp(), "healthy boot (new boot id)");
+  ok(await waitFor(() => resumesOf(SID_PC) === 2, 15000), "healthy boot: pc resumed through cc-x");
+  await sleep(3000);
+  ok(resumesOf(SID_PC) === 2 && !/resume held/.test(serverLog), "exactly one launch on the healthy boot, no hold");
   await stop("SIGKILL");
   rmSync(join(HD, "agents", "pc.json"), { force: true });
   try { tmuxS(["kill-session", "-t", `hadron-${WS_NAME}-pc`]); } catch {}
-  writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));
 
   // ── 3. acknowledged writes survive SIGKILL and SIGTERM ────────────────
   for (const signal of ["SIGKILL", "SIGTERM"]) {

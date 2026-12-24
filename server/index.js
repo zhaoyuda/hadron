@@ -882,6 +882,11 @@ function classifyAgentHealth(session, { paneExists, paneCmd, cwdShared, now, reg
   if (!paneExists) return { level: "red", message: "no pane — tmux session missing" };
   const bf = session.backendFollowError;
   if (bf) return { level: "yellow", message: `the pane switched ${bf.from} → ${bf.to} and the agent followed, but its record could not be saved (${bf.error}) — after a restart it reads as ${bf.from} again` };
+  // A resume held for an unreadable config.json (holdResumeForConfig): the
+  // conversation is not running and nothing else would say why.
+  if (rt.resumeHeld && rt.resumeHeld.generation === BOOT.id) {
+    return { level: "red", message: `resume held: its launcher "${safeLauncherName(session.launchCommand) || "?"}" is defined in .hadron/config.json, which does not parse — it resumes by itself once the file parses (if the pane is still at its fresh shell)` };
+  }
   if (isScreenBackend(session.backend)) return classifyCursorHealth(session, now);
   const looksClaude = /^claude/i.test((paneCmd || "").trim());
   if (looksClaude) {
@@ -1175,10 +1180,16 @@ app.get("/api/workspace", (req, res) => {
   const configPath = join(getWorkspaceDir(), ".hadron", "config.json");
   try {
     const config = JSON.parse(readFileSync(configPath, "utf-8"));
+    if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("not an object");
     config.cwd = getWorkspaceDir();
     res.json(withLanding(config));
   } catch {
-    res.json(withLanding({ name: "workspace", cwd: getWorkspaceDir() }));
+    // Missing: the defaults. Does not parse: the defaults plus configProblem
+    // (a boolean — the reason is on the token-gated doctor payload), so the
+    // page skips its automatic saves (each would be refused) and says so once.
+    const body = { name: "workspace", cwd: getWorkspaceDir() };
+    if (workspaceConfigProblem()) body.configProblem = true;
+    res.json(withLanding(body));
   }
 });
 
@@ -4058,13 +4069,96 @@ function registryLookupFor(sessionId, registry = null) {
 // An agent on a custom launcher (cc-kimi …) while .hadron/config.json does
 // not parse: its launcher cannot be resolved, and the fallback (bare claude,
 // the builtin cursor) would resume the conversation under another provider.
-// Auto-resume waits; the pane is left at its shell and the operator is told.
-function resumeWaitsForConfig(sessionId, session) {
+// The resume is HELD instead — only when decideResume says it would fire
+// (nothing to hold otherwise, nothing to warn about): runtime.resumeHeld
+// {generation, at, launcher, paneHash?} is saved on the checkpoint, the pane
+// is left at its fresh shell, warnOnce + a red `hadron doctor` row say so.
+// retryHeldResumes (the 3-s transcript poll) resumes it once the file parses,
+// if the pane still shows the shell it was left at (paneHash: the screen read
+// twice alike after the hold). A pane that was used meanwhile drops the hold
+// (logged) — a launch typed into someone's work is worse than none.
+// A server restart while held (same machine boot, the pane still there) keeps
+// the hold and its pane check; a hold from an earlier boot is dropped — that
+// boot's own resume decision replaces it.
+const resumeHolds = new Map(); // agent id → { lastShot } (the first screen read, until two agree)
+const launcherNeedsConfig = (session) => {
   const name = session.launchCommand;
-  if (!name || Object.hasOwn(BUILTIN_LAUNCHERS, name) || getLaunchers()[name]) return false;
-  if (!workspaceConfigProblem()) return false;
-  warnOnce(`resume-config:${sessionId}`, `[resume] ${sessionId}: not resumed — its launcher "${name}" is defined in .hadron/config.json, which does not parse; fix the file, then resume by hand`);
+  return !!name && !Object.hasOwn(BUILTIN_LAUNCHERS, name) && !getLaunchers()[name];
+};
+const resumeRuntimeName = (session) => (session.backend === "pi" ? "pi" : session.backend === "codex" ? "codex" : isScreenBackend(session.backend) ? "cursor" : "claude");
+const safeLauncherName = (name) => (typeof name === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(name) ? name : null);
+function holdResumeForConfig(sessionId, session) {
+  if (!launcherNeedsConfig(session) || !workspaceConfigProblem()) return false;
+  if (!decideResume(session.runtime, { runtimeName: resumeRuntimeName(session) }).resume) return false;
+  const rt = session.runtime;
+  if (rt.resumeHeld?.generation !== BOOT.id) {
+    rt.resumeHeld = { generation: BOOT.id, at: new Date().toISOString(), launcher: safeLauncherName(session.launchCommand) };
+    saveRuntimeCheckpoint(session, true);
+  }
+  resumeHolds.set(sessionId, {});
+  warnOnce(`resume-config:${sessionId}`, `[resume] ${sessionId}: resume held — its launcher "${safeLauncherName(session.launchCommand) || "?"}" is defined in .hadron/config.json, which does not parse; it resumes by itself once the file parses (if the pane is still at its fresh shell)`);
   return true;
+}
+// A tmux session that already existed at boot (the server restarted, the
+// machine did not): keep this boot's hold, drop an older boot's.
+function carryResumeHold(sessionId, session) {
+  const held = session.runtime?.resumeHeld;
+  if (!held) return;
+  if (held.generation === BOOT.id) { resumeHolds.set(sessionId, {}); return; }
+  delete session.runtime.resumeHeld;
+  saveRuntimeCheckpoint(session, true);
+}
+function dropResumeHold(sessionId, session, why) {
+  resumeHolds.delete(sessionId);
+  if (session?.runtime?.resumeHeld) { delete session.runtime.resumeHeld; saveRuntimeCheckpoint(session, true); }
+  if (why) console.log(`[resume] ${sessionId}: resume hold dropped — ${why}`);
+}
+// The pane's screen, trailing blank rows and spaces trimmed, as a short hash.
+function paneShotHash(tmuxName) {
+  const out = tmuxSafe(["capture-pane", "-t", tmuxName, "-p"]);
+  if (out == null) return null;
+  return createHash("sha1").update(out.replace(/[ \t]+$/gm, "").replace(/\n+$/, "")).digest("hex").slice(0, 16);
+}
+function retryHeldResumes() {
+  if (!resumeHolds.size) return;
+  let problem; // read once per poll, only once a pane passed its check
+  for (const [id, mem] of [...resumeHolds]) {
+    const s = sessions.get(id);
+    const held = s?.runtime?.resumeHeld;
+    if (!s || s.archived || !held || held.generation !== BOOT.id || !monitors.has(id)) { dropResumeHold(id, s, null); continue; }
+    if (launchLocks.has(id) || handoffLocks.has(id)) continue;
+    const tmuxName = tmuxSessionName(id);
+    const cmd = tmuxSafe(["display-message", "-t", tmuxName, "-p", "#{pane_current_command}"]);
+    const shot = paneShotHash(tmuxName);
+    if (cmd == null || shot == null) continue; // tmux did not answer: next poll
+    const atShell = isShellCmd(cmd.trim());
+    if (!held.paneHash) {
+      // Baseline: the fresh shell's screen, read alike on two polls in a row.
+      if (atShell && mem.lastShot === shot) { held.paneHash = shot; saveRuntimeCheckpoint(s, true); }
+      else mem.lastShot = shot;
+      continue;
+    }
+    if (!atShell || shot !== held.paneHash) { dropResumeHold(id, s, "the pane was used while .hadron/config.json did not parse; not resumed — start the conversation in the pane yourself"); continue; }
+    if (problem === undefined) problem = !!workspaceConfigProblem();
+    if (problem) continue;
+    if (launcherNeedsConfig(s)) { dropResumeHold(id, s, `.hadron/config.json parses again but defines no launcher "${safeLauncherName(s.launchCommand) || "?"}"; not resumed`); continue; }
+    dropResumeHold(id, s, null);
+    console.log(`[resume] ${id}: .hadron/config.json parses again — resuming the held session`);
+    resumeAgent(id, s);
+  }
+}
+
+// The checkpointed conversation back in a pane this boot created (or one a
+// resume hold left at its shell): through the agent's own launcher.
+function resumeAgent(sessionId, session) {
+  if (isScreenBackend(session.backend)) return resumeScreenAgent(sessionId, session);
+  // Resume through the agent's own claude-kind launcher (cc-* wrappers carry
+  // the provider config); non-claude/unknown launchers fall back to bare claude.
+  const launcher = getLaunchers()[session.launchCommand];
+  const launchArgv = launcher?.kind === "claude" ? launcher.argv : ["claude"];
+  performResume(session, tmuxSessionName(sessionId), { deliver: (...a) => withPaneLock(sessionId, () => deliverToPane(...a)), save: (s) => saveAgent(s), launchArgv })
+    .then((r) => { if (r.reason) console.log(`[resume] ${sessionId}: skip — ${r.reason}`); })
+    .catch((e) => console.error(`[resume] ${sessionId}: ${e.message}`));
 }
 
 // ensured: the caller already ran ensureTmuxSessionByName and passes its
@@ -4092,15 +4186,8 @@ function startMonitor(sessionId, { ensured = null } = {}) {
   detector.onCmd = (cmd) => tracker.observe(cmd);
 
   console.log(`Monitor started for session: ${sessionId}`);
-  if (created && !resumeWaitsForConfig(sessionId, session)) {
-    // Resume through the agent's own claude-kind launcher (cc-* wrappers carry
-    // the provider config); non-claude/unknown launchers fall back to bare claude.
-    const launcher = getLaunchers()[session.launchCommand];
-    const launchArgv = launcher?.kind === "claude" ? launcher.argv : ["claude"];
-    performResume(session, tmuxSessionName(sessionId), { deliver: (...a) => withPaneLock(sessionId, () => deliverToPane(...a)), save: (s) => saveAgent(s), launchArgv })
-      .then((r) => { if (r.reason) console.log(`[resume] ${sessionId}: skip — ${r.reason}`); })
-      .catch((e) => console.error(`[resume] ${sessionId}: ${e.message}`));
-  }
+  if (!created) { carryResumeHold(sessionId, session); return; }
+  if (!holdResumeForConfig(sessionId, session)) resumeAgent(sessionId, session);
 }
 
 // A cursor agent's launcher argv (its own cursor-kind launcher, else the
@@ -4144,8 +4231,15 @@ function startCursorTracking(sessionId, session, detector, created) {
   runtimeTrackers.set(sessionId, tracker);
   detector.onCmd = (cmd) => tracker.observe(cmd);
   console.log(`Monitor started for session: ${sessionId} (${runtime})`);
-  if (!created) return;
-  if (resumeWaitsForConfig(sessionId, session)) return;
+  if (!created) { carryResumeHold(sessionId, session); return; }
+  if (!holdResumeForConfig(sessionId, session)) resumeScreenAgent(sessionId, session);
+}
+function resumeScreenAgent(sessionId, session) {
+  const pi = session.backend === "pi";
+  const codex = session.backend === "codex";
+  const store = screenStoreFor(session);
+  const runtime = pi ? "pi" : codex ? "codex" : "cursor";
+  const isUp = pi ? piIsUp : codex ? codexIsUp : cursorIsUp;
   const argv = pi ? piLauncherArgv(session) : codex ? codexLauncherArgv(session) : cursorLauncherArgv(session);
   // Grok Build resumes inline like it was launched (launchLine); Pi resumes
   // with the flags it was launched with (--session-id opens the cwd's session).
@@ -4283,7 +4377,7 @@ function transcriptPreviewStatus(session) {
   if (!c) return null;
   return session.transcript ? "ok" : "unreadable";
 }
-const transcriptTimer = setInterval(pollTranscripts, TRANSCRIPT_POLL_MS);
+const transcriptTimer = setInterval(() => { pollTranscripts(); retryHeldResumes(); }, TRANSCRIPT_POLL_MS);
 transcriptTimer.unref();
 
 // ═══ WebSocket server ═══

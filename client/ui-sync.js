@@ -46,8 +46,11 @@ const ART_FOLDERS_MAX = 200;   // toggles kept per agent
 // ui state: the stored toggles are the base and only the keys this tab
 // toggled are written over them, so a tab never undoes another tab's choice.
 const artFoldersTouched = {};
-function noteArtFolderToggle(sid, key) {
+function noteArtFolderTouched(sid, key) {
   (artFoldersTouched[sid] ||= new Set()).add(key);
+}
+function noteArtFolderToggle(sid, key) {
+  noteArtFolderTouched(sid, key);
   saveUIState();
 }
 function savedArtFolders() {
@@ -88,8 +91,12 @@ function savedArtValues() {
     }
     if (Object.keys(m).length) out[s.id] = m;
   }
-  // Agents not listed yet (the first poll has not answered) keep what was restored.
-  for (const [sid, m] of Object.entries(restoredArtValues)) if (!out[sid] && !(sessions || []).some((s) => s.id === sid)) out[sid] = m;
+  // Before the first poll has answered (no agent listed) what was restored is
+  // kept as it was; after it, only agents the dashboard lists are written, so
+  // an archived or deleted agent's entry ages out (like artFolders).
+  if (!Array.isArray(sessions) || sessions.length === 0) {
+    for (const [sid, m] of Object.entries(restoredArtValues)) if (!out[sid]) out[sid] = m;
+  }
   return out;
 }
 
@@ -147,8 +154,13 @@ if (uiSync) {
       const sid = msg.sessionId;
       if (!sid) return;
       const local = artTabTranslator(sid, msg.artValues);
-      if (msg.activeTab) msg.activeTab = local(msg.activeTab) || defaultTab();
-      if (Array.isArray(msg.openTabs)) msg.openTabs = msg.openTabs.map(local).filter(Boolean);
+      delete pendingArtTabs[sid];   // this message is the sender's whole picture: an older pending one is void
+      if (Array.isArray(msg.openTabs)) msg.openTabs = msg.openTabs.map((t) => local(t)).filter(Boolean);
+      if (msg.activeTab) {
+        const a = local(msg.activeTab, true);
+        msg.activeTab = a || defaultTab();
+        if (!a && pendingArtTabs[sid]) pendingArtTabs[sid].fallback = msg.activeTab;
+      }
       // Update the shared per-agent view model regardless of what this tab shows.
       if (msg.activeTab) perSessionTab[sid] = msg.activeTab;
       if (msg.layoutMode) perSessionLayout[sid] = msg.layoutMode;
@@ -177,21 +189,52 @@ if (uiSync) {
 }
 
 // artifact:<i> as another dashboard tab named it → the index of the same
-// value in THIS tab's array. A value it does not hold: past its end it is a
-// pin this tab has not polled yet (pins append) and keeps its index, inside
-// it the artifact is gone and the tab is dropped. A tab sent without a value
-// keeps its index.
+// value in THIS tab's array. A value this tab does not hold yet is PENDING:
+// the sender may be ahead of this tab's last poll (a pin, or an unpin that
+// moved it), so the tab is left out now and opened by value when the next
+// poll answers (resolvePendingArtTabs) — still absent then, it is dropped.
+// Its index is never trusted: inside the array it names another artifact.
+// A tab sent without a value keeps its index.
+let pendingArtTabs = {};   // { sid: { values: Set, active: value|null, fallback } }
 function artTabTranslator(sid, values) {
   const arts = (Array.isArray(sessions) ? sessions : []).find((s) => s.id === sid)?.artifacts || [];
   const v = values && typeof values === "object" ? values : {};
-  return (t) => {
+  return (t, isActive = false) => {
     if (typeof t !== "string" || !t.startsWith("artifact:")) return t;
     const val = v[t.slice(9)];
     if (typeof val !== "string") return t;
     const j = arts.findIndex((a) => a && a.value === val);
     if (j >= 0) return `artifact:${j}`;
-    return parseInt(t.slice(9)) >= arts.length ? t : null;
+    const p = (pendingArtTabs[sid] ||= { values: new Set(), active: null, fallback: null });
+    p.values.add(val);
+    if (isActive) p.active = val;
+    return null;
   };
+}
+
+// The poll answered: a pending tab whose value this agent now holds opens on
+// it; the shown tab moves to it only if nothing moved it off the fallback
+// meanwhile. Pending entries live for this one poll.
+function resolvePendingArtTabs() {
+  const pend = pendingArtTabs;
+  pendingArtTabs = {};
+  let changed = false;
+  for (const [sid, p] of Object.entries(pend)) {
+    const arts = (sessions || []).find((s) => s.id === sid)?.artifacts || [];
+    const at = (val) => arts.findIndex((a) => a && a.value === val);
+    for (const val of p.values) {
+      const j = at(val);
+      if (j < 0) continue;
+      (openTabsPerSession[sid] ||= new Set()).add(`artifact:${j}`);
+      changed = true;
+    }
+    if (p.active != null && at(p.active) >= 0 && perSessionTab[sid] === p.fallback) {
+      const tab = `artifact:${at(p.active)}`;
+      perSessionTab[sid] = tab;
+      if (sid === activeSessionId && activeTab === p.fallback) activeTab = tab;
+    }
+  }
+  return changed;
 }
 
 function restoreUIState() {

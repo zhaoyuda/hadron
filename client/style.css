@@ -2814,6 +2814,14 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 }
 #server-offline[hidden] { display: none; }
 body.server-offline #deck-groups { opacity: .55; }
+#config-problem {
+  display: flex; align-items: center;
+  margin-left: 10px; padding: 1px 8px;
+  font-size: 11px; color: #d29922;
+  border: 1px solid #d29922; border-radius: 5px;
+  user-select: none; background: var(--bg); white-space: nowrap; cursor: help;
+}
+#config-problem[hidden] { display: none; }
 #tmux-health.th-down { color: #f85149; border-color: #f85149; }
 #needs-me:hover { color: var(--text); border-color: var(--text3); }
 #needs-me.nm-filtered { border-color: var(--blue); color: var(--blue); }

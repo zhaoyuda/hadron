@@ -172,8 +172,11 @@ async function showArtifactInContainer(container, session, tabId) {
   artifactCache.set(key, { el: artEl, mtime: null, hasIframe: false, htmlFile: false, missing: false, missingMtime: null });
 
   renderArtifactView(artEl, art, (mtime, hasIframe, htmlFile = false, missingMtime = null) => {
+    // The key as of now: a remap while the render was in flight renamed the
+    // entry and the element's data-cache-key (remapArtifactTabs).
+    const key = artEl.dataset.cacheKey;
     const entry = artifactCache.get(key);
-    if (!entry) return;
+    if (!entry || entry.el !== artEl) return;
     entry.mtime = mtime; entry.hasIframe = hasIframe; entry.htmlFile = htmlFile;
     // A file pane that rendered with no mtime rendered an error/404 — the file
     // was not there yet (an agent adds the artifact before writing it). The
@@ -294,12 +297,15 @@ function startArtifactMtimePolling() {
   // Tab mode: the active file-based artifact (md/csv/static notebooks silently
   // auto-reload; HTML and live marimo/jupyter iframes get an update pill — see
   // the tick below). url artifacts have no file to watch.
-  let tabTarget = null;
-  if (isViewerTab(activeTab)) {
-    const art = artFromTabId(session, activeTab);
-    const key = `${session.id}:${activeTab}`;
-    if (art?.type === "file") tabTarget = { art, key };
-  }
+  // Resolved again on every tick (tabNow): a remap renames the active tab and
+  // its cache entry together, so a target captured here would go stale.
+  const tabNow = () => {
+    if (activeSessionId !== session.id || !isViewerTab(activeTab)) return null;
+    const s = sessions.find((x) => x.id === session.id);
+    const art = s && artFromTabId(s, activeTab);
+    return art?.type === "file" ? { art, key: `${session.id}:${activeTab}` } : null;
+  };
+  const tabWatched = !!tabNow();
 
   // Split mode: HTML panes render outside the artifact cache, so watch them
   // directly. Their iframe was just created from the current file — HEAD now to
@@ -317,9 +323,10 @@ function startArtifactMtimePolling() {
       .catch(() => {});
   }
 
-  if (!tabTarget && htmlPaneWatches.length === 0) return;
+  if (!tabWatched && htmlPaneWatches.length === 0) return;
 
   artifactMtimePoller = setInterval(async () => {
+    const tabTarget = tabNow();
     if (tabTarget) {
       try {
         const r = await fetch(`/api/file?path=${encodeURIComponent(tabTarget.art.value)}`, { method: "HEAD" });
@@ -1127,7 +1134,52 @@ function remapArtifactTabs(sid, oldValueAt, newArts) {
     }
   }
   for (const [k, e] of moves) artifactCache.set(k, e);
+  if (sid === activeSessionId) remapSplitPanes(mapTab);
   return activeGone ? "active-gone" : true;
+}
+
+// A write route answered with the agent's new array: adopt it the way a poll
+// does (followArtifactChanges) — every tab named by index follows its value.
+function adoptArtifacts(s, arts) {
+  const old = s.artifacts || [];
+  s.artifacts = arts;
+  const moved = remapArtifactTabs(s.id, (i) => old[i]?.value, arts);
+  if (forgetRemovedDirArts(s.id, old, arts) || moved) saveUIState();
+}
+
+// A folder artifact that is gone takes its expand toggle (`dirart:<value>`)
+// and listing cache with it: pinned again later, it starts from the default.
+function forgetRemovedDirArts(sid, oldArts, newArts) {
+  const still = new Set((newArts || []).filter((a) => a && a.type === "dir").map((a) => a.value));
+  let forgot = false;
+  for (const a of oldArts || []) {
+    if (!a || a.type !== "dir" || still.has(a.value)) continue;
+    dirArtCache.delete(`${sid}|${a.value}`);
+    // Noted as touched even when this page held no override: the stored ui
+    // state may hold one from another tab, and only touched keys are written over it.
+    collapsedArtFolders[sid]?.delete(`dirart:${a.value}`);
+    noteArtFolderTouched(sid, `dirart:${a.value}`);
+    forgot = true;
+  }
+  return forgot;
+}
+
+// Split layout: the panes on screen follow the remap in place — nothing is
+// rebuilt (a rebuilt pane refetches its file and would drop unsaved edits).
+// A pane's tab id is renamed (its × reads it at click time); the pane of a
+// removed artifact goes, unless it holds unsaved edits — then it stays with no
+// tab behind it until its × removes it.
+function remapSplitPanes(mapTab) {
+  for (const wrap of document.querySelectorAll(".split-pane-wrap[data-tab-id]")) {
+    const t = wrap.dataset.tabId;
+    if (!t.startsWith("artifact:")) continue;
+    const to = mapTab(t);
+    if (to) { wrap.dataset.tabId = to; continue; }
+    if (wrap.querySelector('.text-edit-area[data-dirty="1"], .csv-edit-area')) { wrap.dataset.tabId = ""; continue; }
+    const handle = wrap.previousElementSibling;
+    if (handle && handle.classList.contains("split-handle")) handle.remove();
+    wrap.remove();
+  }
 }
 
 // Atomic server-side: DELETE { index, value } under the same per-agent lock as
@@ -1158,45 +1210,15 @@ async function removeArtifact(idx) {
   const j = await res.json();
 
   // ── local cleanup: tabs, splits, cache, mtime watches ──
-  if (removed.type === "dir") {
-    // Forget the group's toggle + listing cache: a future re-add of the same
-    // folder must start from the default (collapsed), not the old override.
-    collapsedArtFolders[sessionId]?.delete(`dirart:${value}`);
-    dirArtCache.delete(`${sessionId}|${value}`);
-  }
+  // A removed folder's toggle + listing cache go in adoptArtifacts
+  // (forgetRemovedDirArts): a future re-add starts from the default.
   const tabId = `artifact:${idx}`;
   // Stop marimo/jupyter for the removed artifact while the OLD array can still
   // resolve its index, then adopt the server's array as authoritative.
   stopArtifactServer(s, tabId);
-  s.artifacts = j.artifacts || [];
-  const open = openTabsPerSession[sessionId];
-  if (open) {
-    const newOpen = new Set();
-    open.forEach((t) => {
-      if (t.startsWith("artifact:")) {
-        const ti = parseInt(t.split(":")[1]);
-        if (ti < idx) newOpen.add(t);
-        else if (ti > idx) newOpen.add(`artifact:${ti - 1}`);
-      } else { newOpen.add(t); }
-    });
-    openTabsPerSession[sessionId] = newOpen;
-  }
-  // Artifact cache keys embed the index — entries at/after the removed slot would
-  // show the wrong artifact after the splice; drop them (they re-render lazily).
-  for (const [key, entry] of [...artifactCache]) {
-    const m = key.match(/^(.+):artifact:(\d+)$/);
-    if (!m || m[1] !== sessionId) continue;
-    if (parseInt(m[2]) >= idx) {
-      if (entry.el?._mtimePoller) clearInterval(entry.el._mtimePoller);
-      if (entry.el?.parentNode) entry.el.parentNode.removeChild(entry.el);
-      artifactCache.delete(key);
-    }
-  }
-  if (sessionId === activeSessionId && typeof activeTab === "string" && activeTab.startsWith("artifact:")) {
-    const ti = parseInt(activeTab.split(":")[1]);
-    if (ti === idx) activeTab = "terminal";
-    else if (ti > idx) activeTab = `artifact:${ti - 1}`;
-  }
+  // The server's array is authoritative and may differ from "old minus idx"
+  // (a concurrent append): tabs, splits and cache follow it by value.
+  adoptArtifacts(s, j.artifacts || []);
   render(); // rebuilds header/splits and restarts mtime polling for the new layout
   saveUIState();
 }
@@ -1894,7 +1916,7 @@ async function addArtifact(type, value, label, canonValue) {
     return { ok: false, error: msg };
   }
   const updated = await res.json();
-  s.artifacts = updated.artifacts || [];
+  adoptArtifacts(s, updated.artifacts || []);
   render();
   // Dir artifacts have no tab — the sidebar group is the result.
   if (type !== "dir" && sessionId === activeSessionId) {
