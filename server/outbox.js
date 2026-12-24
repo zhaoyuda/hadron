@@ -149,6 +149,149 @@ export const switchable = (s) => IDLE_STATES.has(s.state) || (s.state === "block
 export const switchBlock = (s) => s.state === "blocked" && switchable(s);
 export const heldBehind = (s, entry, earlier, isStale) => earlier.some((o) => o.state === "queued" && !isStale(o) && !(entry?.idleOnly && !o.idleOnly && switchBlock(s)));
 export const entryReady = (s, verdictSeen, e) => (e?.idleOnly ? Boolean(verdictSeen) && switchable(s) : dispatchable(s, verdictSeen));
+// A claude agent blocked on its subscription's usage window (state-detector.js
+// usageWindow: "You've hit your session limit · …", "You've hit your 5-hour
+// limit · …", "Goal paused · usage limit reached · send a message after it
+// resets …") at its empty prompt waits for the window to reset. Hadron learns
+// the reset time from claude's statusline receipt (server/quota.js): the window
+// the head names (session / 5-hour → five_hour), or for a head that names none
+// the latest reset of the windows used up — `atLimit`, claude's own percentage
+// ≥ 100 (a rounded 100 is not). A used-up window whose reset is still to come
+// and falls after the block began describes this block whenever the receipt
+// was written (the sink rewrites an unchanged picture only every 5 min, and
+// usageSince is the restart time after a Hadron restart during the block); no
+// such window = reset time unknown: the queue stays as it is. Credits, spend caps, shared budgets, a model's own limit, a 429 / rate
+// limit and the retry banners claude retries itself are "Usage limit" too, but
+// the receipt does not describe them: never armed (usageArmed below, decided by
+// the caller).
+export const usageLimitBlock = (s) => !s.backend && s.state === "blocked" && s.blockReason === "Usage limit" && !s.dialog;
+export function quotaResetAt(quota, now = Date.now(), { window = "any", since = null } = {}) {
+  let best = null;
+  for (const w of quota?.windows || []) {
+    if (window !== "any" && w?.key !== window) continue;
+    if (w?.atLimit !== true || typeof w.resetsAt !== "number") continue;
+    const ms = w.resetsAt * 1000;
+    if (ms > now && (since === null || ms > since) && (best === null || ms > best)) best = ms;
+  }
+  // Another window of the receipt used up too and resetting later (the weekly one
+  // under a session head): a paste at the named window's reset would meet that
+  // limit and the message would be used up — wait for the later reset.
+  if (window !== "any" && best !== null) {
+    const later = quotaResetAt(quota, now, { since });
+    if (later > best) best = later;
+  }
+  return best;
+}
+// The first attempt goes USAGE_GRACE_MS after the reset (a server-side reset
+// that lags, a fast local clock). An attempt whose paste landed is the last for
+// that reset: claude back on the limit after it means the message met the limit
+// again, and the next queued message is NOT sent (gaveUp). An attempt that
+// failed before anything was pasted counts too (the budget is per reset, not per
+// paste) and leaves the entry queued: the SAME entry is tried once more
+// USAGE_RETRY_MS later, and only while it is still first in the queue.
+const envMs = (name, dflt) => { const n = Number(process.env[name]); return Number.isFinite(n) && n >= 0 ? n : dflt; };
+export const USAGE_GRACE_MS = envMs("HADRON_USAGE_GRACE_MS", 90 * 1000);
+export const USAGE_RETRY_MS = envMs("HADRON_USAGE_RETRY_MS", 15 * 60 * 1000);
+export const USAGE_ATTEMPTS = 2;
+// A delivery held this long past its due time is said: wire holdReason, a
+// warnOnce and a `hadron doctor` note.
+export const USAGE_HOLD_WARN_MS = envMs("HADRON_USAGE_HOLD_WARN_MS", 5 * 60 * 1000);
+// Runtime-only, on the session:
+//   usageSince    when Hadron first read this usage-limit block (ms)
+//   usageArmed    this block is one the receipt describes (window head on screen,
+//                 the builtin claude launcher) — set by the dispatcher each tick
+//   usageResetAt  the reset Hadron waits for (ms)
+//   usageTry      { for: reset, n: attempts made, at: ms of the last, entry: its
+//                 entry id, landed: its paste landed } — a LATER reset starts again
+//   usageHold     { reason, since } — the last attempt the screen held
+// A turn that ends normally (idle/done) forgets all of it: the limit is behind it.
+export function trackUsageLimit(s, quota, now = Date.now(), { armed = false } = {}) {
+  if (IDLE_STATES.has(s.state)) { clearUsage(s); return; }
+  if (!usageLimitBlock(s)) return; // a turn in flight (the attempt's own) keeps what is known
+  if (!s.usageSince) s.usageSince = now;
+  // Not armed (another head on screen, a wrapper launcher): nothing is sent and
+  // the wire says the reset is unknown. A reset already learned is kept for the
+  // rest of this block — the receipt drops a window once its reset has passed,
+  // so a passing reading (a screen redrawn, a login prompt) must not forget it.
+  s.usageArmed = Boolean(armed);
+  if (!armed) { delete s.usageHold; return; }
+  const r = quotaResetAt(quota, now, { window: s.usageWindow === "five_hour" ? "five_hour" : "any", since: s.usageSince });
+  if (r && r > (s.usageResetAt || 0)) {
+    s.usageResetAt = r;
+    if (s.usageTry && s.usageTry.for < r) delete s.usageTry;
+  }
+}
+export function clearUsage(s) {
+  for (const k of ["usageSince", "usageArmed", "usageResetAt", "usageTry", "usageHold"]) delete s[k];
+}
+// The first ordinary queued entry the dispatcher would send — the one a timed
+// send would carry. `conv` = the pane's current conversation id: an entry
+// written for another conversation is `stale`, skipped like the dispatcher does.
+const usageHead = (s, conv = null) => (Array.isArray(s.outbox) ? s.outbox : []).find((e) => e.state === "queued" && !e.idleOnly && !entryStale(e, conv));
+const tryFor = (s) => (s.usageTry && s.usageTry.for === s.usageResetAt ? s.usageTry : null);
+// Why no further attempt is made for this reset, or null.
+export function usageStopReason(s, headId, conv = null) {
+  if (headId === undefined) headId = usageHead(s, conv)?.id;
+  const t = tryFor(s);
+  if (!t) return null;
+  if (t.landed) return "the message sent after the reset met the limit again — nothing more is sent for this reset";
+  if (t.n >= USAGE_ATTEMPTS) return "both attempts failed before anything was pasted";
+  if (headId !== t.entry) return "the message the first attempt was for is no longer first in the queue";
+  return null;
+}
+// When the next attempt is due (ms), or null: nothing known, or no attempt left.
+export function usageDueAt(s, headId, conv = null) {
+  if (!s.usageArmed || !s.usageResetAt) return null;
+  const t = tryFor(s);
+  if (!t) return s.usageResetAt + USAGE_GRACE_MS;
+  return usageStopReason(s, headId, conv) ? null : t.at + USAGE_RETRY_MS;
+}
+// Ready for `entryId` (the entry the dispatcher would send) now.
+export const usageReady = (s, now = Date.now(), entryId) => {
+  if (!usageLimitBlock(s)) return false;
+  const due = usageDueAt(s, entryId);
+  return due !== null && now >= due;
+};
+// An attempt made: `landed` = the paste went in (handed, or pasted with Enter
+// unconfirmed); false = it failed before anything was pasted.
+export function markUsageTry(s, entryId, landed, now = Date.now()) {
+  const n = tryFor(s)?.n || 0;
+  s.usageTry = { for: s.usageResetAt, n: n + 1, at: now, entry: entryId, landed: Boolean(landed) };
+  delete s.usageHold;
+}
+// The wire's picture (token-bearing list only): the reset waited for (null =
+// not known) and when the attempt goes, `retry` for the second attempt,
+// `gaveUp` + `stopReason` once no attempt is left, and why a due attempt is
+// still held once that has lasted.
+export function usageWire(s, now = Date.now(), conv = null) {
+  if (!usageLimitBlock(s)) return undefined;
+  if (!s.usageArmed || !s.usageResetAt) return { resetsAt: null };
+  const due = usageDueAt(s, undefined, conv);
+  if (due === null) return { resetsAt: new Date(s.usageResetAt).toISOString(), sendAt: null, gaveUp: true, stopReason: usageStopReason(s, undefined, conv) };
+  const w = { resetsAt: new Date(s.usageResetAt).toISOString(), sendAt: new Date(due).toISOString() };
+  if (tryFor(s)) w.retry = true;
+  if (s.usageHold && now - due > USAGE_HOLD_WARN_MS) w.holdReason = s.usageHold.reason;
+  return w;
+}
+
+// The head ordinary entry (`headId`) is due at the reset, but the dispatcher's
+// next is a queued switch (/model, /effort — idle-only, judged first during the
+// block): nothing is sent while it waits for claude's empty prompt. Said like a
+// held paste — usageHold (`switch` marks it as this rule's) → wire holdReason
+// once it lasts, and the doctor note. Returns the due time while held, else null
+// (a hold this rule set is cleared; one the paste itself set is left alone).
+export function usageSwitchHold(s, next, headId, now = Date.now()) {
+  const due = next?.idleOnly && headId && usageLimitBlock(s) ? usageDueAt(s, headId) : null;
+  if (due !== null && now >= due) {
+    const label = String(next.text || "").split("\n")[0].trim().slice(0, 40);
+    const reason = `the queued switch "${label}" goes first and waits for claude's empty prompt — remove it (×) to let the message go`;
+    if (s.usageHold?.reason !== reason) s.usageHold = { reason, since: now, switch: next.id };
+    return due;
+  }
+  if (s.usageHold?.switch) delete s.usageHold;
+  return null;
+}
+
 // A paste handed this recently may have started a turn the detector has not
 // read yet: an idleOnly entry waits it out.
 export const IDLE_SETTLE_MS = 3000;

@@ -52,6 +52,9 @@ export function pickClaudeRateLimits(payload) {
     const used = pct(w.used_percentage);
     if (used === null) continue;
     out[key] = { used_percentage: used, resets_at: epochSeconds(w.resets_at) };
+    // The percentage is rounded for the widget; whether the window is really
+    // used up is decided on claude's own number (99.5 rounds to 100 and is not).
+    if (w.used_percentage >= 100) out[key].at_limit = true;
   }
   return Object.keys(out).length ? out : null;
 }
@@ -85,8 +88,8 @@ export function readClaudeQuota({ configDir = CLAUDE_CONFIG_DIR, now = Date.now(
   const rl = rec && rec.rate_limits;
   if (!rl || typeof rl !== "object") return null;
   const windows = liveWindows([
-    { key: "five_hour", label: "5h", usedPct: pct(rl.five_hour?.used_percentage), resetsAt: epochSeconds(rl.five_hour?.resets_at) },
-    { key: "seven_day", label: "7d", usedPct: pct(rl.seven_day?.used_percentage), resetsAt: epochSeconds(rl.seven_day?.resets_at) },
+    { key: "five_hour", label: "5h", usedPct: pct(rl.five_hour?.used_percentage), resetsAt: epochSeconds(rl.five_hour?.resets_at), ...(rl.five_hour?.at_limit === true ? { atLimit: true } : {}) },
+    { key: "seven_day", label: "7d", usedPct: pct(rl.seven_day?.used_percentage), resetsAt: epochSeconds(rl.seven_day?.resets_at), ...(rl.seven_day?.at_limit === true ? { atLimit: true } : {}) },
   ], Math.floor(now / 1000));
   if (!windows.length) return null;
   return { at: typeof rec.at === "string" && Number.isFinite(Date.parse(rec.at)) ? rec.at : null, windows, source: "statusline" };

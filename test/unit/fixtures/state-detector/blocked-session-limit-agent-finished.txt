@@ -1,0 +1,14 @@
+❯ tidy the export module
+
+● Reading the module first.
+
+● You've hit your session limit · resets 4:50pm (UTC)
+
+⏺ Agent "Scan the vendor list" finished · 3m 10s
+  ⎿  1 background shell
+
+─────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5  |  ctx [██████░░░░] 61% (200k)  |  $1.8498  |  5h [██████████] 100% (0h12m)
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents

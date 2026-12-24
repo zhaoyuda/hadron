@@ -1,0 +1,7 @@
+● Working through the migration now.
+∴ Goal paused · usage limit reached · send a message after it resets to continue automatic retries
+─────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5  |  ctx [██████░░░░] 61% (200k)  |  $1.8498  |  5h [██████████] 100% (0h12m)
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents
