@@ -203,13 +203,15 @@ export function conversationIdFor(sessionId) {
 const EFFORT_RE = /^(low|medium|high|xhigh|max|auto)$/;
 const SET_MODEL_HEADS = ["Set model to", "Kept model as"];
 const SAVED_TAIL = "and saved as your default for new sessions";
-// "Set model to X[ and saved as your default …]" on trimmed text → [text, X] or null.
+// "Set model to X[ and saved as your default …]" on trimmed text → [text, X] or null
+// (X on one line).
 function setModel(text) {
   const head = SET_MODEL_HEADS.find((h) => text.startsWith(h));
   if (!head || !/^\s/.test(text.slice(head.length))) return null;
   let label = text.slice(head.length).trim();
   if (label.endsWith(SAVED_TAIL) && /\s$/.test(label.slice(0, -SAVED_TAIL.length))) label = label.slice(0, -SAVED_TAIL.length).trimEnd();
-  return label ? [text, label] : null;
+  // claude prints the label on one line: a line break in it is other output.
+  return label && !/[\r\n\u2028\u2029]/.test(label) ? [text, label] : null;
 }
 const SET_EFFORT_RE = /^(?:Set effort level to|Kept effort level as)\s+([A-Za-z]+)/;
 function noteSetting(conv, raw) {

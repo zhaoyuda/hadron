@@ -148,7 +148,7 @@ function bootServer() {
   const env = {
     ...process.env, PORT: String(PORT), HOME, SHELL: "/bin/bash", PATH: `${FIX}:${process.env.PATH}`,
     HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: "outbox-boot", HADRON_OUTBOX_HANDED_TTL_MS: String(TTL_MS),
-    INVOCATION_ID: "", XPC_SERVICE_NAME: "",
+    HADRON_STALE_SETTLE_POLLS: "8", INVOCATION_ID: "", XPC_SERVICE_NAME: "",
   };
   delete env.TMUX; delete env.TMUX_PANE;
   server = spawn("node", [join(REPO, "server", "index.js"), WS], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -433,6 +433,29 @@ async function main() {
   tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);
   await until(async () => (await listed(id))?.state === "idle", 8000);
   ok(!typed().slice(before).some((l) => /DIALOG/.test(l)), "no stray keys");
+
+  console.log("\n2g. a done read from a frozen spinner (stale settle, HADRON_STALE_SETTLE_POLLS=8): the turn may still run");
+  tmuxS(["send-keys", "-t", paneOf(id), "STALE", "Enter"]);
+  ok(await until(async () => (await listed(id))?.state === "done", 30000), "the frozen thinking row settles to done");
+  const idss = rid();
+  a = await msg(id, { text: "/model afterstale", requestId: idss, when: "idle" });
+  ok(a.status === 202 && a.json.entry?.state === "queued", `an idleOnly entry is held after a stale settle (${a.status} ${a.json?.entry?.state})`);
+  await sleep(1500);
+  ok(!typed().includes("/model afterstale"), "…nothing typed");
+  const hs2 = await api("POST", `/api/sessions/${id}/handoff`, { to: "cursor" });
+  ok(hs2.status === 409 && /middle of a turn/.test(hs2.json?.error || ""), `a handoff is refused with 409 (${hs2.status})`);
+  await sleep(1500);
+  ok(!typed().includes("/model afterstale") && (await outbox(id)).find((e) => e.id === idss)?.state === "queued", "…the refused handoff ends nothing: the entry is still held");
+  const beforeEsc = typed().length;
+  it = await api("POST", `/api/sessions/${id}/interrupt`);
+  ok(it.status === 200 && it.json.ok === true, `■ is offered after a stale settle: /interrupt → 200 (${it.status} ${it.json?.error || ""})`);
+  tmuxS(["send-keys", "-t", paneOf(id), "Enter"]);
+  ok(await until(() => typed().slice(beforeEsc).some((l) => l.includes("\x1b")), 3000), "…the pane got the Escape");
+  tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);
+  ok(await until(() => typed().includes("/model afterstale"), 15000), "…the held entry goes once claude is at a clean prompt");
+  ok(await until(async () => ["idle", "done"].includes((await listed(id))?.state), 10000), "back at the prompt");
+  it = await api("POST", `/api/sessions/${id}/interrupt`);
+  ok(it.status === 409, `at a clean prompt → 409 nothing to stop (${it.status})`);
 
   console.log("\n3. `when: now` does not wait for the dialog");
   await setState(id, "blocked");

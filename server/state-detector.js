@@ -771,9 +771,10 @@ export function detectState(rawLines, opts = {}) {
   const footer = [];
   for (let i = chromeFrom; i < end; i++) footer.push(rawLines[i]);
   for (const i of live.banners) {
-    const sm = rawLines[i].match(SHELL_RUNNING_RE);
+    const row = rawLines[i].trimEnd(); // the row as liveRowsAboveBox read it (a CR, trailing blanks)
+    const sm = row.match(SHELL_RUNNING_RE);
     if (sm) shellSub = { type: "shell", count: parseInt(sm[1]) };
-    const am = rawLines[i].match(LOCAL_AGENT_RE);
+    const am = row.match(LOCAL_AGENT_RE);
     if (am) return { state: "working", substatus: { type: "agents", count: parseInt(am[1]) } };
   }
   for (let k = 0; k < footer.length; k++) {
@@ -824,11 +825,14 @@ export function detectState(rawLines, opts = {}) {
   return { state: "inconclusive", substatus: null };
 }
 
-// The stale working verdict read from `above`, or null: Propagating… /
-// Compacting…, then a thinking row with a duration, then a bare one, then any
-// "<spinner> <description>… (" row.
+// The stale working verdict read from `above`, or null: the LOWEST row that is
+// a Propagating… / Compacting… row, a thinking row with a duration, a bare one,
+// or any "<spinner> <description>… (" row — an older spinner left above a live
+// one is transcript, and the live one is the evidence whose movement nextState
+// watches.
 function staleIndicator(above, hasPrompt) {
-  for (const line of above) {
+  for (let i = above.length - 1; i >= 0; i--) {
+    const line = above[i];
     const pm = line.match(PROPAGATING_RE);
     if (pm) {
       const info = pm[1];
@@ -846,16 +850,9 @@ function staleIndicator(above, hasPrompt) {
         substatus: { type: "compacting", duration: durM?.[1]?.trim() || null },
       };
     }
-  }
-  for (const line of above) {
     const m = thinkingRow(line);
     if (m) return { state: "working", promptVisible: hasPrompt, stale: true, evidence: line, substatus: { type: "thinking", duration: m.duration, tokens: m.tokens } };
-  }
-  for (const line of above) {
-    if (thinkingBare(line)) return { state: "working", promptVisible: hasPrompt, stale: true, evidence: line, substatus: { type: "thinking" } };
-  }
-  for (const line of above) {
-    if (thinkingAny(line)) return { state: "working", promptVisible: hasPrompt, stale: true, evidence: line, substatus: { type: "thinking" } };
+    if (thinkingBare(line) || thinkingAny(line)) return { state: "working", promptVisible: hasPrompt, stale: true, evidence: line, substatus: { type: "thinking" } };
   }
   return null;
 }
@@ -870,10 +867,13 @@ function isRuleRow(trimmed) {
   return n >= 6 && RULE_CH(trimmed[0]) && RULE_CH(trimmed[1]) && RULE_CH(trimmed[n - 1]) && RULE_CH(trimmed[n - 2]);
 }
 const PROMPT_ROW = (t) => t.startsWith("❯") && !/^❯\s+\d+\./.test(t);
+// The composer row inside the box: claude's ❯, or "!" in its bash mode.
+const COMPOSER_ROW = (t) => PROMPT_ROW(t) || t === "!" || /^!\s/.test(t);
 
 // The input box: { promptIdx, top, chromeFrom }.
 //   promptIdx  — the composer's ❯ row: the LOWEST ❯ row (not a numbered
-//                selection) within the last 60 drawn rows with a rule row within
+//                selection), or "!" row (bash mode), within the last 60 drawn
+//                rows with a rule row within
 //                2 rows above it and a rule row below it (within 30 rows — a
 //                multi-line draft); a ❯ row under the box (the footer's task
 //                list takes the mark) or above it (an old prompt in the
@@ -884,13 +884,16 @@ const PROMPT_ROW = (t) => t.startsWith("❯") && !/^❯\s+\d+\./.test(t);
 //                within 2 rows above it); with no prompt, the bottom-most rule
 //                in the last 15 drawn rows, else `end`.
 //   chromeFrom — the first footer row: the one under the lower rule; with a
-//                prompt and no rule under it, `end` (a draft's continuation
-//                rows are not footer); with no prompt, the row under the
-//                bottom-most rule, else the start of the 15-row tail.
+//                prompt, an upper rule and no rule under it, the row under the
+//                prompt (a draft's continuation rows and the footer cannot be
+//                told apart there; the footer forms decide); with a prompt and
+//                no rule at all, `end` (a draft's continuation rows are not
+//                footer); with no prompt, the row under the bottom-most rule,
+//                else the start of the 15-row tail.
 function findBox(rawLines, end) {
   for (let i = end - 1; i >= Math.max(0, end - 60); i--) {
     const t = rawLines[i].trim();
-    if (!PROMPT_ROW(t)) continue;
+    if (!COMPOSER_ROW(t)) continue;
     let top = -1;
     for (let j = i - 1; j >= Math.max(0, i - 2); j--) if (isRuleRow(rawLines[j].trim())) { top = j; break; }
     if (top < 0) continue;
@@ -906,7 +909,7 @@ function findBox(rawLines, end) {
     if (lastRule > promptIdx) return { promptIdx, top: lastRule, chromeFrom: lastRule + 1 };
     let top = promptIdx;
     for (let j = promptIdx - 1; j >= Math.max(0, promptIdx - 2); j--) if (isRuleRow(rawLines[j].trim())) { top = j; break; }
-    return { promptIdx, top, chromeFrom: end };
+    return { promptIdx, top, chromeFrom: top < promptIdx ? promptIdx + 1 : end };
   }
   if (lastRule >= 0) return { promptIdx, top: lastRule, chromeFrom: lastRule + 1 };
   return { promptIdx, top: end, chromeFrom: Math.max(0, end - 15) };
@@ -915,18 +918,31 @@ function findBox(rawLines, end) {
 // The rows claude draws right above its input box while background work runs:
 // { wait, banners } — the index of the lowest "Waiting for N … to finish" row
 // (-1 = none) and the indices of the "N shells / local agents still running"
-// rows. Read upwards from the box's top over at most 16 rows; blank rows, the
-// session survey pair and Tip rows are skipped, the first other row ends the run.
+// rows. Read upwards from the box's top over at most 24 rows; blank rows, the
+// session survey pair, Tip rows, an "[Image #N]" attachment row, the todo list (☐ / ☒ / ◻ / ✔ rows, a "⎿ "
+// first row, wrapped continuation rows) and the queued-message notice pair
+// ("● Next task queued: …" / "⎿ waiting for the current turn to finish") are
+// skipped, the first other row ends the run.
 const SURVEY_Q_RE = /^[●⏺]\s+How is Claude doing this session\?(?: \(optional\))?$/;
 const SURVEY_A_RE = /^\s{0,4}1: Bad\s+2: Fine\s+3: Good\s+0: Dismiss$/;
 const TIP_ROW_RE = /^\s{0,4}(?:⎿\s+)?Tip: /;
+const IMAGE_ROW_RE = /^\s{0,4}(?:\[Image #\d{1,3}\]\s*){1,9}(?:\([^()]*\))?$/; // pasted images over the box
+const TODO_ROW_RE = /^\s{0,6}(?:⎿\s+)?[☐☒◻◼✔✓□■]\s/;
+const TODO_MORE_RE = /^\s{2,}\S/; // a todo row wrapped onto the next row
+const QUEUED_Q_RE = /^[●⏺]\s+Next task queued: /;
+const QUEUED_A_RE = /^\s{0,4}⎿\s+waiting for the current turn to finish$/;
 function liveRowsAboveBox(rawLines, top) {
   const out = { wait: -1, banners: [] };
-  for (let i = top - 1; i >= Math.max(0, top - 16); i--) {
+  let wrapped = 0; // indented rows read since the last todo row: kept only under one
+  for (let i = top - 1; i >= Math.max(0, top - 24); i--) {
     const line = rawLines[i].trimEnd();
-    if (!line.trim() || SURVEY_Q_RE.test(line) || SURVEY_A_RE.test(line) || TIP_ROW_RE.test(line)) continue;
+    if (TODO_ROW_RE.test(line)) { wrapped = 0; continue; }
+    if (wrapped) { if (TODO_MORE_RE.test(line)) { wrapped++; continue; } break; }
+    if (!line.trim() || SURVEY_Q_RE.test(line) || SURVEY_A_RE.test(line) || TIP_ROW_RE.test(line) || IMAGE_ROW_RE.test(line)) continue;
+    if (QUEUED_A_RE.test(line) && i > 0 && QUEUED_Q_RE.test(rawLines[i - 1].trim() ? rawLines[i - 1].trimEnd() : "")) { i--; continue; }
     if (BACKGROUND_AGENTS_RE.test(line)) { if (out.wait < 0) out.wait = i; continue; }
     if (SHELL_RUNNING_RE.test(line) || LOCAL_AGENT_RE.test(line)) { out.banners.push(i); continue; }
+    if (TODO_MORE_RE.test(line)) { wrapped = 1; continue; }
     break;
   }
   return out;
@@ -1282,7 +1298,10 @@ export class StateDetector {
   // moments a quiet pane is most likely to stop being quiet. `input` (the
   // default — every caller in index.js delivers input to the agent) also ends
   // the stale-settle one-raise rule: what follows is the operator's new turn.
-  // The detector's own wakes (foreground / title change) pass input: false.
+  // The detector's own wakes (foreground / title change) and the routes where
+  // nothing reached the pane (a refused dialog answer, a handoff that only
+  // queued) pass input: false. Any keystroke counts as input — an arrow key in
+  // the terminal ends the rule too, which is acceptable: the operator was there.
   wake({ input = true } = {}) {
     this.quietPolls = 0;
     this.sinceCapture = CAPTURE_BACKOFF_POLLS;
@@ -1578,6 +1597,11 @@ export class StateDetector {
     this.staleEvidence = m.staleEvidence ?? null;
     this.staleStreak = m.staleStreak || 0;
     this.lastStaleEvidence = snap?.state === "working" && snap.stale ? snap.evidence ?? null : null;
+    // The one-raise rule lasts while the settled row is on screen: a clean
+    // prompt read under a stale-settled done (the row gone, nothing working)
+    // ends the stale turn, and the next turn is an ordinary one — it acks and
+    // raises — even when it starts with no input through Hadron.
+    if (this.settledFromStale && this.session.state === "done" && snap && snap.state === null && snap.promptVisible) this.settledFromStale = false;
 
     // The boot rule in _setState is used up by the first CONCLUSIVE read of
     // the agent, an unchanged idle prompt included: a pane read at its prompt
@@ -1679,15 +1703,17 @@ export class StateDetector {
     // have been slow to draw — if the pane goes back to working and ends with
     // no input from the operator in between (wake({input}) ends the rule), that
     // is the same turn: the return to working acks nothing (the raise is still
-    // the operator's to read) and its done raises nothing. A block raises as
-    // usual and ends the rule.
+    // the operator's to read) and its done raises nothing — a second stale
+    // settle included. A block raises as usual and ends the rule, and so does a
+    // clean prompt read while the settled done stands (_applySnap).
     const firstVerdict = !bootVerdicts.has(this.session.id);
     bootVerdicts.add(this.session.id);
     const sameTurn = this.settledFromStale;
     if (state === "working" && sameTurn) {
       // the frozen turn drew again: keep the rule for its done
-    } else if (state === "done" && sameTurn && !settledFromStale) {
-      this.settledFromStale = false;
+    } else if (state === "done" && sameTurn) {
+      // its end, or its spinner frozen again (the rule holds for that settle)
+      if (!settledFromStale) this.settledFromStale = false;
     } else if ((state === "done" || state === "blocked") && !(firstVerdict && state === this.session.attentionState)) {
       raiseAttention(this.session, this.onAttention, state);
     } else if (state === "working") {

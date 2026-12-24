@@ -31,6 +31,17 @@ const UNNUMBERED_RE = /^(\s*)❯\s+(\S.*)$/;                   // ` ❯ No, exit
 const DASHED_RULE_RE = /^\s*╌{8,}\s*$/;                       // section fence inside a dialog
 const SOLID_RULE_RE = /^\s*─{8,}\s*$/;                        // dialog boundary / separator
 const HINT_RE = /Esc to cancel|Enter to (select|confirm)|Tab to amend|ctrl\+g|shift\+tab|↑\/↓/;
+// claude's permission-mode line under its input box ("⏵⏵ bypass permissions on
+// (shift+tab to cycle)", "⏸ plan mode on (shift+tab to cycle)") names shift+tab
+// too; it belongs to the composer and is never a dialog's hint row.
+const MODE_LINE_RE = /\(shift\+tab to cycle\)/;
+const isHint = (l) => HINT_RE.test(l) && !MODE_LINE_RE.test(l);
+// The input box's rules: ─ only, or carrying a label on the top border
+// ("──── refactor-auth ────").
+function isBoxRule(l) {
+  const t = (l ?? "").trim();
+  return t.length >= 6 && t.startsWith("──") && t.endsWith("──");
+}
 // Where a dialog's body ends going upwards: claude's own transcript bullets.
 const TRANSCRIPT_MARK_RE = /^(\s*⎿|[●⏺✻]\s|❯\s(?!\d{1,2}\.\s))/;
 const TIP_RE = /^\s*Tip: /;
@@ -98,13 +109,16 @@ function findOptions(lines) {
     if (!m) continue;
     const col = lines[i].indexOf(m[2]);
     const rows = [{ i, label: m[2].trim(), selected: true }];
-    for (let j = i - 1; j >= 0; j--) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.unshift({ i: j, label: l.trim(), selected: false }); else break; }
-    for (let j = i + 1; j < lines.length; j++) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.push({ i: j, label: l.trim(), selected: false }); else break; }
+    for (let j = i - 1; j >= 0; j--) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !isHint(l)) rows.unshift({ i: j, label: l.trim(), selected: false }); else break; }
+    for (let j = i + 1; j < lines.length; j++) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !isHint(l)) rows.push({ i: j, label: l.trim(), selected: false }); else break; }
     if (rows.length < 2) return null;
+    // a ❯ row with its continuation rows between two rules is claude's input
+    // box holding a multi-line draft
+    if (isBoxRule(lines[rows[0].i - 1]) && isBoxRule(lines[rows[rows.length - 1].i + 1])) return null;
     // a quoted "❯ something" with aligned neighbours is not a dialog: the real
     // list has claude's hint row ("Enter to confirm · Esc to cancel") under it
     const end = rows[rows.length - 1].i;
-    if (!lines.slice(end + 1, end + 5).some((l) => HINT_RE.test(l))) return null;
+    if (!lines.slice(end + 1, end + 5).some((l) => isHint(l))) return null;
     return { start: rows[0].i, end, options: rows.map((r, idx) => ({ n: idx + 1, label: r.label, selected: r.selected })), numbered: false };
   }
   return null;
@@ -131,7 +145,7 @@ export function parseDialog(rawLines) {
   for (let j = opt.end + 1; j < lines.length && j <= opt.end + 4; j++) {
     const l = lines[j].trim();
     if (!l) continue;
-    if (HINT_RE.test(l)) hints.push(l);
+    if (isHint(l)) hints.push(l);
     else if (!SOLID_RULE_RE.test(l)) break; // text that is not a hint: the options are not the last thing — read no further
   }
 

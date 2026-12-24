@@ -119,11 +119,17 @@ npm test
 #                            quoting "Do you want to proceed?", is superseded and reads null; claude's status rows count only
 #                            where claude draws them (synthetic idle-reply-* screens, CJK and 40-col: a reply quoting them is at
 #                            the prompt with no substatus) — the input box is the LOWEST ❯ row with a ──── rule within 2 rows
-#                            above it (a labelled top border included) and one below; footer forms ("· N local agents" /
-#                            "· N shells", "◯ … N/M agents done") only below its lower rule; the "Waiting for N background
-#                            agents" row and the "N shells / local agents still running" banner only as whole, anchored rows
-#                            directly above the box top (only blanks, the survey pair and Tip lines between) — a reply quoting
-#                            them, a draft row, "still running yesterday." are not; strong indicators and a live wait are read
+#                            above it (a labelled top border included) and one below — claude's "!" bash-mode composer row
+#                            counts as the ❯ row there; footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
+#                            done") only below its lower rule, and with the lower rule missing below the prompt row when a
+#                            rule sits above it (with no rule at all a draft's continuation row is not footer); a mode line
+#                            "(shift+tab to cycle)" under a multi-line draft is footer, never a dialog; the "Waiting for N
+#                            background agents" row and the "N shells / local agents still running" banner only as whole,
+#                            anchored rows directly above the box top (only blanks, the survey pair, Tip lines, an "[Image
+#                            #N]" attachment row, the todo list with its wrapped rows and the queued-message notice pair
+#                            between; a row read trimmed — a CR or trailing blanks keep its count) — a reply quoting them, a
+#                            draft row, "still running yesterday." are not; the lowest spinner row is a stale verdict's
+#                            evidence; strong indicators and a live wait are read
 #                            before stale evidence (an old ✻ Thinking above a live wait is working, not stale); a dialog verified
 #                            at the bottom wins over every status row (a permission dialog over "· 2 shells · 1 local agent" is
 #                            blocked), thinking / compacting / propagating only on a row starting
@@ -148,6 +154,9 @@ npm test
 #                            trailing blank rows (the detector's content hash covers the last 20 DRAWN rows); the reducer
 #                            cases drive real captures; a stale settle is ONE raise in total — the working that follows does
 #                            not ack it and the real done after it does not raise again, in both orders (test-pane-resolution);
+#                            the mark is dropped once the screen reads a clean prompt with the evidence gone (a later turn's
+#                            done raises again), and a second stale settle in the same turn raises nothing; a changed pane
+#                            content restarts the streak (the check bites: the settle lands only threshold polls after it);
 #                            while that done is on screen with its evidence (staleSettledOnScreen, runtime-only) the handoff
 #                            and idleOnly outbox entries refuse/hold; a "Waiting for N background agents" verdict (substatus
 #                            agents — claude never animates that line) is exempt and stays working until the agents' report
@@ -589,6 +598,10 @@ npm test
 #                            (202 still queued), and anything posted after a queued entry queues behind it, re-checked under the
 #                            lock so a message cannot overtake a pick being judged (order kept); POST /interrupt sends Escape
 #                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else);
+#                            2g (HADRON_STALE_SETTLE_POLLS=8): a done read from a frozen spinner holds an idleOnly entry (202,
+#                            nothing typed) and refuses a handoff (409 "middle of a turn", the entry still held); /interrupt
+#                            there is offered and sends the Escape when the fresh capture still reads a turn; once the pane
+#                            reads a clean prompt the entry is delivered and /interrupt is 409 again;
 #                            no tmux buffers / temp files / token left behind)
 #   + test-dialog.js        (permission cards — server/dialog.js parseDialog over the pane: the dialog claude shows
 #                            (fixtures blocked-dialog-*-v2 from claude 2.1.304: Bash / Write / WebFetch permission, the
@@ -623,7 +636,9 @@ npm test
 #                            same dialog drawn again after a retried tool keeps its key and is a new showing with a new
 #                            `at`) and the keystroke is recent (DIALOG_ANSWER_GRACE_MS 10 s, HADRON_DIALOG_ANSWER_GRACE_MS
 #                            in tests — a dialog claude never took the answer for is answerable again); an unnumbered
-#                            ❯ list without claude's hint row is not a dialog (quoted output); a "Needs input" screen the
+#                            ❯ list without claude's hint row is not a dialog (quoted output), nor are ❯ rows between two box
+#                            rules (a multi-line draft in the composer), and claude's mode line "(shift+tab to cycle)" is
+#                            never a hint row; a "Needs input" screen the
 #                            parser cannot read counts on session.dialogMisses, warnOnce + a yellow doctor note
 #                            (silent-failure rule; the answer route's own re-read never counts — a dialog that went
 #                            away before the click is not a parser miss); 400 on shape (text one line ≤ 500 chars —
@@ -1150,7 +1165,7 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            into .chat-input is uploaded and its bare path inserted (markdown.js IMAGE_PASTE_TARGETS);
 #                            a handed row not seen as a bubble for 20 s says "Handed to claude, not in the conversation yet" — no pointer to Primary by default;
 #                            the bar under the input (Claude-app style): model ▾ / effort ▾ from the transcript (conversation.js: the last
-#                            assistant record's message.model + top-level effort, or claude's own "Set model to …" / "Set effort level to …"
+#                            assistant record's message.model + top-level effort, or claude's own "Set model to …" / "Set effort level to …" (the label on one line — a line break in it is other output)
 #                            output — ANSI and backticks stripped; <synthetic> / API-error records never move it; wire `model`/`effort`),
 #                            the permission mode, a context ring (sessions' `context`, contextLine tooltip); a pick is `/model <alias>` /
 #                            `/effort <level>` through the outbox, offered only at claude's prompt (working/blocked → the menu says why, rows

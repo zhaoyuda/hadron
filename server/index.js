@@ -2152,7 +2152,10 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     ackByInput(id);
     return res.json({ ok: true, via: "pi" });
   }
-  if (s.state !== "working") return res.status(409).json({ error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null });
+  // A done read from a frozen spinner (staleSettled) may be a turn still
+  // running: ■ stays offered there, and the fresh capture under the lock decides.
+  const stoppable = () => s.state === "working" || staleSettled(id);
+  if (!stoppable()) return res.status(409).json({ error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null });
   const tmuxName = tmuxSessionName(id);
   const shell = paneShellCheck(tmuxName)();
   if (shell) return res.status(409).json({ error: `the pane is a ${shell} prompt — nothing to stop`, shell });
@@ -2161,13 +2164,15 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     // screen, and the detector reads a tick behind it: a dialog already up
     // would take the Escape as its Cancel. An unreadable screen sends nothing.
     const refused = await withPaneLock(id, async () => {
-      if (s.state !== "working") return { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
+      if (!stoppable()) return { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
       const sh = paneShellCheck(tmuxName)();
       if (sh) return { status: 409, body: { error: `the pane is a ${sh} prompt — nothing to stop`, shell: sh } };
       let lines;
       try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
       catch (e) { return { status: 503, body: { error: `the pane could not be read (${e.message}) — nothing sent` } }; }
       if (parseDialog(lines)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
+      // After a stale settle only a screen that still reads a turn gets the Escape.
+      if (s.state !== "working" && detectState(lines).state !== "working") return { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
       await tmuxAsync(["send-keys", "-t", tmuxName, "Escape"]);
       return null;
     });
@@ -2329,7 +2334,9 @@ app.post("/api/sessions/:id/dialog/answer", async (req, res) => {
     ackByInput(id);             // answering IS looking at the agent
     res.json({ ok: true, action, key, ...(opt ? { n, label: opt.label } : {}) });
   } catch (e) {
-    monitors.get(id)?.wake();
+    // full-rate capture to repaint the card; no answer reached claude, so the
+    // stale-settle one-raise rule stands (wake input: false)
+    monitors.get(id)?.wake({ input: false });
     if (e.status === 409) return res.status(409).json({ error: e.message, ...current() });
     res.status(500).json({ error: e.message, ...current() });
   }
@@ -3338,7 +3345,7 @@ function handoffDeliver(peerId, launchName, text) {
         p.outbox.unshift(v.entry);
         if (p.handoff) { delete p.handoff.error; delete p.handoff.pending; }
         try { await saveAgentLocked(p); } catch (e) { console.error(`[handoff] ${peerId}: could not save: ${e.message}`); }
-        monitors.get(peerId)?.wake();
+        monitors.get(peerId)?.wake({ input: false }); // queued only: the dispatcher's paste wakes with input
         return;
       }
       await new Promise((r) => setTimeout(r, 1000));

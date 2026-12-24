@@ -374,6 +374,13 @@ for (const file of files) {
   const localAgents = fx("working-local-agents");
   const bi = localAgents.findIndex((l) => /local agents still running/.test(l));
   const bash = fx("blocked-dialog-bash-v2").map((l) => l.split("rm -f zz.txt").join("echo · 2 local agents"));
+  const isRule = (l) => /^─+$/.test(l.trim());
+  const pushed = fx("working-thinking-pushed-out");
+  // the composer's ❯ row: the lowest ❯ row with a rule within 2 rows above it
+  const composerAt = (L) => { for (let i = L.length - 1; i > 0; i--) if (/^❯(?!\s+\d+\.)/.test(L[i].trim()) && L.slice(Math.max(0, i - 2), i).some(isRule)) return i; return -1; };
+  const bang = (L) => { const p = composerAt(L); return L.map((l, i) => (i === p ? l.replace("❯", "!") : l)); };
+  const noLower = (L) => { const p = composerAt(L); const j = L.findIndex((l, i) => i > p && isRule(l)); return L.filter((_, i) => i !== j); };
+  const withImage = (L) => { const p = composerAt(L); return [...L.slice(0, p - 1), "  [Image #1] (↑ to select)", ...L.slice(p - 1)]; };
   const perm = fx("blocked-permission-with-shell").map((l) => l.replace("· 1 shell", "· 2 shells · 1 local agent"));
   const cases = [
     // [lines, want state, want substatus type (null = none), label]
@@ -393,6 +400,33 @@ for (const file of files) {
     [["● done", "", "  2 local agents still running · ↓ to manage", "", R, "❯ ", R], "working", "agents", "a banner with a \"· …\" suffix"],
     [["● done", "", "✻ Waiting for 2 background agents to finish (esc to interrupt)", "", R, "❯ ", R], "working", "agents", "a wait line with a parenthesised suffix"],
     [perm, "blocked", null, "O5 a permission question over a footer with \"· 2 shells · 1 local agent\""],
+    // re-review 2026-12-24 #1: claude's mode line under the box carries "shift+tab"; a
+    // multi-line draft's ❯ row + continuation is a draft, never an unnumbered option list
+    [["● done", "", R, "❯ fix the parser", "  add tests", R, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], null, null, "R1 a 2-line draft over the bypass mode line"],
+    [["● Bash(make)", "  ⎿  Running… (3s)", "", R, "❯ fix the parser", "  add tests", R, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], "working", "tool", "R1 the same draft with a tool running above"],
+    [["✻ Thinking… (3s · 12 tokens)", "", R, "❯ fix the parser", "  add tests", R, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], "working", "thinking", "R1 the same draft under a thinking spinner"],
+    [["● done", "", R, "❯ fix the parser", "  add tests", "  and docs", R, "  ⏸ plan mode on (shift+tab to cycle)"], null, null, "R1 a 3-line draft over the plan mode line"],
+    [["● done", "", R, "❯ fix the parser", "  add tests", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], null, null, "R1 no lower rule: the draft over the mode line"],
+    [fx("idle-prompt-with-user-text").filter((l, i, a) => !(isRule(l) && i === a.length - 3)), null, null, "R1 idle-prompt-with-user-text without its lower rule"],
+    [["● Next task", "", R, "❯ fix the parser", "  add tests", R, "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents"], null, null, "R1 a draft over the auto mode line"],
+    // #2: todo rows and the queued-notice pair between a live wait / banner and the box
+    [pushed.map((l) => (/Booping/.test(l) ? "✻ Waiting for 2 background agents to finish" : l)), "working", "agents", "R2 a wait above the survey, the queued notice and the todo rows"],
+    [pushed.map((l) => (/Booping/.test(l) ? "  2 local agents still running" : l)), "working", "agents", "R2 a banner above the survey, the queued notice and the todo rows"],
+    [["✻ Waiting for 1 background agent to finish", "", "  ⎿  ◻ write the parser", "     ✔ read the spec", "     ◻ a long task that wraps", "       onto the next row", "", R, "❯ ", R], "working", "agents", "R2 a ⎿ todo list with a wrapped row"],
+    [["✻ Waiting for 2 background agents to finish", "  ⎿  Agent \"a\" finished", "", R, "❯ ", R], null, null, "R2 an indented report under the wait ends the run (the wait is over)"],
+    [["  2 local agents still running", "  some reply text", "", R, "❯ ", R], null, null, "R2 an indented row with no todo row under it ends the run"],
+    // #8: the banner read on its trimmed row, claude's `!` bash-mode prompt as the
+    // composer, the footer with no lower rule drawn, an image attachment row
+    [localAgents.map((l) => l + "\r"), "working", "agents", "R8 working-local-agents with a CR on every row"],
+    [localAgents.map((l) => (/local agents still running/.test(l) ? l + "   " : l)), "working", "agents", "R8 the banner row with trailing blanks"],
+    ...["working-background-agents-with-prompt", "working-background-agents-spinner-prompt", "working-background-agents-one-finished", "working-agents-narration-finished"]
+      .map((n) => [bang(fx(n)), "working", "agents", `R8 ${n} at the ! bash-mode prompt`]),
+    [bang(fx("idle-shells-chrome")), null, "shell", "R8 idle-shells-chrome at the ! bash-mode prompt"],
+    [noLower(fx("idle-shells-chrome")), null, "shell", "R8 idle-shells-chrome without the lower rule"],
+    [noLower(fx("working-task-progress")), "working", "agents", "R8 working-task-progress without the lower rule"],
+    [noLower(fx("working-local-agents-with-shell")), "working", "agents", "R8 working-local-agents-with-shell without the lower rule"],
+    [withImage(fx("working-background-agents-with-prompt")), "working", "agents", "R8 an image attachment row between the wait and the box"],
+    [["● done", "", R, "! ls", R, "  ! for bash mode"], null, null, "R8 a ! bash-mode prompt holding a command is at the prompt"],
   ];
   for (const [lines, want, sub, label] of cases) {
     for (const pad of [0, 30]) {

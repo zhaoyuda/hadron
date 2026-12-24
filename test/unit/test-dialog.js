@@ -122,6 +122,15 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   ok(parseDialog(moved).key === parseDialog(big).key, "the ❯ moved keeps the key");
   const movedLong = withOpt("A").map((l) => l.replace(/^(\s*)❯ 1\./, "$1  1.").replace(/^(\s*)  3\./, "$1❯ 3."));
   ok(parseDialog(movedLong).key === a.key && parseDialog(movedLong).render !== a.render, "…on a dialog with a clipped option too (render moves)");
+  // The composer holding a multi-line draft (re-review 2026-12-24 #1): the mode
+  // line under the box names shift+tab, and a ❯ row + continuation between two
+  // rules is the box, never an unnumbered option list.
+  const R = "─".repeat(40);
+  ok(parseDialog(["● done", "", R, "❯ fix the parser", "  add tests", R, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]) === null, "a 2-line draft over the bypass mode line → no dialog");
+  ok(parseDialog(["● done", "", R, "❯ fix the parser", "  add tests", "  and docs", R, "  ⏸ plan mode on (shift+tab to cycle)"]) === null, "a 3-line draft over the plan mode line → no dialog");
+  ok(parseDialog(["● done", "", "──── refactor-auth ────", "❯ fix the parser", "  add tests", R, "  Enter to confirm · Esc to cancel"]) === null, "a draft between two rules (labelled top) over a hint-like row → no dialog");
+  const trust = parseDialog(fixture("blocked-dialog-trust-folder"));
+  ok(trust && trust.numbered === false && trust.options.length >= 2, `the folder-trust list still reads (${trust?.options.length} options)`);
 }
 
 // ── the real boundary ──

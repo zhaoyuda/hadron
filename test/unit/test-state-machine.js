@@ -275,6 +275,21 @@ console.log("\n[stale settle over real captures (review 2026-12-24)]");
     ok(s.state === "working" && s.substatus?.type === "agents", `old spinner over a live wait, 60 frozen polls → working [agents] (${s.state} [${s.substatus?.type}])`);
   }
 
+  // Re-review #5: an old thinking row above a live ticking spinner, with 17 todo
+  // rows under it (the live row outside the 20-row hash window): the evidence is
+  // the LOWEST spinner row, so its ticking holds the turn.
+  {
+    const todos = Array.from({ length: 17 }, (_, k) => `☐ step ${k + 1}`);
+    const rows = (n) => ["✻ Thinking… (9s)", "● started", "", `✶ Pondering… (${n}s · 1.2k tokens)`, "", ...todos, "", "─".repeat(40), "❯ ", "─".repeat(40)];
+    ok(detectState(rows(40)).evidence === "✶ Pondering… (40s · 1.2k tokens)", `the evidence is the lowest spinner row (${detectState(rows(40)).evidence})`);
+    const s = { id: "sm-r5", state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 30; i++) det.feed(rows(40 + i));
+    ok(s.state === "working", `…30 ticking polls of the live row → still working (${s.state})`);
+    for (let i = 0; i < 6; i++) det.feed(rows(70));
+    ok(s.state === "done", `…and it settles once the live row freezes (${s.state})`);
+  }
+
   // Codex #6: the stale streak and the prompt debounce are separate counters, and
   // a shell / non-agent / content-change tick interrupts the streak.
   {
@@ -290,8 +305,19 @@ console.log("\n[stale settle over real captures (review 2026-12-24)]");
     const m = machine("working", { staleSettleThreshold: 30 });
     const snap = { ...sThinkStale, evidence: "✻ Pondering… (5s)" };
     for (let i = 0; i < 30; i++) T(m, { cmd: "node", snap });
-    T(m, tick);
-    ok(T(m, { cmd: "node", snap })?.state !== "done", `29 unmoving polls, ${label}, the row again → no done (streak restarted)`);
+    const dTick = T(m, tick);
+    const dAgain = T(m, { cmd: "node", snap });
+    ok(dTick?.state !== "done" && dAgain?.state !== "done", `29 unmoving polls, ${label}, the row again → no done (streak restarted)`);
+    let more = 1;
+    for (let d = null; more < 40 && d?.state !== "done"; more++) d = T(m, { cmd: "node", snap });
+    ok(more === 30, `…and the settle needs a whole threshold of unmoving polls again (done after ${more} more)`);
+  }
+  {
+    // the control: the same 30 polls with no interruption settle on the next one
+    const m = machine("working", { staleSettleThreshold: 30 });
+    const snap = { ...sThinkStale, evidence: "✻ Pondering… (5s)" };
+    for (let i = 0; i < 30; i++) T(m, { cmd: "node", snap });
+    ok(T(m, { cmd: "node", snap })?.state === "done", "control: 30 unmoving polls and the row again, nothing in between → done");
   }
 
   // Opus O1: a freeze settles to done; claude drawing again and ending the turn
@@ -311,6 +337,37 @@ console.log("\n[stale settle over real captures (review 2026-12-24)]");
     ok(s.state === "working" && s.ackRev === 1, `…the next turn is an ordinary one: working acks the raise (ackRev ${s.ackRev})`);
     for (let i = 0; i < 10; i++) det.feed(promptOnly);
     ok(s.attentionRev === 2, `…and its done raises (rev ${s.attentionRev})`);
+  }
+  // Re-review #3: once the settled row has left the screen (clean prompt polls),
+  // the stale turn is over — a turn started outside Hadron (no wake) is a new
+  // one, and its done raises. Both orders of the operator's ack.
+  for (const ackFirst of [false, true]) {
+    const s = { id: `sm-r3-${ackFirst}`, state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) det.feed(at(77));
+    if (ackFirst) s.ackRev = 1;
+    for (let i = 0; i < 20; i++) det.feed(promptOnly);
+    ok(s.state === "done" && s.attentionRev === 1 && det.staleSettledOnScreen === false, `${ackFirst ? "acked" : "unread"}: stale done, then 20 clean prompt polls (rev ${s.attentionRev})`);
+    det.feed(strongTool);
+    ok(s.state === "working" && s.ackRev === 1, `…a turn started in the pane → working, acks (ackRev ${s.ackRev})`);
+    for (let i = 0; i < 10; i++) det.feed(promptOnly);
+    ok(s.state === "done" && s.attentionRev === 2, `…its done raises (rev ${s.attentionRev})`);
+  }
+  // Re-review #4: the frozen turn ticks again, then freezes again — still the
+  // same turn, the second stale settle raises nothing.
+  {
+    const s = { id: "sm-r4", state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) det.feed(at(77));
+    ok(s.state === "done" && s.attentionRev === 1, `a frozen spinner settles to done (rev ${s.attentionRev})`);
+    det.feed(at(78)); det.feed(at(79));
+    ok(s.state === "working" && s.ackRev === 0, `…ticks again → working, the raise unread (ackRev ${s.ackRev})`);
+    for (let i = 0; i < 8; i++) det.feed(at(80));
+    ok(s.state === "done" && s.attentionRev === 1, `…freezes again → done, no second raise (rev ${s.attentionRev})`);
+    for (let i = 0; i < 10; i++) det.feed(promptOnly);
+    det.feed(strongTool);
+    for (let i = 0; i < 10; i++) det.feed(promptOnly);
+    ok(s.attentionRev === 2, `…the next turn's done raises (rev ${s.attentionRev})`);
   }
   {
     const s = { id: "sm-o1-blocked", state: "working", attentionRev: 0, ackRev: 0 };
