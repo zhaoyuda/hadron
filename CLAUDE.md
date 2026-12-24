@@ -630,7 +630,10 @@ npm test
 #                            over-long record read whole up to MAX_LINE else skipped WHOLE and counted); items in file
 #                            order with `ord` (position) and `rev` (change counter): user / command (<command-name>
 #                            envelope → name+args; a `! cmd` run at claude's prompt — <bash-input> — is name "!") / output (<local-command-stdout>,
-#                            or <bash-stdout> + <bash-stderr>; claude 2.1.3xx writes a local command and its output as system
+#                            or <bash-stdout> + <bash-stderr>, terminal escapes stripped (stripAnsi: CSI / 8-bit CSI / an OSC whose body is one line of
+#                            ≤ 4096 chars — a lone ESC ] opener loses only those two chars, linear time: 1 MB of openers or junk under 200 ms;
+#                            clipStrip clips BEFORE stripping, a 4 MB result under 300 ms) — tool results too (claude's tool_result, codex
+#                            CommandExecution output, Pi toolResult); claude 2.1.3xx writes a local command and its output as system
 #                            `local_command` records with the same envelopes — /rc recorded as /remote-control) / meta / assistant (blocks
 #                            thinking|text|tool_use grouped by message.id across records, tool_result paired onto its
 #                            block — rev bumped, ord kept) / summary (isCompactSummary) / compact (compact_boundary)
@@ -1289,7 +1292,7 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            recoveredFrom beside the untouched original)
 #   + test/e2e/m32-chat-view.js (chat view — client/chat.js over GET /api/sessions/:id/conversation (server/conversation.js,
 #                            test-conversation.js): "💬 Chat" in the file panel opens a Chat tab beside Primary (the last-reply strip above the work area is the terminal's summary — not drawn over the chat tab, back on Primary): the prompt as a
-#                            bubble (Chinese verbatim), the reply's markdown rendered, a code block with a sticky header (language +
+#                            bubble (Chinese verbatim), the finished turn folded into a "Worked for 45s" row (M42) that a click opens, the reply's markdown rendered, a code block with a sticky header (language +
 #                            Copy), Thinking one collapsed line, tool cards one line (name + path relative to the cwd, ✓/✗ from the
 #                            result; Edit expands to a −/+ diff of old/new with the error text; a Read + Edit run sits behind one summary row
 #                            "Read a file, edited a file · +1 −1 · 1 failed" until clicked — M35; the density switch: Verbose opens all), the
@@ -1414,15 +1417,21 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            Verbose, the header's switch, `chatDensity` in the ui state; a state with the older chatExpandAll: true reads
 #                            Verbose): Standard draws a run of tool calls with nothing said between them (across assistant messages, thinking
 #                            inside the run counts; broken by a text block, any other visible item or an API error) as ONE row "Ran a command,
-#                            read a file, edited a file · +1 −1 · 1 failed" (chatGroup: counts per kind, Edit/Write/MultiEdit line totals,
+#                            read a file, edited a file · +1 −1 · 1 failed" (chatGroup: counts per kind, Edit/Write/MultiEdit line totals of
+#                            the calls whose result succeeded — a failed or pending edit adds nothing,
 #                            ✗ + red count when a call failed — failed cards are not opened for you, claude retries constantly; "· now: Bash
 #                            pwd" while the pane works) with the cards hidden until a click; the open run stays open as it grows (keyed by
 #                            its tool ids); Thinking a collapsed line; a `hadron message` (bin/hadron.js attribution "[hadron message from
 #                            NAME (id)]") is "✉ from NAME" — whole under 3 lines, else one line "✉ from NAME · first line · N lines" — the
-#                            id never drawn; a prompt over 12 lines / 1500 chars clamped with "Show all · N lines, X chars" / "Show less";
-#                            command output of ≤ 2 lines and ≤ 300 chars inline, longer a collapsed line. Compact hides Thinking; Verbose
+#                            id never drawn; a prompt taller than 12 DRAWN lines (chatMeasureClamps after layout,
+#                            so one unbroken CJK paragraph folds too) clamped with "Show all · N lines, X chars" / "Show less";
+#                            command output of ≤ 2 lines and ≤ 300 chars inline, longer a collapsed line "… +N lines" over its last 3 lines. Compact hides Thinking; Verbose
 #                            opens every card, Thinking, agent message, prompt and output with no run rows; a hand choice (m.open / m.shut)
-#                            holds through every poll and a density switch resets them all; the "files changed" card at a finished
+#                            holds through every poll and a density switch resets them all; under Standard a finished turn's tools and
+#                            the short interim line "先跑测试。" are behind its "Worked for …" row (CHAT_RULES.turnFold, M42) while a report
+#                            holding a list stays visible (CHAT_RULES.turnProse); under Compact the report folds with the work; the final
+#                            reply stays at every density;
+#                            the "files changed" card at a finished
 #                            turn's end (the server's turn `files`; CHAT_RULES.turnFiles clamps it to 8 rows at every density):
 #                            "Files changed · 11", rows status + path relative to the cwd + "+N −M", a failed Edit not listed, 8 rows
 #                            then "and 3 more" that expands to "Show less" and folds back — a hand action (m.handAt: the tail-follow
@@ -1500,6 +1509,52 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            permission dialog up the item is disabled with the reason as tooltip, while working it says "queued
 #                            until the turn ends"; a cursor agent's block has ▷ Run and no ▾. Runs on the shared tmux server like
 #                            every e2e module — the harness has no private-socket option)
+#   + test/e2e/m42-chat-polish.js (chat readability, one seeded conversation: diff rows one line each; a run's +N −M from
+#                            successful edits only; Delete "file deleted" / "not deleted" by result; MultiEdit "edit k of n" + a diff
+#                            each, no JSON; secondary text ≥ 4.5:1 on #0d1117 and #161b22 (.chat --text3), .ci-auto opacity .75 still
+#                            ≥ 4.5:1; reply h1/h2/h3 18/16/14px, no underline; a <system-reminder> meta record and a prompt that is
+#                            wholly a hook envelope are one "⟨⟩ <kind> · first line" row whose body opens as "name: value" text, no
+#                            tags (chatEnvelope); a 1280-char one-line CJK prompt folds at 12 drawn lines, a 248-char one has no
+#                            button; a Bash row shows input.description with the command as tooltip + in the card, no description →
+#                            the command, never repeated in the card; an open run's cards hang under it (14px, 2px rail, no card
+#                            border, the rail unbroken across messages); the hover time clear of every caret; ANSI-free output;
+#                            "… +7 lines" over rows 8-10; code Copy without the trailing newline; the "↓ N new" pill centred on the
+#                            scroll area, clear of the send button; column 860px.
+#                            What to hide: a finished turn (ended — a turn record or an end_turn reply — or followed by another
+#                            prompt) whose last reply comes after tool calls folds under Standard and Compact (CHAT_RULES.turnFold,
+#                            chatTurns / chatTurnFold) into one .chat-turnfold row "Worked for 2m 14s · Ran a command, edited 2 files ·
+#                            +1 −1 · 1 failed" (duration from turn_duration, else prompt → final reply; counts and +/− as chatGroup)
+#                            in front of the turn's work, the final reply under it; a click opens it in place with the reader's place
+#                            kept, the hand choice holds across polls, a density switch resets it, Verbose draws no rows; a turn
+#                            with an API error, a plan (ExitPlanMode), an answered question (AskUserQuestion), a compaction or a
+#                            system error, an abort (a reply "Aborted" / stopReason "aborted" or "error" — Pi, codex) or claude's
+#                            "[Request interrupted by user]" line (never a prompt in chatTurnStarts), and the running turn, never
+#                            fold; a mid-turn notice stays inside its turn (chatTurns and chatFold read it alike); under Standard a
+#                            text block that matters (over CHAT_PROSE_CHARS = 280, or a code block / table / list / heading —
+#                            CHAT_RULES.turnProse, Compact folds it) stays visible and splits the work: one row per stretch with a
+#                            tool call ("Worked for 50s · Ran 2 commands", then "Ran a command"), the short interim line folded; the
+#                            row carries the duration so the record's "turn · 50s" line is hidden (ci-turn-inrow); a queued prompt
+#                            that splits claude's turn gives the duration only to the part with the turn record; a turn that ends
+#                            while the reader is scrolled up inside it (the anchor is one of its items) or whose prompt arrives with
+#                            "Load earlier" (m.heldBefore) starts open — a hand choice (m.turnSeen); "↓ N new" counts only arrivals
+#                            on show (chatNodeShown: folded into a turn's or run's row = not counted; a turn arriving whole while
+#                            scrolled up counts its prompt and reply); a "New" divider whose first new item is folded sits above
+#                            the fold row; TodoWrite is a "Todos · k of n done" checklist card (☐ / ◐ activeForm / ☑) and, while any item is
+#                            unfinished, a one-line .chat-todos strip above the composer (click → the list), gone once all are done,
+#                            read from the latest TodoWrite after the last compaction, not shown while that list's card is on screen
+#                            with < 48 px drawn under it (content terms, so the strip's own height never flips it) nor once its turn
+#                            ended with the pane not working;
+#                            ExitPlanMode is an open "Plan · approved" card whose plan is mdRender'd markdown (code block + Copy, never
+#                            ▷ Run — a plan's "! npm test" is to read);
+#                            AskUserQuestion an open question card with the picked option marked; both end a tool run; a "New"
+#                            divider above the first item that arrived while the page was hidden, scroll unchanged, cleared once
+#                            the reader reaches the bottom; a sticky one-line header names the prompt above the view, a click puts
+#                            it 8px under the top, Alt+↑ / Alt+↓ (focus in the chat or an empty composer) jump between prompts;
+#                            the rail runs on after a message that starts with Thinking; promptKey ignores the IME (isComposing /
+#                            keyCode 229) and only Alt+↑/↓ are its keys; the sticky header is opaque and .chat-scroll has
+#                            scroll-padding-top; at 1280×600 the todo strip, two outbox rows, a permission card and the composer
+#                            are all in the window with ≥ 60 px of conversation (blocked state, dialog and outbox stubbed on the
+#                            sessions poll, m42-600.png))
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

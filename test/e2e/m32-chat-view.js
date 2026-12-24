@@ -7,8 +7,8 @@
  *     the reply's markdown rendered (heading, list), a code block with a sticky
  *     header naming the language + Copy, a collapsed Thinking line, tool cards
  *     collapsed to one line (name + path relative to the agent's cwd, ✓ / ✗ from
- *     the result) behind a run summary row ("Read a file, edited a file · +1 −1
- *     · 1 failed") until it is opened, the Edit card expanding to a −/+ diff and
+ *     the result) behind a run summary row ("Read a file, edited a file · 1 failed" —
+ *     a failed edit adds no +/−) until it is opened, the Edit card expanding to a −/+ diff and
  *     its error result; the density switch (Verbose opens every card, Standard
  *     folds them again),
  *     the turn's duration under the reply
@@ -117,6 +117,12 @@ try {
   r.ok(await chat.evaluate((el) => el.classList.contains("active")) && (await page.locator(".wh-tab.active").textContent()).includes("Chat"), "…the Chat tab is active in the work header");
   r.ok(await until(async () => await page.locator("#last-reply").isHidden()), "…and the last-reply strip is not drawn over it (the chat shows that reply itself)");
   r.ok((await chat.locator(".ci-user .ci-bubble").textContent()).includes("帮我看看 src/app.js"), "the prompt is a bubble with the Chinese text verbatim");
+  // A finished turn with tool calls folds into one "Worked for …" row under
+  // Standard (CHAT_RULES.turnFold, M42); open it to read the turn's work.
+  const turnRow = chat.locator(".chat-turnfold");
+  r.ok((await turnRow.count()) === 1 && /^✗?Worked for 45s/.test((await turnRow.textContent()).trim()), `the finished turn folds into one row (${(await turnRow.textContent()).trim()})`);
+  await turnRow.click();
+  r.ok(await until(async () => turnRow.evaluate((el) => el.classList.contains("open"))), "…a click opens it");
   const m1 = chat.locator(".ci-assistant").first();
   r.ok((await m1.locator(".ci-md h2").textContent()) === "看一下文件" && (await m1.locator(".ci-md li").count()) === 2, "the reply's markdown is rendered (h2 + list)");
   r.ok((await m1.locator(".ci-code .ci-code-lang").textContent()) === "js" && (await m1.locator(".ci-code .ci-code-copy").textContent()) === "Copy", "the code block has a header naming the language + Copy");
@@ -130,7 +136,7 @@ try {
   // Read (m1) then Edit (m2) with nothing said between: one tool run, drawn
   // as a summary row until opened (CHAT_RULES.toolRun, Standard density).
   const grp = chat.locator(".ci-group");
-  r.ok((await grp.count()) === 1 && /Read a file, edited a file/.test(await grp.textContent()) && /\+1 −1/.test(await grp.textContent()) && /1 failed/.test(await grp.textContent()) && (await grp.locator(".ci-tool-st").textContent()) === "✗", `the Read + Edit run is one summary row with counts, +/− and the failure (${(await grp.textContent()).trim()})`);
+  r.ok((await grp.count()) === 1 && /Read a file, edited a file/.test(await grp.textContent()) && !/[+−]\d/.test(await grp.textContent()) && /1 failed/.test(await grp.textContent()) && (await grp.locator(".ci-tool-st").textContent()) === "✗", `the Read + Edit run is one summary row with counts and the failure, no +/− (its only edit failed) (${(await grp.textContent()).trim()})`);
   r.ok(!(await m1.locator(".ci-tool").isVisible()) && !(await chat.locator(".ci-assistant").nth(1).locator(".ci-tool").isVisible()), "…its cards are hidden behind it");
   await grp.click();
   r.ok(await until(async () => await m1.locator(".ci-tool").isVisible()), "…a click on the row shows each card");
@@ -170,6 +176,8 @@ try {
   r.ok(await until(async () => (await chat.locator(".ci-tool.open").count()) === 2 && (await chat.locator(".ci-group").count()) === 0), "Verbose opens every tool card, no summary row");
   await chat.locator('.chat-dens[data-d="standard"]').click();
   r.ok(await until(async () => (await chat.locator(".ci-tool.open").count()) === 0 && (await chat.locator(".ci-group").count()) === 1 && !(await chat.locator(".ci-group").evaluate((el) => el.classList.contains("open")))), "…Standard closes them all and folds the run again, the hand-opened ones included");
+  r.ok(await until(async () => !(await turnRow.evaluate((el) => el.classList.contains("open")))), "…and folds the finished turn again");
+  await turnRow.click();
 
   // ── generation: a shorter file replaces the transcript ──
   writeFileSync(transcript, user("从头来") + asst("m9", { type: "text", text: "新的开始。" }, { stop_reason: "end_turn" }));
@@ -386,7 +394,9 @@ try {
   // was rebuilt as a last page — bring the earlier items back first so the
   // count below is the whole conversation)
   const earlierBtn = page.locator("#chat-container .chat-earlier");
-  if (await earlierBtn.isVisible()) { await earlierBtn.click(); await until(async () => !(await earlierBtn.isVisible())); }
+  // A reader reaches the button by scrolling up (a scroll that is not the
+  // reader's takes a following view back to the latest).
+  if (await earlierBtn.isVisible()) { await sc3.evaluate((el) => { el.dispatchEvent(new WheelEvent("wheel")); el.scrollTop = 0; }); await wait(300); await earlierBtn.click(); await until(async () => !(await earlierBtn.isVisible())); }
   // Following: the prepend above keeps the reader's place, which can leave them
   // paused — jump to the latest so the arrival below meets a following reader.
   const jumpEl = page.locator("#chat-container .chat-jump");
@@ -467,7 +477,8 @@ try {
   r.ok((await lastNotice.locator("summary").textContent()).includes('⏳ Agent "scan" is waiting on its own background work') && (await lastNotice.locator("summary").textContent()).includes("3m 3s · 3 tools"), `…the notice is one line: glyph (⏳ waiting), summary (entities decoded), duration + tools (${await lastNotice.locator("summary").textContent()})`);
   r.ok(!(await lastNotice.evaluate((d) => d.open)) && !(await lastNotice.locator("pre").isVisible()), "…collapsed");
   await lastNotice.locator("summary").click();
-  r.ok((await lastNotice.locator("pre").textContent()).includes("<task-id>bg3</task-id>"), "…a click shows the raw envelope");
+  const ntBody = await lastNotice.locator("pre").textContent();
+  r.ok(ntBody.includes("task id: bg3") && ntBody.includes('status: completed') && !/<\/?[a-z]/.test(ntBody), `…a click shows its fields as "name: value" lines, no tags (${JSON.stringify(ntBody.slice(0, 80))})`);
   r.ok((await page.locator("#chat-container .ci-bubble", { hasText: "task-notification" }).count()) === 0 && (await page.locator("#chat-container .ci-queue", { hasText: "task-notification" }).count()) === 0, "no raw <task-notification> bubble or claude-queue line (the second copy is hidden)");
   r.ok(await page.locator('#chat-container .ci-assistant[data-id="a:q3"]').evaluate((el) => el.classList.contains("ci-auto")), "…the quiet auto turn is dimmed");
   const fold = page.locator("#chat-container .chat-fold");

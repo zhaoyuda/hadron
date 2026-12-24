@@ -46,7 +46,8 @@ const chatPolls = new WeakMap(); // container → interval id
 // (the header switch, persisted as chatDensity). Values:
 //   open    drawn whole (a card / details starts open; a hand-close sticks)
 //   line    one line, opened by a click (a hand-open sticks — m.open)
-//   clamp   the first CHAT_CLAMP_LINES lines + "Show all"
+//   clamp   drawn CHAT_CLAMP_LINES lines tall (rendered height, so one long
+//           unbroken paragraph folds too) + "Show all"
 //   hidden  not drawn
 //   group   consecutive tool calls (≥ 2, nothing said between them) share one
 //           summary row — "Ran 3 commands, read 2 files · +12 −3" — opened by a click
@@ -69,9 +70,13 @@ const CHAT_RULES = {
   output:       { compact: "line",   standard: "line",  verbose: "open" }, // slash-command output over CHAT_INLINE_OUTPUT
   turnFiles:    { compact: "clamp",  standard: "clamp", verbose: "clamp" }, // a "files changed" card's rows past CHAT_TURN_FILES_SHOWN
   turnSubagents: { compact: "hidden", standard: "line", verbose: "line" }, // a finished turn whose only changes went through subagents
+  turnFold:     { compact: "fold",   standard: "fold",  verbose: "open" }, // a finished turn's work before its final reply
+  turnProse:    { compact: "fold",   standard: "open",  verbose: "open" }, // a long or structured text block inside that work (CHAT_PROSE_*)
 };
 const CHAT_TURN_FILES_SHOWN = 8;     // rows of a files card drawn before "and N more"
-const CHAT_CLAMP_LINES = 12, CHAT_CLAMP_CHARS = 1500;
+const CHAT_CLAMP_LINES = 12;         // a prompt taller than this many drawn lines folds
+const CHAT_CLAMP_MIN_CHARS = 200;    // shorter than this (and few lines) is never measured
+const CHAT_OUTPUT_TAIL = 3;          // collapsed command output shows its last lines
 const CHAT_AGENT_MSG_SHORT = 3;      // an agent message this short is drawn whole
 const CHAT_INLINE_OUTPUT = { lines: 2, chars: 300 }; // command output this small is one inline line
 let chatDensity = "standard";
@@ -90,9 +95,11 @@ function chatModel(sessionId) {
 function chatFreshModel(sessionId) {
   return { sessionId, conversationId: null, generation: null, rev: null, items: new Map(), title: null, mode: null, permissionMode: null, model: null, effort: null,
     hidden: new Map(), // queue line id → the record that named it in `hides`: not drawn while that record names it
-    firstOrd: null, earlier: false, headCut: false, evicted: 0, skipped: 0, orphanResults: 0, readable: true, complete: true, offline: false, reason: null, open: new Set(), shut: new Set(), paused: false, unseen: 0,
+    firstOrd: null, earlier: false, headCut: false, evicted: 0, skipped: 0, orphanResults: 0, readable: true, complete: true, offline: false, reason: null, open: new Set(), shut: new Set(), paused: false, unseen: 0, unseenIds: new Set(),
     anchor: null, // {id, offset}: the item at the top of the view and its offset from it, while paused
     rebuild: null, // during a same-conversation cache rebuild: { anchor, lastOrd } to restore once the tail is back
+    newOrd: null, // ord of the first item that arrived while the chat was not looked at: the "New" divider sits above it
+    todoOpen: false, turnWorking: false,
   };
 }
 const chatTeardown = new WeakMap(); // container → fn run when the view is left (flushes the draft)
@@ -124,10 +131,12 @@ function renderChatView(el, s) {
     <div class="chat-hdr"><span class="chat-title"></span><span class="chat-note"></span><span class="chat-density" role="group" aria-label="How much of the work to show">${CHAT_DENSITIES.map((d) => `<span class="chat-dens${d === chatDensity ? " on" : ""}" data-d="${d}" role="button" tabindex="0" title="${esc(CHAT_DENSITY_TITLE[d])}">${CHAT_DENSITY_LABEL[d]}</span>`).join("")}</span></div>
     <div class="chat-banner" hidden></div>
     <div class="chat-scroll"><div class="chat-earlier" hidden></div><div class="chat-list"></div><div class="chat-live" hidden></div></div>
+    <div class="chat-sticky" role="button" tabindex="0" hidden><span class="chat-sticky-txt"></span></div>
     <div class="chat-jump" hidden>↓</div>
     <div class="chat-notice" hidden></div>
     <div class="chat-outbox" hidden></div>
     <div class="chat-dialog" hidden></div>
+    <div class="chat-todos" hidden></div>
     <div class="chat-composer"><button class="chat-attach" title="Attach images (or paste / drop them here)">📎</button><input class="chat-attach-in" type="file" accept="image/*" multiple hidden><textarea class="chat-input" rows="1" placeholder="Message claude — ↵ to send, ⇧↵ for a new line"></textarea><div class="chat-btns"><button class="chat-stop" title="Stop claude's turn (Esc in the pane)" hidden>■</button><button class="chat-send" title="Send (Enter)">↑</button></div><div class="chat-bar"><button class="chat-pick chat-pick-model" type="button"></button><button class="chat-pick chat-pick-effort" type="button"></button><span class="chat-perm"></span><span class="chat-bar-gap"></span><span class="chat-ring" hidden></span><div class="chat-menu" hidden></div></div><div class="chat-draft-st"></div></div>
   </div>`;
   const scroll = el.querySelector(".chat-scroll"), list = el.querySelector(".chat-list"), jump = el.querySelector(".chat-jump"), live = el.querySelector(".chat-live");
@@ -142,7 +151,7 @@ function renderChatView(el, s) {
   // search over the list, items are stacked in ord order) and its offset.
   const takeAnchor = () => {
     if (!scroll.clientHeight) return; // hidden (another tab): every rect is 0, the place would be lost
-    const kids = [...list.children].filter((c) => !c.hidden && c.dataset.id !== undefined && !c.classList.contains("ci-folded")), top = scroll.getBoundingClientRect().top;
+    const kids = [...list.children].filter((c) => !c.hidden && c.dataset.id !== undefined && !c.classList.contains("ci-folded") && !c.classList.contains("ci-tfolded")), top = scroll.getBoundingClientRect().top;
     if (!kids.length) { m.anchor = null; return; }
     let lo = 0, hi = kids.length - 1;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (kids[mid].getBoundingClientRect().bottom <= top) lo = mid + 1; else hi = mid; }
@@ -155,7 +164,7 @@ function renderChatView(el, s) {
     let el = list.querySelector(`[data-id="${CSS.escape(m.anchor.id)}"]`);
     if (!el) return false;
     const anchored = el;
-    while (el && (el.hidden || el.classList.contains("ci-folded"))) el = el.previousElementSibling; // folded since: its fold row
+    while (el && (el.hidden || el.classList.contains("ci-folded") || el.classList.contains("ci-tfolded"))) el = el.previousElementSibling; // folded since: its fold row
     if (!el) return false;
     // A stand-in goes to the top of the view: the anchored item's offset was into a box that is gone.
     const offset = el === anchored ? m.anchor.offset : 0;
@@ -186,12 +195,17 @@ function renderChatView(el, s) {
   const onPointerUp = () => { if (pointerDown) { pointerDown = false; userInput(); requestAnimationFrame(() => { if (!m.paused && !m.rebuild && !byHand() && scroll.clientHeight && !atBottom()) toBottom(); }); } };
   const onBlur = () => { pointerDown = false; }; // a drag released outside the window
   // Keyboard scrolling targets the body (the list is not focusable), not the composer.
-  const onKey = (e) => { if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown| )$/.test(e.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && !e.target.isContentEditable) userInput(); };
+  const onKey = (e) => {
+    if (e.isComposing || e.keyCode === 229) return; // the IME's own keys
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && promptKey(e)) return;
+    if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown| )$/.test(e.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && !e.target.isContentEditable) userInput();
+  };
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("pointercancel", onPointerUp);
   window.addEventListener("blur", onBlur);
   window.addEventListener("keydown", onKey, true);
   scroll.addEventListener("scroll", () => {
+    schedSticky();
     if (programmatic !== null && Math.abs(scroll.scrollTop - programmatic) < 2) { programmatic = null; return; }
     programmatic = null;
     if (!byReader()) {
@@ -201,18 +215,36 @@ function renderChatView(el, s) {
       return;
     }
     const paused = !atBottom();
+    if (!paused && m.newOrd != null) clearNew(); // the reader reached the latest
     if (paused) takeAnchor(); else m.anchor = null;
     if (paused === m.paused) return;
     m.paused = paused;
-    if (!paused) m.unseen = 0;
+    if (!paused) { m.unseen = 0; m.unseenIds.clear(); }
     drawJump();
   });
-  const drawJump = () => {
-    jump.hidden = !m.paused;
-    jump.textContent = m.unseen ? `↓ ${m.unseen} new` : "↓";
-    jump.title = m.unseen ? `${m.unseen} new since you scrolled up — jump to the latest` : "Jump to the latest";
+  // The pill sits 12px above the bottom of the scroll viewport, whatever the
+  // composer, outbox or dialog under it take — never over the send button.
+  const placeJump = () => {
+    const box = el.querySelector(".chat");
+    if (!box || !scroll.clientHeight) return;
+    jump.style.bottom = `${Math.max(0, box.clientHeight - (scroll.offsetTop + scroll.clientHeight)) + 12}px`;
   };
-  const follow = () => { m.paused = false; m.unseen = 0; m.anchor = null; toBottom(); drawJump(); };
+  // New items count while they are on show: one folded into a turn's or a run's
+  // row since it arrived (chatNodeShown) is not news the reader can find.
+  const unseenCount = () => {
+    if (!m.unseenIds.size) return m.unseen;
+    let n = m.unseen;
+    for (const c of list.children) if (c.dataset.id !== undefined && m.unseenIds.has(c.dataset.id) && chatNodeShown(c)) n++;
+    return n;
+  };
+  const drawJump = () => {
+    placeJump();
+    jump.hidden = !m.paused;
+    const n = m.paused ? unseenCount() : 0;
+    jump.textContent = n ? `↓ ${n} new` : "↓";
+    jump.title = n ? `${n} new since you scrolled up — jump to the latest` : "Jump to the latest";
+  };
+  const follow = () => { m.paused = false; m.unseen = 0; m.unseenIds.clear(); m.anchor = null; toBottom(); drawJump(); };
   // Content or viewport changing size under a following reader (late layout,
   // the tab shown again after display:none) keeps the tail on screen.
   // Not right after the reader opened something by hand (a click, Enter /
@@ -220,9 +252,98 @@ function renderChatView(el, s) {
   // was. A wheel or touch scroll does not hold it — a reader who scrolled down
   // to the tail and stays there is following.
   const byHand = () => pointerDown || Date.now() - (m.handAt || 0) < 1000;
-  const stick = new ResizeObserver(() => { if (!m.paused && !m.rebuild && !byHand() && scroll.clientHeight && !atBottom()) toBottom(); });
+  const stick = new ResizeObserver(() => { if (!jump.hidden) placeJump(); if (!m.paused && !m.rebuild && !byHand() && scroll.clientHeight && !atBottom()) toBottom(); });
   stick.observe(list); stick.observe(scroll); if (live) stick.observe(live);
-  jump.addEventListener("click", follow);
+  jump.addEventListener("click", () => { clearNew(); follow(); });
+  // ── "New" divider: above the first item that arrived while this chat was
+  // not being looked at (another tab or agent, the page hidden). Set only
+  // where items land, cleared when the reader scrolls to the latest, clicks
+  // the pill or leaves; neither ever moves the view (a scrolled-up reader is
+  // put back on their anchor, a following one stays on the tail).
+  const viewed = () => el.isConnected && scroll.clientHeight > 0 && !document.hidden;
+  let awayCatchUp = m.items.size > 0; // back to a picture already held: the first refresh brings what came meanwhile
+  const drawNew = () => {
+    let div = list.querySelector(":scope > .chat-new");
+    const at = m.newOrd == null ? null : [...list.children].find((c) => c.dataset.ord !== undefined && Number(c.dataset.ord) >= m.newOrd);
+    if (!at) { if (div) div.remove(); return; }
+    if (!div) { div = document.createElement("div"); div.className = "chat-new"; div.setAttribute("role", "separator"); div.innerHTML = `<span>New</span>`; }
+    let before = at;
+    // Above the fold row when the first new item is folded behind it.
+    for (let p = before.previousElementSibling; p && p !== div; p = before.previousElementSibling) {
+      if (p.classList.contains("chat-turnfold") || (before.classList.contains("ci-tfolded") && p.classList.contains("ci-tfolded"))) before = p; else break;
+    }
+    if (div.nextElementSibling !== before) list.insertBefore(div, before);
+  };
+  const clearNew = () => { if (m.newOrd == null) return; m.newOrd = null; drawNew(); };
+  // ── Sticky prompt: the current exchange's prompt as a one-line header at the
+  // top of the scroll area while its reply is read (the prompt itself above
+  // the view, the next prompt not reached yet). A click goes to the prompt;
+  // Alt+↑ / Alt+↓ jump between prompts.
+  const sticky = el.querySelector(".chat-sticky"), stickyTxt = sticky.firstElementChild;
+  const prompts = () => [...list.querySelectorAll(":scope > .ci-user:not(.ci-env)")].filter((n) => !n.hidden && !n.classList.contains("ci-folded") && !n.classList.contains("ci-tfolded"));
+  const drawSticky = () => {
+    if (!scroll.clientHeight) return;
+    const top = scroll.getBoundingClientRect().top, ps = prompts();
+    let lo = 0, hi = ps.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (ps[mid].getBoundingClientRect().bottom <= top) lo = mid + 1; else hi = mid; }
+    const p = lo > 0 ? ps[lo - 1] : null, next = ps[lo];
+    if (!p || (next && next.getBoundingClientRect().top <= top + sticky.offsetHeight)) { sticky.hidden = true; return; }
+    if (sticky.dataset.id !== p.dataset.id) {
+      const it = m.items.get(p.dataset.id), agent = chatAgentMessage(it && it.text);
+      const txt = (agent ? `✉ ${agent.from} · ${agent.body}` : (it && it.text) || "").replace(/\s+/g, " ").trim().slice(0, 400);
+      stickyTxt.textContent = txt; sticky.title = "Go to this prompt"; sticky.dataset.id = p.dataset.id;
+    }
+    sticky.style.top = `${scroll.offsetTop}px`;
+    sticky.hidden = false;
+  };
+  let stickyRaf = 0;
+  const schedSticky = () => { if (!stickyRaf) stickyRaf = requestAnimationFrame(() => { stickyRaf = 0; drawSticky(); drawTodos(); }); };
+  // A jump to a prompt is the reader's own scroll: it pauses the follow like a wheel would.
+  const goToPrompt = (node) => { if (!node) return; userInput(); scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 8; };
+  const promptKey = (e) => {
+    const t = e.target;
+    if (!el.isConnected || !scroll.clientHeight || !(t === document.body || t === document.documentElement || el.contains(t))) return false;
+    if ((t.tagName === "TEXTAREA" && t.value) || /^(INPUT|SELECT)$/.test(t.tagName) || t.isContentEditable) return false;
+    const top = scroll.getBoundingClientRect().top + 9, ps = prompts();
+    const node = e.key === "ArrowUp" ? ps.filter((n) => n.getBoundingClientRect().top < top - 4).pop() : ps.find((n) => n.getBoundingClientRect().top > top + 4);
+    e.preventDefault();
+    goToPrompt(node);
+    return true;
+  };
+  sticky.addEventListener("click", () => goToPrompt(list.querySelector(`[data-id="${CSS.escape(sticky.dataset.id || "")}"]`)));
+  sticky.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); sticky.click(); } });
+  // ── Todos strip: the latest TodoWrite list since the last compaction, pinned
+  // above the composer while any item is unfinished; one line until opened
+  // (m.todoOpen). Not shown once its turn ended with the pane no longer
+  // working, nor while the list's own card sits on screen right above it.
+  const todosEl = el.querySelector(".chat-todos");
+  const drawTodos = () => {
+    let latest = null, cut = -Infinity;
+    for (const it of m.items.values()) if ((it.kind === "compact" || it.kind === "summary") && it.ord > cut) cut = it.ord;
+    for (const it of m.items.values()) if (it.kind === "assistant" && it.ord > cut && (!latest || it.ord >= latest.ord)) for (const b of it.blocks) if (b.type === "tool_use" && b.name === "TodoWrite") latest = { ord: it.ord, b };
+    const todos = latest ? chatTodos(latest.b.input) : [];
+    const sess = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
+    const ended = () => [...m.items.values()].some((it) => it.ord > latest.ord && (it.kind === "turn" || chatTurnStarts(it) || (it.kind === "assistant" && it.stopReason === "end_turn")));
+    const cardAbove = () => {
+      const card = list.querySelector(`[data-tool="${CSS.escape(latest.b.id || "")}"]`);
+      if (!card || !scroll.clientHeight) return false;
+      // Right above = on screen with next to nothing drawn under it (content
+      // terms: showing or hiding the strip resizes the view, never this).
+      const c = card.getBoundingClientRect(), v = scroll.getBoundingClientRect();
+      return c.height > 0 && c.top >= v.top && c.bottom <= v.bottom && list.getBoundingClientRect().bottom - c.bottom < 48;
+    };
+    if (!todos.some((t) => t.status !== "completed") || (!(sess && sess.state === "working") && ended()) || cardAbove()) { todosEl.hidden = true; todosEl.dataset.sig = ""; return; }
+    const sig = JSON.stringify([todos.map((t) => [t.status, t.content, t.activeForm]), !!m.todoOpen]);
+    if (!todosEl.hidden && todosEl.dataset.sig === sig) return;
+    todosEl.dataset.sig = sig;
+    const done = todos.filter((t) => t.status === "completed").length, cur = todos.find((t) => t.status === "in_progress");
+    todosEl.classList.toggle("open", !!m.todoOpen);
+    todosEl.innerHTML = `<div class="chat-todos-hd" role="button" tabindex="0" title="${m.todoOpen ? "Hide the list" : "Show the whole list"}"><span class="ci-tool-caret">▸</span><span class="chat-todos-name">Todos</span><span class="ci-dim">${done} of ${todos.length} done</span>${cur ? `<span class="chat-todos-cur">◐ ${esc(cur.activeForm || cur.content)}</span>` : ""}</div>${m.todoOpen ? chatTodoListHtml(todos) : ""}`;
+    const hd = todosEl.firstElementChild, toggle = () => { m.todoOpen = !m.todoOpen; drawTodos(); };
+    hd.addEventListener("click", toggle);
+    hd.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+    todosEl.hidden = false;
+  };
   const pickDensity = (d) => {
     if (!CHAT_DENSITIES.includes(d) || d === chatDensity) return;
     chatDensity = d; if (typeof saveUIState === "function") saveUIState();
@@ -236,6 +357,7 @@ function renderChatView(el, s) {
     // Every height changed at once: a following reader stays on the tail, a
     // scrolled-up one on the item they were reading.
     if (!m.paused) toBottom(); else restoreAnchor();
+    drawNew(); schedSticky();
   };
   el.querySelectorAll(".chat-dens").forEach((b) => {
     b.addEventListener("click", () => pickDensity(b.dataset.d));
@@ -254,7 +376,10 @@ function renderChatView(el, s) {
         if (data.generation === m.generation && data.conversationId === m.conversationId) {
           const h0 = scroll.scrollHeight, t0 = scroll.scrollTop;
           m.firstOrd = data.firstOrd; m.earlier = data.earlier === true;
-          chatApplyItems(m, list, data.items);
+          // A turn whose prompt arrives with this page keeps what the reader
+          // already had of it unfolded (chatTurnFold, m.heldBefore).
+          m.heldBefore = new Set(m.items.keys());
+          try { chatApplyItems(m, list, data.items); } finally { m.heldBefore = null; }
           scrollTo(t0 + (scroll.scrollHeight - h0));
         }
       }
@@ -341,7 +466,7 @@ function renderChatView(el, s) {
       const same = data.conversationId === m.conversationId && m.items.size > 0;
       // A drop from a cursor is followed by the tail's drop (the model is
       // blank by then): the pending rebuild carries over, never a new one.
-      const rebuild = same ? { anchor: m.paused ? m.anchor : null, unseen: m.unseen, lastOrd: chatLastItem(m)?.ord ?? null } : (m.conversationId === null ? m.rebuild : null);
+      const rebuild = same ? { anchor: m.paused ? m.anchor : null, unseen: m.paused ? unseenCount() : 0, lastOrd: chatLastItem(m)?.ord ?? null } : (m.conversationId === null ? m.rebuild : null);
       const fresh = chatFreshModel(sessionId);
       Object.assign(m, fresh, { open: m.open, shut: m.shut, rebuild, outbox: m.outbox, outboxGone: m.outboxGone });
       list.innerHTML = "";
@@ -360,9 +485,12 @@ function renderChatView(el, s) {
     // only items already held, or inside the window, are taken.
     const firstHeld = fromCursor ? chatFirstOrd(m) : null;
     const incoming = (data.items || []).filter((it) => firstHeld === null || it.ord >= firstHeld || m.items.has(it.id));
-    const { added, grew, first } = chatApplyItems(m, list, incoming);
+    const { added, grew, first, firstAdded, addedIds, changed } = chatApplyItems(m, list, incoming);
+    if (firstAdded && m.newOrd == null && (awayCatchUp || !viewed())) m.newOrd = Number(firstAdded.dataset.ord);
+    if (first || firstAdded) drawNew();
     if (m.rebuild) return true; // placed, not scrolled: finishRebuild decides
-    if (m.paused) { if (added + grew) { m.unseen += added + grew; drawJump(); } if (first) restoreAnchor(); return true; }
+    // A change may fold what was counted (a turn ending): the pill is redrawn.
+    if (m.paused) { m.unseen += grew; for (const id of addedIds) m.unseenIds.add(id); if (changed) { drawJump(); restoreAnchor(); } return true; }
     if (!first) return true; // an unchanged tick never moves the view
     toBottom(); // following: the latest stays on screen however much arrived
     return true;
@@ -432,19 +560,29 @@ function renderChatView(el, s) {
     if (!el.isConnected) return;
     if (m.rebuild && !m.offline && after === null) { try { await finishRebuild(); } catch {} }
     if (!el.isConnected) return;
-    drawHeader(); drawLive(); drawEmpty();
+    drawHeader(); drawLive(); drawEmpty(); drawTodos();
+    awayCatchUp = false;
+    // The running turn folds once the pane stops working.
+    const sessNow = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sessionId);
+    if (m.items.size && !!(sessNow && sessNow.state === "working") !== !!m.turnWorking) {
+      chatTurnFold(m, list); drawNew();
+      if (m.paused) restoreAnchor(); else if (!m.rebuild && scroll.clientHeight && !atBottom()) toBottom();
+    }
+    schedSticky();
+    // Prompts placed while the tab was hidden are measured once it is laid out.
+    if (scroll.clientHeight && list.querySelector(".ci-bubble[data-unmeasured]")) { chatMeasureClamps(list); if (m.paused) restoreAnchor(); }
     if (loadT0 !== null) { const ms = performance.now() - loadT0; loadT0 = null; if (m.items.size && !m.offline && typeof perfRecord === "function") perfRecord("chatload", ms, { items: m.items.size }); } // the first refresh only: an empty conversation filled later is no load time
     try { dialogCard.tick(); } catch {}
     try { await composer.tick(); } catch {}
   };
   const composer = chatComposer(el, m, sessionId, { list });
   const dialogCard = chatDialogCard(el, sessionId);
-  chatTeardown.set(el, () => { stick.disconnect(); window.removeEventListener("pointerup", onPointerUp); window.removeEventListener("pointercancel", onPointerUp); window.removeEventListener("blur", onBlur); window.removeEventListener("keydown", onKey, true); composer.flush(); composer.dispose(); if (chatActiveComposer === composer) chatActiveComposer = null; });
+  chatTeardown.set(el, () => { m.newOrd = null; if (stickyRaf) cancelAnimationFrame(stickyRaf); stick.disconnect(); window.removeEventListener("pointerup", onPointerUp); window.removeEventListener("pointercancel", onPointerUp); window.removeEventListener("blur", onBlur); window.removeEventListener("keydown", onKey, true); composer.flush(); composer.dispose(); if (chatActiveComposer === composer) chatActiveComposer = null; });
   // Draw what the model already holds (back from another tab) before the first
   // poll — at the reader's place when they had scrolled up, with the pill.
   if (m.items.size) {
     chatApplyItems(m, list, [...m.items.values()]);
-    drawHeader(); drawLive();
+    drawHeader(); drawLive(); drawTodos();
     if (m.paused && restoreAnchor()) drawJump(); else follow();
   }
   try { dialogCard.tick(); } catch {}
@@ -505,7 +643,8 @@ function chatHiddenCopies(m, items) {
 }
 function chatApplyItems(m, list, items) {
   typeof perfMark === "function" && perfMark("chat items");
-  let added = 0, grew = 0, first = null, changed = false;
+  let added = 0, grew = 0, first = null, firstAdded = null, changed = false;
+  const addedIds = [];
   const sorted = items.concat(chatHiddenCopies(m, items)).sort((a, b) => a.ord - b.ord);
   for (let it of sorted) {
     const prev = m.items.get(it.id);
@@ -523,13 +662,21 @@ function chatApplyItems(m, list, items) {
       continue;
     }
     const node = chatItemEl(m, it);
-    if (!chatHidden(it)) { added++; if (!first) first = node; }
+    if (!chatHidden(it)) { added++; addedIds.push(it.id); if (!first) first = node; if (!firstAdded) firstAdded = node; }
     let before = null;
     for (const c of list.children) { if (c.dataset.ord !== undefined && Number(c.dataset.ord) > it.ord) { before = c; break; } }
     list.insertBefore(node, before);
   }
-  if (changed) { chatFold(m, list); chatGroup(m, list); } // an unchanged tick leaves the fold rows alone (a click mid-press lands)
-  return { added, grew, first };
+  if (changed) { chatFold(m, list); chatGroup(m, list); chatTurnFold(m, list); chatMeasureClamps(list); } // an unchanged tick leaves the fold rows alone (a click mid-press lands)
+  return { added, grew, first, firstAdded, addedIds, changed };
+}
+// Whether a drawn item shows anything: not hidden, not behind a fold row, and
+// for a message, some block not folded into its turn's row.
+function chatNodeShown(n) {
+  if (n.hidden || n.classList.contains("ci-tfolded") || n.classList.contains("ci-folded") || n.classList.contains("ci-grouptail")) return false;
+  if (n.classList.contains("ci-turn-inrow") && !n.querySelector(":scope > :not(.ci-turn-txt)")) return false; // its line is on the fold row
+  const blks = n.querySelectorAll(":scope > [data-blk]");
+  return !blks.length || [...blks].some((b) => !b.classList.contains("ci-tfolded"));
 }
 // A turn shorter than this draws no duration line (noise on every reply).
 const CHAT_TURN_SHOWN_MS = 30000;
@@ -644,7 +791,10 @@ const CHAT_TOOL_KIND = {
   Bash: "cmd", BashOutput: "cmd", KillShell: "cmd", Read: "read", NotebookRead: "read",
   Grep: "search", Glob: "search", LS: "search", WebSearch: "web", WebFetch: "web",
   Edit: "edit", MultiEdit: "edit", Write: "edit", NotebookEdit: "edit", Delete: "edit", Agent: "agent", Task: "agent",
+  TodoWrite: "todo", AskUserQuestion: "ask",
 };
+// Calls drawn as a card of their own, never inside a run: the plan and the question.
+const CHAT_TOOL_ALONE = new Set(["ExitPlanMode", "AskUserQuestion"]);
 const CHAT_KIND_WORDS = {
   cmd: (n) => `ran ${n === 1 ? "a command" : `${n} commands`}`,
   read: (n) => `read ${n === 1 ? "a file" : `${n} files`}`,
@@ -652,6 +802,8 @@ const CHAT_KIND_WORDS = {
   web: (n) => `fetched ${n === 1 ? "a page" : `${n} pages`}`,
   edit: (n) => `edited ${n === 1 ? "a file" : `${n} files`}`,
   agent: (n) => `ran ${n === 1 ? "a subagent" : `${n} subagents`}`,
+  todo: (n) => `updated the todo list${n === 1 ? "" : ` ${n} times`}`,
+  ask: (n) => `asked ${n === 1 ? "a question" : `${n} questions`}`,
   other: (n) => `used ${n === 1 ? "a tool" : `${n} tools`}`,
 };
 // Line counts come from client/tool-lines.js (shared with the server's
@@ -664,13 +816,14 @@ function chatGroupSummary(tools, sess) {
     const k = CHAT_TOOL_KIND[b.name] || "other", i = b.input || {};
     if (k === "edit") {
       edited.add(i.file_path || i.notebook_path || b.id);
-      const c = chatToolLines.toolLineDelta(b.name, i);
+      // Lines count once the edit landed: a failed or still pending edit changed nothing.
+      const c = b.result && !b.result.isError ? chatToolLines.toolLineDelta(b.name, i) : null;
       if (c) { add += c.add; del += c.del; }
     } else counts.set(k, (counts.get(k) || 0) + 1);
     if (b.result && b.result.isError) failed++;
   }
   if (edited.size) counts.set("edit", edited.size);
-  const order = ["cmd", "read", "search", "web", "edit", "agent", "other"];
+  const order = ["cmd", "read", "search", "web", "edit", "agent", "todo", "ask", "other"];
   const words = order.filter((k) => counts.has(k)).map((k) => CHAT_KIND_WORDS[k](counts.get(k))).join(", ");
   // Calls finish out of order (parallel tool use): the run is pending while
   // ANY member has no result; "now" names the latest such call.
@@ -690,7 +843,7 @@ function chatGroup(m, list) {
   // (a queue line between them went hidden) keeps one row, the other goes.
   const rowsAll = [...list.querySelectorAll(".ci-group")], rows = new Map();
   for (const r of rowsAll) for (const id of (r.dataset.ids || "").split(" ")) if (id && !rows.has(id)) rows.set(id, r);
-  const used = new Set(), inGroup = new Set(), tails = new Set();
+  const used = new Set(), inGroup = new Set(), tails = new Set(), kids = new Set();
   const runs = [];
   if (on) {
     const nodes = new Map();
@@ -707,6 +860,7 @@ function chatGroup(m, list) {
         if (b.type === "text") { if ((b.text || "").trim()) end(); return; }
         if (b.type === "thinking") { if (run && node) run.members.push(node); return; }
         if (b.type !== "tool_use" || !node) return;
+        if (CHAT_TOOL_ALONE.has(b.name)) { end(); return; } // a plan / a question is a card of its own
         if (!run) run = { tools: [], members: [], items: new Set() };
         run.tools.push(b); run.members.push(node); run.items.add(div);
       });
@@ -750,6 +904,7 @@ function chatGroup(m, list) {
     const first = run.members[0];
     if (row.nextElementSibling !== first) first.parentNode.insertBefore(row, first);
     if (!open) for (const n of run.members) inGroup.add(n);
+    else for (const n of run.members) kids.add(n); // an open run's cards: indented under its row
     // A message whose every drawn block sits in a collapsed run shows nothing of
     // its own (its timestamp folds with it), except the one carrying the row.
     if (!open) for (const div of run.items) if (div !== first.parentNode && ![...div.querySelectorAll(":scope > [data-blk]")].some((n) => !inGroup.has(n))) tails.add(div);
@@ -760,6 +915,165 @@ function chatGroup(m, list) {
   for (const n of inGroup) n.classList.add("ci-ingroup");
   for (const n of list.querySelectorAll(".ci-grouptail")) if (!tails.has(n)) n.classList.remove("ci-grouptail");
   for (const n of tails) n.classList.add("ci-grouptail");
+  for (const n of list.querySelectorAll(".ci-grpkid")) if (!kids.has(n)) n.classList.remove("ci-grpkid");
+  for (const n of kids) n.classList.add("ci-grpkid");
+}
+// Turn fold (CHAT_RULES.turnFold = "fold"): a finished human turn folds its
+// work before the final reply's last text block — tool calls, thinking, short
+// interim lines — behind a row "Worked for 2m 14s · Ran 5 commands, edited 3
+// files · +40 −12 · 1 failed"; the prompt and the final reply stay. A text block
+// that matters (CHAT_RULES.turnProse "open": over CHAT_PROSE_CHARS, or holding a
+// code block, table, list or heading) stays visible and splits the work: each
+// stretch of work around it with a tool call gets its own row ("Worked for …"
+// on the first). Never folded: the running turn (no end recorded, or the last
+// turn while the pane works with no turn record yet), a turn with an API error,
+// an error line, an abort (stopReason "aborted" / "error", a reply that is
+// "Aborted" — Pi, codex) or claude's "[Request interrupted by user…" line in
+// it, a plan (ExitPlanMode), a question (AskUserQuestion), a compaction, and
+// work with no tool call. A turn that becomes foldable while the reader is
+// scrolled up inside it, or while "Load earlier" brings the prompt of a turn
+// the reader already had on screen, starts open (a hand choice: it stays so).
+// Keyed by the prompt's id (m.open / m.shut "turn:<id>", "turn:<id>#k" for
+// the k-th row), so the hand choice holds across polls and a density switch
+// resets it.
+const CHAT_PROSE_CHARS = 280;
+const CHAT_PROSE_RE = /```|^\s*[-*+]\s|^\s*\d+[.)]\s|^#{1,6}\s|^\s*\|.*\|\s*$/m;
+const CHAT_INTERRUPTED = "[Request interrupted by user";
+function chatProse(b) {
+  if (b.type !== "text" || chatRule("turnProse") !== "open") return false;
+  const t = (b.text || "").trim();
+  return t.length > CHAT_PROSE_CHARS || CHAT_PROSE_RE.test(t);
+}
+function chatInterrupted(it) { return it.kind === "user" && typeof it.text === "string" && it.text.startsWith(CHAT_INTERRUPTED); }
+function chatTurnStarts(it) {
+  if (it.kind === "command") return true;
+  return it.kind === "user" && !chatInterrupted(it) && !(!it.images && chatEnvelope(it.text));
+}
+function chatTurns(m, nodes, working) {
+  const sorted = [...m.items.values()].filter((it) => nodes.has(it.id)).sort((a, b) => a.ord - b.ord);
+  const turns = []; let t = null;
+  for (const it of sorted) {
+    if (chatTurnStarts(it)) { if (t) turns.push(t); t = { prompt: it, items: [], ended: false, record: null }; continue; }
+    // A background update after the turn ended is chatFold's segment; one that
+    // lands mid-turn is part of the turn (chatFold reads it the same way).
+    if (it.kind === "notice" && !it.dup && (!t || t.ended)) { if (t) turns.push(t); t = null; continue; }
+    if (!t) continue;
+    t.items.push(it);
+    if (it.kind === "turn") { t.ended = true; t.record = it; }
+    else if (it.kind === "assistant" && it.stopReason === "end_turn") t.ended = true;
+  }
+  if (t) turns.push(t);
+  const out = [];
+  turns.forEach((t, k) => {
+    const last = k === turns.length - 1;
+    const keep = t.items.some((it) => it.kind === "summary" || it.kind === "compact" || (it.kind === "system" && it.level === "error") || chatInterrupted(it)
+      || (it.kind === "assistant" && (it.error || it.stopReason === "aborted" || it.stopReason === "error"
+        || it.blocks.some((b) => b.type === "tool_use" && (b.name === "ExitPlanMode" || b.name === "AskUserQuestion")))));
+    if (keep) return;
+    const asst = t.items.filter((it) => it.kind === "assistant");
+    const tail = asst.length ? asst[asst.length - 1].blocks.filter((b) => b.type === "tool_use" || (b.type === "text" && (b.text || "").trim())) : [];
+    // A turn ended by the next prompt alone (a dialect with no end record) is
+    // finished when its last message ends on text.
+    const finished = (t.ended || (!last && tail.length && tail[tail.length - 1].type === "text")) && !(last && working && !t.record);
+    if (!finished) return;
+    let final = null, finalIdx = -1;
+    for (let j = asst.length - 1; j >= 0 && !final; j--) {
+      const bs = asst[j].blocks;
+      for (let i = bs.length - 1; i >= 0; i--) if (bs[i].type === "text" && (bs[i].text || "").trim()) { final = asst[j]; finalIdx = i; break; }
+    }
+    if (!final || final.blocks[finalIdx].text.trim() === "Aborted") return;
+    const before = t.items.slice(0, t.items.indexOf(final)).filter((it) => !chatHidden(it));
+    let ms = t.record && Number.isFinite(t.record.durationMs) ? t.record.durationMs : null;
+    const fromRecord = ms !== null;
+    // A queued prompt splits claude's turn in two: the duration belongs to the
+    // part that owns the turn record, the part before it gets none.
+    const split = !t.ended && turns[k + 1] && turns[k + 1].record;
+    if (ms === null && !split && t.prompt.at && final.at) { const d = Date.parse(final.at) - Date.parse(t.prompt.at); if (d >= 0) ms = d; }
+    out.push({ key: `turn:${t.prompt.id}`, ids: t.items.map((it) => it.id), record: t.record, before, final, finalIdx, ms, fromRecord });
+  });
+  return out;
+}
+// The turn's work as fold units in drawn order: whole items, or the block
+// nodes of a message that holds a visible prose block (and of the final one,
+// up to its final text). `prose` units stay visible and split the work.
+function chatTurnUnits(t, nodes) {
+  const units = [];
+  const blocks = (it, div, upto) => {
+    for (const c of div.children) {
+      if (c.classList.contains("chat-turnfold")) continue;
+      if (c.dataset.blk === undefined) { units.push({ node: c, tools: [] }); continue; } // a run row, the timestamp
+      const i = Number(c.dataset.blk), b = it.blocks[i];
+      if (upto !== undefined && i >= upto) break;
+      if (!b) continue;
+      units.push({ node: c, tools: b.type === "tool_use" ? [b] : [], prose: chatProse(b) });
+    }
+  };
+  for (const it of t.before) {
+    const div = nodes.get(it.id);
+    if (it.kind === "assistant" && it.blocks.some(chatProse)) blocks(it, div);
+    else units.push({ node: div, tools: it.kind === "assistant" ? it.blocks.filter((b) => b.type === "tool_use") : [] });
+  }
+  blocks(t.final, nodes.get(t.final.id), t.finalIdx);
+  return units;
+}
+function chatTurnFold(m, list) {
+  const sess = (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === m.sessionId);
+  m.turnWorking = !!(sess && sess.state === "working");
+  if (!m.turnSeen) m.turnSeen = new Set();
+  const rowsAll = [...list.querySelectorAll(".chat-turnfold")], rows = new Map(rowsAll.map((r) => [r.dataset.turn, r]));
+  const used = new Set(), folded = new Set(), inRow = new Set();
+  if (chatRule("turnFold") === "fold") {
+    const nodes = new Map();
+    for (const c of list.children) if (c.dataset.id !== undefined) nodes.set(c.dataset.id, c);
+    for (const t of chatTurns(m, nodes, m.turnWorking)) {
+      if (!nodes.get(t.final.id).querySelector(`:scope > [data-blk="${t.finalIdx}"]`)) continue;
+      const segs = []; let cur = { nodes: [], tools: [] };
+      for (const u of chatTurnUnits(t, nodes)) {
+        if (u.prose) { segs.push(cur); cur = { nodes: [], tools: [] }; continue; }
+        cur.nodes.push(u.node); cur.tools.push(...u.tools);
+      }
+      segs.push(cur);
+      const work = segs.filter((sg) => sg.nodes.length && sg.tools.length);
+      // Never fold away what a reader is on: scrolled up into this turn when it
+      // ends, or holding its work before "Load earlier" brought its prompt.
+      const guard = (m.paused && m.anchor && t.ids.includes(m.anchor.id)) || (m.heldBefore && t.ids.some((id) => m.heldBefore.has(id)));
+      work.forEach((sg, k) => {
+        const key = k ? `${t.key}#${k}` : t.key;
+        if (!m.turnSeen.has(key)) { m.turnSeen.add(key); if (guard && !m.open.has(key) && !m.shut.has(key)) chatHandSet(m, key, true); }
+        const open = chatIsOpen(m, key, "line");
+        let row = rows.get(key);
+        if (!row) {
+          row = document.createElement("div");
+          row.className = "chat-turnfold"; row.setAttribute("role", "button"); row.tabIndex = 0;
+          const toggle = () => { m.handAt = Date.now(); chatHandSet(m, row.dataset.turn, !row.classList.contains("open")); chatTurnFold(m, list); };
+          row.addEventListener("click", toggle);
+          row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+        }
+        used.add(row);
+        const sum = chatGroupSummary(sg.tools, sess);
+        const head = k ? sum.text : `${t.ms !== null ? `Worked for ${chatDuration(t.ms)}` : "Worked"} · ${sum.text}`;
+        row.dataset.turn = key;
+        row.classList.toggle("open", open);
+        row.classList.toggle("err", sum.failed > 0);
+        const sig = JSON.stringify([head, sum.diff, sum.failed, open]);
+        if (row.dataset.sig !== sig) {
+          row.dataset.sig = sig;
+          row.innerHTML = `<span class="ci-tool-st ci-tool-st-${sum.failed ? "err" : "ok"}">${sum.failed ? "✗" : "✓"}</span><span class="ci-group-txt">${esc(head)}</span>${sum.diff ? `<span class="ci-group-diff">· ${esc(sum.diff)}</span>` : ""}${sum.failed ? `<span class="ci-group-fail">· ${sum.failed} failed</span>` : ""}<span class="ci-tool-caret">▸</span>`;
+          row.title = open ? "The work of this turn — click to fold it" : "The work of this turn is folded — click to show it";
+        }
+        const at = sg.nodes[0];
+        if (row.nextElementSibling !== at) at.parentNode.insertBefore(row, at);
+        if (!open) for (const n of sg.nodes) folded.add(n);
+      });
+      // The row says how long the turn took: the turn record's own line goes.
+      if (work.length && t.fromRecord && t.record && nodes.get(t.record.id)) inRow.add(nodes.get(t.record.id));
+    }
+  }
+  for (const r of rowsAll) if (!used.has(r)) r.remove();
+  for (const n of list.querySelectorAll(".ci-tfolded")) if (!folded.has(n)) n.classList.remove("ci-tfolded");
+  for (const n of folded) n.classList.add("ci-tfolded");
+  for (const n of list.querySelectorAll(".ci-turn-inrow")) if (!inRow.has(n)) n.classList.remove("ci-turn-inrow");
+  for (const n of inRow) n.classList.add("ci-turn-inrow");
 }
 // Every item drawn again under the current rules (the density switch).
 function chatRedrawAll(m, list) {
@@ -770,6 +1084,8 @@ function chatRedrawAll(m, list) {
   }
   chatFold(m, list);
   chatGroup(m, list);
+  chatTurnFold(m, list);
+  chatMeasureClamps(list);
 }
 function chatVisibleBlocks(it) { return it.kind === "assistant" ? it.blocks.filter((b) => b.type === "text" || b.type === "tool_use").length : 0; }
 // Re-render an item whose rev moved. Assistant messages keep every block whose
@@ -805,10 +1121,14 @@ function chatItemEl(m, it) {
         : `<div class="ci-line"><span class="ci-cmd">/${esc(String(it.name || "").replace(/^\//, ""))}</span> ${esc(it.args || "")}</div>${when}`;
       break;
     case "output": {
-      const t = it.text || "";
+      const t = (it.text || "").replace(/\s+$/, "");
       if (t.split("\n").length <= CHAT_INLINE_OUTPUT.lines && t.length <= CHAT_INLINE_OUTPUT.chars) { div.innerHTML = `<div class="ci-line ci-out-inline">${esc(t)}</div>`; break; }
-      const key = `${it.id}:out`;
-      div.innerHTML = `<details class="ci-out" data-key="${esc(key)}"${chatIsOpen(m, key, chatRule("output")) ? " open" : ""}><summary>command output <span class="ci-dim">${esc(chatCount(t))}</span></summary><pre>${esc(t)}</pre></details>`;
+      // Collapsed: its last lines, under "… +N lines" (the end is where the
+      // result is); opened: all of it.
+      const key = `${it.id}:out`, lines = t.split("\n"), tail = lines.slice(-CHAT_OUTPUT_TAIL).join("\n");
+      const more = lines.length - CHAT_OUTPUT_TAIL;
+      const head = more > 0 ? `… +${chatLines(more)}` : `command output`;
+      div.innerHTML = `<details class="ci-out" data-key="${esc(key)}"${chatIsOpen(m, key, chatRule("output")) ? " open" : ""}><summary><span class="ci-out-hd">${esc(head)} <span class="ci-dim">· ${esc(chatCount(t))}</span></span><span class="ci-out-tail">${esc(tail)}</span></summary><pre>${esc(t)}${it.truncated ? "\n… (clipped)" : ""}</pre></details>`;
       div.firstElementChild.addEventListener("toggle", (e) => chatHandSet(m, key, e.target.open));
       break;
     }
@@ -830,7 +1150,7 @@ function chatItemEl(m, it) {
       const st = (it.status || "").toLowerCase(), sum = it.summary || "background task update";
       const glyph = /waiting/i.test(sum) ? "⏳" : /^(completed|done|success)/.test(st) ? "✓" : /^(failed|error)/.test(st) ? "✗" : /^(killed|stopped|cancel)/.test(st) ? "■" : "•";
       const meta = [it.durationMs ? chatDuration(it.durationMs) : null, it.toolUses ? `${it.toolUses} tool${it.toolUses === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ");
-      div.innerHTML = `<details class="ci-nt"><summary><span class="ci-nt-g">${glyph}</span> ${esc(sum)}${meta ? ` <span class="ci-dim">· ${esc(meta)}</span>` : ""}</summary><pre>${esc(it.text || "")}${it.truncated ? "\n… (clipped)" : ""}</pre></details>${when}`;
+      div.innerHTML = `<details class="ci-nt" title="task notification"><summary><span class="ci-nt-g">${glyph}</span> ${esc(sum)}${meta ? ` <span class="ci-dim">· ${esc(meta)}</span>` : ""}</summary><pre>${esc(chatEnvelopeBody(it.text || ""))}${it.truncated ? "\n… (clipped)" : ""}</pre></details>${when}`;
       break;
     }
     case "queue":
@@ -842,9 +1162,12 @@ function chatItemEl(m, it) {
     case "system":
       div.innerHTML = `<div class="ci-line ci-sys${it.level === "error" ? " ci-sys-error" : ""}">${esc(it.text || it.subtype || "")}</div>`;
       break;
-    case "meta":
+    case "meta": {
+      const env = chatEnvelope(it.text || "");
+      if (env) { chatRenderEnvelope(m, div, it, env, when); break; }
       div.innerHTML = `<div class="ci-line ci-sys">${esc(it.text || "")}</div>`;
       break;
+    }
     default:
       div.innerHTML = `<div class="ci-line ci-sys">${esc(it.kind)}</div>`;
   }
@@ -859,6 +1182,33 @@ function chatAgentMessage(text) {
   return mm ? { from: mm[1], body: text.slice(mm[0].length) } : null;
 }
 function chatLines(n) { return `${n} line${n === 1 ? "" : "s"}`; }
+// Text claude's harness wraps in an XML-ish tag (<system-reminder>,
+// <task-notification>, a hook's output …) is drawn as one dim line naming the
+// kind, its body behind a click — the tags themselves never reach the screen.
+const CHAT_ENVELOPE_KINDS = new Set(["system-reminder", "task-notification", "user-prompt-submit-hook", "local-command-caveat", "command-message", "session-start-hook", "post-tool-use-hook", "pre-tool-use-hook", "stop-hook", "hook-output", "background-task", "agent-notification"]);
+const CHAT_ENVELOPE_RE = /^\s*<([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?:\s[^>]*)?>([\s\S]*?)<\/\1>\s*$/;
+function chatEnvelope(text) {
+  const mm = CHAT_ENVELOPE_RE.exec(text || "");
+  if (!mm || (!CHAT_ENVELOPE_KINDS.has(mm[1]) && !/-(?:reminder|notification|hook|caveat)$/.test(mm[1]))) return null;
+  return { kind: mm[1].replace(/-/g, " "), body: chatEnvelopeBody(mm[2]) };
+}
+// An envelope's body as plain lines: <field>value</field> → "field: value",
+// any other tag dropped, entities decoded by esc()'s caller (text only).
+function chatEnvelopeBody(text) {
+  let t = String(text || "");
+  const outer = CHAT_ENVELOPE_RE.exec(t);
+  if (outer) t = outer[2];
+  t = t.replace(/<([a-z][\w-]*)(?:\s[^>]*)?>([^<\n]*)<\/\1>/gi, (_, k, v) => `${k.replace(/[-_]/g, " ")}: ${v.trim()}`);
+  t = t.replace(/<\/?[a-z][\w-]*(?:\s[^>]*)?\/?>/gi, "");
+  t = t.replace(/&(quot|amp|lt|gt|#39|apos);/g, (_, e) => ({ quot: '"', amp: "&", lt: "<", gt: ">", "#39": "'", apos: "'" })[e]);
+  return t.replace(/\n{3,}/g, "\n\n").trim();
+}
+function chatRenderEnvelope(m, div, it, env, when) {
+  const key = `${it.id}:env`, first = (env.body.split("\n").find((l) => l.trim()) || "").trim();
+  div.classList.add("ci-env");
+  div.innerHTML = `<details class="ci-nt" data-key="${esc(key)}"${m.open.has(key) ? " open" : ""}><summary><span class="ci-nt-g">⟨⟩</span> ${esc(env.kind)}${first ? ` <span class="ci-dim">· ${esc(first.length > 100 ? `${first.slice(0, 100)}…` : first)}</span>` : ""}</summary><pre>${esc(env.body || "(empty)")}</pre></details>${when}`;
+  div.firstElementChild.addEventListener("toggle", (e) => chatHandSet(m, key, e.target.open));
+}
 // The operator's prompt (a bubble, clamped when long — CHAT_RULES.longPrompt)
 // or another agent's message (a line `✉ from X · first line · N lines` —
 // CHAT_RULES.agentMessage). Open states are hand choices keyed by the item id.
@@ -878,22 +1228,44 @@ function chatRenderUser(m, div, it, when) {
     div.firstElementChild.addEventListener("toggle", (e) => chatHandSet(m, key, e.target.open));
     return;
   }
+  const env = !it.images && chatEnvelope(it.text);
+  if (env) { chatRenderEnvelope(m, div, it, env, when); return; }
   const text = it.text || "", lines = text.split("\n"), key = `${it.id}:full`;
-  const long = lines.length > CHAT_CLAMP_LINES || text.length > CHAT_CLAMP_CHARS;
+  // Folded by its DRAWN height (CSS max-height = CHAT_CLAMP_LINES lines):
+  // chatMeasureClamps unfolds a prompt that turns out to fit once laid out.
+  const maybeLong = lines.length > CHAT_CLAMP_LINES || text.length > CHAT_CLAMP_MIN_CHARS;
   const rule = chatRule("longPrompt");
-  if (!long || chatIsOpen(m, key, rule === "clamp" ? "line" : rule)) {
-    const less = long ? `<span class="ci-clamp-btn" role="button" tabindex="0">Show less</span>` : "";
-    div.innerHTML = `<div class="ci-bubble">${esc(text)}${tail}${less}</div>${when}`;
+  if (!maybeLong || chatIsOpen(m, key, rule === "clamp" ? "line" : rule)) {
+    div.innerHTML = maybeLong
+      ? `<div class="ci-bubble" data-unmeasured="1"><div class="ci-full-txt">${esc(text)}</div>${tail}<span class="ci-clamp-btn" role="button" tabindex="0">Show less</span></div>${when}`
+      : `<div class="ci-bubble">${esc(text)}${tail}</div>${when}`;
   } else {
-    let shown = lines.slice(0, CHAT_CLAMP_LINES).join("\n");
-    if (shown.length > CHAT_CLAMP_CHARS) shown = shown.slice(0, CHAT_CLAMP_CHARS);
-    div.innerHTML = `<div class="ci-bubble ci-clamped"><div class="ci-clamp-txt">${esc(shown)}<span class="ci-clamp-fade"></span></div>${tail}<span class="ci-clamp-btn" role="button" tabindex="0">Show all · ${chatLines(lines.length)}, ${esc(chatCount(text))}</span></div>${when}`;
+    const what = lines.length > 1 ? `${chatLines(lines.length)}, ${chatCount(text)}` : chatCount(text);
+    div.innerHTML = `<div class="ci-bubble ci-clamped" data-unmeasured="1"><div class="ci-clamp-txt">${esc(text)}<span class="ci-clamp-fade"></span></div>${tail}<span class="ci-clamp-btn" role="button" tabindex="0">Show all · ${esc(what)}</span></div>${when}`;
   }
   const btn = div.querySelector(".ci-clamp-btn");
   if (btn) {
-    const toggle = () => { chatHandSet(m, key, !chatIsOpen(m, key, rule === "clamp" ? "line" : rule)); m.handAt = Date.now(); const node = chatItemEl(m, it); div.replaceWith(node); };
+    const toggle = () => { chatHandSet(m, key, !chatIsOpen(m, key, rule === "clamp" ? "line" : rule)); m.handAt = Date.now(); const node = chatItemEl(m, it); div.replaceWith(node); if (node.parentNode) chatMeasureClamps(node.parentNode); };
     btn.addEventListener("click", toggle);
     btn.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+  }
+}
+
+// A prompt folded (or offered "Show less") by text length alone is measured
+// once it is laid out: one that fits CHAT_CLAMP_LINES drawn lines is shown
+// whole with no button. A node not laid out yet (a hidden tab) waits for a
+// later call — every page applied and every redraw calls this.
+function chatMeasureClamps(list) {
+  for (const b of list.querySelectorAll(".ci-bubble[data-unmeasured]")) {
+    const txt = b.querySelector(".ci-clamp-txt, .ci-full-txt");
+    if (!txt || !txt.clientHeight) continue;
+    delete b.dataset.unmeasured;
+    const lh = parseFloat(getComputedStyle(txt).lineHeight) || 21;
+    const fits = b.classList.contains("ci-clamped") ? txt.scrollHeight <= txt.clientHeight + 2 : txt.scrollHeight <= lh * CHAT_CLAMP_LINES + 2;
+    if (!fits) continue;
+    b.classList.remove("ci-clamped");
+    b.querySelector(".ci-clamp-fade")?.remove();
+    b.querySelector(".ci-clamp-btn")?.remove();
   }
 }
 
@@ -948,6 +1320,7 @@ function chatBlockNode(m, html, i, sig) {
   if (node.classList.contains("ci-tool")) {
     node.querySelector(".ci-tool-hd").addEventListener("click", (e) => { if (e.target.closest("a,[data-open-path]")) return; chatSetOpen(m, node, !node.classList.contains("open")); });
     node.querySelectorAll("[data-open-path]").forEach((a) => a.addEventListener("click", (e) => { e.stopPropagation(); if (typeof switchTab === "function") switchTab(`file:${a.dataset.openPath}`); }));
+    chatDecorateCode(node); // the plan's code blocks
   } else if (node.classList.contains("ci-think")) {
     node.addEventListener("toggle", () => chatHandSet(m, node.dataset.think, node.open));
   } else chatDecorateCode(node);
@@ -1092,10 +1465,19 @@ function chatPathLinkable(p, sess) {
   const bases = [sess && sess.cwd, typeof wsRoot !== "undefined" ? wsRoot : null].filter((b) => typeof b === "string" && b).map((b) => b.replace(/\/+$/, "") + "/");
   return bases.some((b) => p.startsWith(b));
 }
+// claude writes a one-line `description` with every Bash call: the row says
+// what the command is for, the command itself is in the tooltip and the card.
+function chatBashLabel(i) { return typeof i.description === "string" ? i.description.trim().split("\n")[0].slice(0, 160) : ""; }
+// A −/+ diff of one replacement (Edit, each edit of a MultiEdit). The spans
+// are inline-block lines: a block span plus the "\n" in a pre-wrap <pre>
+// would draw an empty line after every row.
+function chatOldNewDiff(oldS, newS) {
+  return `<pre class="ci-diff">${String(oldS).split("\n").map((l) => `<span class="ci-l-del">− ${esc(l)}</span>`).join("\n")}\n${String(newS || "").split("\n").map((l) => `<span class="ci-l-add">+ ${esc(l)}</span>`).join("\n")}</pre>`;
+}
 function chatToolSummary(b, sess) {
   const i = b.input || {};
   if (CHAT_PATH_TOOLS.has(b.name)) return chatRelPath(i.file_path || i.notebook_path || "", sess);
-  if (b.name === "Bash") return String(i.command || "").split("\n")[0].slice(0, 160);
+  if (b.name === "Bash") return chatBashLabel(i) || String(i.command || "").split("\n")[0].slice(0, 160);
   if (b.name === "Grep" || b.name === "Glob") return String(i.pattern || "").slice(0, 120);
   if (b.name === "Agent" || b.name === "Task") return String(i.description || "").slice(0, 120);
   if (b.name === "WebFetch" || b.name === "WebSearch") return String(i.url || i.query || "").slice(0, 120);
@@ -1103,38 +1485,95 @@ function chatToolSummary(b, sess) {
   for (const v of Object.values(i)) if (typeof v === "string" && v.trim()) return v.split("\n")[0].slice(0, 120);
   return "";
 }
+// Structured cards: TodoWrite as a checklist, ExitPlanMode as the plan
+// rendered, AskUserQuestion as the questions with their options and, once the
+// result is in, the answers. The plan and the question start open.
+const CHAT_TODO_GLYPH = { pending: "☐", in_progress: "◐", completed: "☑" };
+function chatTodos(input) {
+  const list = input && Array.isArray(input.todos) ? input.todos : [];
+  return list.filter((t) => t && typeof t === "object" && typeof t.content === "string")
+    .map((t) => ({ content: t.content, activeForm: typeof t.activeForm === "string" ? t.activeForm : "", status: CHAT_TODO_GLYPH[t.status] ? t.status : "pending" }));
+}
+function chatTodoListHtml(todos) {
+  return `<ul class="ci-todo">${todos.map((t) => `<li class="ci-todo-${t.status}"><span class="ci-todo-gl">${CHAT_TODO_GLYPH[t.status]}</span><span class="ci-todo-txt">${esc(t.status === "in_progress" && t.activeForm ? t.activeForm : t.content)}</span></li>`).join("")}</ul>`;
+}
+// claude's AskUserQuestion result: `… "question"="answer", "question"="answer" …`.
+function chatAnswers(text) {
+  const out = new Map(), re = /"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"/g;
+  let mt;
+  while ((mt = re.exec(text || ""))) out.set(mt[1].replace(/\\(.)/g, "$1"), mt[2].replace(/\\(.)/g, "$1"));
+  return out;
+}
+function chatQuestionHtml(b) {
+  const qs = b.input && Array.isArray(b.input.questions) ? b.input.questions.filter((q) => q && typeof q === "object") : [];
+  const answers = b.result && !b.result.isError ? chatAnswers(b.result.text) : new Map();
+  return `<div class="ci-qs">${qs.map((q) => {
+    const question = typeof q.question === "string" ? q.question : "";
+    const ans = answers.get(question);
+    const picked = ans === undefined ? new Set() : new Set(ans.split(/,\s*/));
+    const opts = Array.isArray(q.options) ? q.options.filter((o) => o && typeof o === "object" && typeof o.label === "string") : [];
+    const known = opts.some((o) => picked.has(o.label));
+    return `<div class="ci-q">${q.header ? `<span class="ci-q-hd">${esc(String(q.header))}</span>` : ""}<div class="ci-q-text">${esc(question)}</div><ul class="ci-q-opts">${opts.map((o) => `<li class="${picked.has(o.label) ? "picked" : ""}"><span class="ci-q-gl">${picked.has(o.label) ? "●" : "○"}</span><span class="ci-q-lbl">${esc(o.label)}</span>${o.description ? `<span class="ci-q-desc">${esc(String(o.description))}</span>` : ""}</li>`).join("")}</ul>${ans !== undefined && !known ? `<div class="ci-q-ans">Answer: ${esc(ans)}</div>` : ""}</div>`;
+  }).join("")}</div>`;
+}
 function chatToolHtml(m, b, it, sess) {
-  const open = chatIsOpen(m, b.id, chatRule("toolCard"));
+  const special = b.name === "ExitPlanMode" || b.name === "AskUserQuestion";
+  const open = chatIsOpen(m, b.id, special ? "open" : chatRule("toolCard"));
   const path = CHAT_PATH_TOOLS.has(b.name) ? (b.input && (b.input.file_path || b.input.notebook_path)) : null;
   const summary = chatToolSummary(b, sess);
   const linkable = path && typeof path === "string" && path.startsWith("/") && chatPathLinkable(path, sess);
-  const sumHtml = linkable ? `<span class="ci-tool-sum" data-open-path="${esc(path)}" title="Open ${esc(path)}">${esc(summary)}</span>` : `<span class="ci-tool-sum">${esc(summary)}</span>`;
+  const cmd = b.name === "Bash" && b.input && typeof b.input.command === "string" ? b.input.command : null;
+  const sumTitle = cmd !== null ? ` title="${esc(cmd.length > 2000 ? `${cmd.slice(0, 2000)}…` : cmd)}"` : "";
+  const sumHtml = linkable ? `<span class="ci-tool-sum" data-open-path="${esc(path)}" title="Open ${esc(path)}">${esc(summary)}</span>` : `<span class="ci-tool-sum"${sumTitle}>${esc(summary)}</span>`;
   let status, cls;
   if (b.result) { status = b.result.isError ? "✗" : "✓"; cls = b.result.isError ? "err" : "ok"; }
   else { status = ""; cls = "pending"; } // glyph from CSS: "…" while the pane works (.chat-working), "–" otherwise
-  let body = "";
-  if (b.name === "Edit" && b.input && typeof b.input.unified_diff === "string") {
+  let body = "", name = b.name, sumText = summary, extra = "";
+  if (b.name === "TodoWrite" && b.input && Array.isArray(b.input.todos)) {
+    const todos = chatTodos(b.input);
+    name = "Todos"; sumText = `${todos.filter((t) => t.status === "completed").length} of ${todos.length} done`;
+    body += chatTodoListHtml(todos);
+  } else if (b.name === "ExitPlanMode" && b.input && typeof b.input.plan === "string") {
+    name = "Plan"; sumText = b.result ? (b.result.isError ? "not approved" : "approved") : "waiting for approval"; extra = " ci-plan";
+    body += `<div class="ci-md md-preview ci-plan-body">${chatMarkdown(b.input.plan)}</div>`;
+  } else if (b.name === "AskUserQuestion" && b.input && Array.isArray(b.input.questions)) {
+    const n = b.input.questions.length;
+    name = n === 1 ? "Question" : "Questions"; sumText = b.result ? (b.result.isError ? "not answered" : "answered") : "waiting for an answer"; extra = " ci-ask";
+    body += chatQuestionHtml(b);
+  } else if (b.name === "Edit" && b.input && typeof b.input.unified_diff === "string") {
     const cls = (l) => (l[0] === "+" ? "ci-l-add" : l[0] === "-" ? "ci-l-del" : l.startsWith("@@") ? "ci-dim" : "");
     if (b.input.move_path) body += `<div class="ci-dim">moved to ${esc(b.input.move_path)}</div>`;
     body += `<pre class="ci-diff">${b.input.unified_diff.replace(/\n$/, "").split("\n").map((l) => (cls(l) ? `<span class="${cls(l)}">${esc(l)}</span>` : esc(l))).join("\n")}</pre>`;
   } else if (b.name === "Delete") {
-    body += `<div class="ci-dim">file deleted</div>`;
+    // Said only once the result says it happened.
+    if (b.result && !b.result.isError) body += `<div class="ci-dim ci-deleted">file deleted</div>`;
+    else if (b.result) body += `<div class="ci-dim">not deleted</div>`;
   } else if (b.name === "Edit" && b.input && typeof b.input.old_string === "string") {
-    body += `<pre class="ci-diff">${String(b.input.old_string).split("\n").map((l) => `<span class="ci-l-del">− ${esc(l)}</span>`).join("\n")}\n${String(b.input.new_string || "").split("\n").map((l) => `<span class="ci-l-add">+ ${esc(l)}</span>`).join("\n")}</pre>`;
+    body += chatOldNewDiff(b.input.old_string, b.input.new_string);
+  } else if (b.name === "MultiEdit" && b.input && Array.isArray(b.input.edits)) {
+    const edits = b.input.edits.filter((e) => e && typeof e === "object");
+    edits.forEach((e, k) => {
+      body += `<div class="ci-dim ci-medit-hd">edit ${k + 1} of ${edits.length}${e.replace_all ? " · every occurrence" : ""}</div>`;
+      body += chatOldNewDiff(typeof e.old_string === "string" ? e.old_string : "", typeof e.new_string === "string" ? e.new_string : "");
+    });
   } else if (b.name === "Write" && b.input && typeof b.input.content === "string") {
     body += `<pre class="ci-pre">${esc(b.input.content)}</pre>`;
-  } else if (b.name === "Bash" && b.input && typeof b.input.command === "string") {
-    body += `<pre class="ci-pre">${esc(b.input.command)}</pre>`;
+  } else if (cmd !== null) {
+    // The command is in the card unless the header already shows all of it.
+    if (summary !== cmd) body += `<pre class="ci-pre ci-cmdline">${esc(cmd)}</pre>`;
   } else {
     let j = ""; try { j = JSON.stringify(b.input || {}, null, 2); } catch { j = String(b.input); }
     body += `<pre class="ci-pre">${esc(j)}</pre>`;
   }
   if (b.inputTruncated) body += `<div class="ci-trunc">… input clipped</div>`;
-  if (b.result) {
+  if (b.result && (extra || name === "Todos") && !b.result.isError) {
+    // The card itself says what came back.
+  } else if (b.result) {
     const t = b.result.text || "";
     body += `<div class="ci-tool-res${b.result.isError ? " err" : ""}"><div class="ci-tool-res-hd">${b.result.isError ? "error" : "result"}${b.result.images ? ` · ${b.result.images} image${b.result.images === 1 ? "" : "s"}` : ""}</div>${t ? `<pre class="ci-pre">${esc(t)}</pre>` : `<div class="ci-dim">(empty)</div>`}${b.result.truncated ? `<div class="ci-trunc">… result clipped</div>` : ""}</div>`;
   } else body += `<div class="ci-dim ci-tool-nores">no result recorded</div>`;
-  return `<div class="ci-tool${open ? " open" : ""}" data-tool="${esc(b.id)}"><div class="ci-tool-hd"><span class="ci-tool-st ci-tool-st-${cls}">${status}</span><span class="ci-tool-name">${esc(b.name)}</span>${sumHtml}<span class="ci-tool-caret">▸</span></div><div class="ci-tool-body">${body}</div></div>`;
+  const hdSum = sumText === summary ? sumHtml : `<span class="ci-tool-sum">${esc(sumText)}</span>`;
+  return `<div class="ci-tool${extra}${open ? " open" : ""}" data-tool="${esc(b.id)}"><div class="ci-tool-hd"><span class="ci-tool-st ci-tool-st-${cls}">${status}</span><span class="ci-tool-name">${esc(name)}</span>${hdSum}<span class="ci-tool-caret">▸</span></div><div class="ci-tool-body">${body}</div></div>`;
 }
 
 // Code blocks in assistant markdown get a sticky header: language + Copy.
@@ -1214,12 +1653,14 @@ function chatDecorateCode(root) {
     // text Copy and Run read; Run is offered only when the whole command is
     // visible (chatRunPlan) and its <pre> wraps, so no part sits off-screen.
     const raw = (code || pre).textContent.trim();
-    const plan = chatRunPlan(lang, raw);
+    // A plan's code is to read: Copy only.
+    const plan = pre.closest(".ci-plan") ? null : chatRunPlan(lang, raw);
     if (plan) wrap.classList.add("ci-code-runnable");
     hd.innerHTML = `<span class="ci-code-lang">${esc(lang || "text")}</span><span class="ci-code-acts">${plan && plan.shell ? `<span class="ci-code-run" title="${esc(`Run in a shell tab: ${plan.shell}`)}">▷ Run</span>` : ""}${plan && plan.bang ? `<span class="ci-code-more" title="${plan.shell ? "More ways to run it" : "Run it in claude's session"}">▾</span>` : ""}<span class="ci-code-copy" title="Copy code">Copy</span></span>`;
     if (plan) chatWireRun(wrap, hd, plan);
     hd.querySelector(".ci-code-copy").addEventListener("click", async (e) => {
-      const text = (code || pre).textContent;
+      // Without the trailing newline: pasted into a shell, it would run at once.
+      const text = (code || pre).textContent.replace(/\n+$/, "");
       let ok = false;
       try { await copyTextToClipboard(text); ok = true; } catch {} // artifacts.js: execCommand fallback for plain http
       e.target.textContent = ok ? "Copied" : "Copy failed";

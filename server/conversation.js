@@ -70,9 +70,26 @@ const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$
 const safeAt = (t) => (typeof t === "string" && ISO_RE.test(t) ? t : null);
 const str = (v) => (typeof v === "string" ? v : "");
 
+// Terminal escapes in command output and tool results (colours, cursor moves,
+// OSC titles and links) are drawn as text by the chat: they are removed before
+// the item is built. An OSC body is one line of at most 4096 chars up to BEL or
+// ESC \ — an opener without that terminator loses only its ESC ] (the 2-byte
+// branch below), so the scan stays linear and never swallows lines up to a far BEL.
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\u001b\][^\u0007\u001b\n]{0,4096}(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -\/]*[@-~]|\u001b[@-Z\\-_]|\u009b[0-?]*[ -\/]*[@-~]/g;
+export const stripAnsi = (s) => (s.includes("\u001b") || s.includes("\u009b") ? s.replace(ANSI_RE, "") : s);
+
 function clipText(s, max) {
   if (s.length <= max) return { text: s };
   return { text: s.slice(0, max), truncated: true };
+}
+
+// Clipped to the cap first, then stripped: a huge escape-laden text costs what
+// the cap costs.
+function clipStrip(s, max) {
+  const c = clipText(s, max);
+  c.text = stripAnsi(c.text);
+  return c;
 }
 
 // Deep copy of a tool input with every long string clipped; `truncated` set on
@@ -238,7 +255,7 @@ function seenBefore(conv, uuid) {
 
 function resultOf(b, at) {
   const { text, images } = contentText(b.content);
-  const clipped = clipText(text, RESULT_TEXT_MAX);
+  const clipped = clipStrip(text, RESULT_TEXT_MAX);
   return { text: clipped.text, isError: b.is_error === true, at, ...(images ? { images } : {}), ...(clipped.truncated ? { truncated: true } : {}) };
 }
 
@@ -303,12 +320,14 @@ function ingestUser(conv, rec) {
   const bout = !rec.plain && BASH_OUT_RE.exec(text);
   if (bout && (bout[1] !== undefined || bout[2] !== undefined)) {
     // A command that printed nothing (`!cd x`) draws no empty output line.
-    const o = [bout[1], bout[2]].filter((x) => x && x.trim()).join("\n");
-    if (o) push(conv, { id, kind: "output", at, ...clipText(o, TEXT_MAX) });
+    const parts = [bout[1], bout[2]].map((x) => x && clipStrip(x, TEXT_MAX)).filter((x) => x && x.text.trim());
+    const c = clipText(parts.map((x) => x.text).join("\n"), TEXT_MAX);
+    if (parts.some((x) => x.truncated)) c.truncated = true;
+    if (c.text) push(conv, { id, kind: "output", at, ...c });
     return;
   }
   const out = !rec.plain && STDOUT_RE.exec(text);
-  if (out) { noteSetting(conv, out[1]); push(conv, { id, kind: "output", at, ...clipText(out[1], TEXT_MAX) }); return; }
+  if (out) { const c = clipStrip(out[1], TEXT_MAX); noteSetting(conv, c.text); push(conv, { id, kind: "output", at, ...c }); return; }
   if (!text.trim() && !images) return;
   // A prompt typed mid-turn was drawn as claude's queue line first; once it is a
   // bubble, the queue line is its second copy.
@@ -331,8 +350,9 @@ function localCommand(conv, id, at, text) {
   }
   const out = STDOUT_RE.exec(text);
   if (out) {
-    noteSetting(conv, out[1]);
-    if (out[1].trim()) push(conv, { id, kind: "output", at, ...clipText(out[1], TEXT_MAX) });
+    const c = clipStrip(out[1], TEXT_MAX);
+    noteSetting(conv, c.text);
+    if (c.text.trim()) push(conv, { id, kind: "output", at, ...c });
     return true;
   }
   return false;

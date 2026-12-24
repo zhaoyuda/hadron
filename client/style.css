@@ -2944,6 +2944,8 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 
 /* ── Chat view (tab "chat", client/chat.js) ─────────────────────────────── */
 .chat { display: flex; flex-direction: column; height: 100%; min-height: 0; position: relative; background: var(--bg); font-size: 14px; }
+/* Secondary text in the chat reads at ≥ 4.5:1 on --bg (5.6) and --bg2 (5.1). */
+.chat { --text3: #848d97; }
 .chat-hdr { display: flex; align-items: baseline; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--border); color: var(--text2); flex-shrink: 0; font-size: 12px; }
 .chat-title { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 50%; }
 .chat-note { margin-left: auto; color: var(--text3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2955,7 +2957,9 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-dens + .chat-dens { border-left: 1px solid var(--border); }
 .chat-dens:hover { color: var(--text); }
 .chat-dens.on { background: var(--bg3); color: var(--text); }
-.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 0 24px; overscroll-behavior: contain; }
+.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 0 24px; overscroll-behavior: contain; scroll-padding-top: 36px; /* clear of the sticky prompt */ }
+/* A short window: the strip, outbox and dialog card shrink (each scrolls) before the conversation drops under 60 px. */
+.chat-scroll { min-height: 60px; }
 .chat-list { max-width: 860px; margin: 0 auto; padding: 0 20px; }
 .chat-earlier { max-width: 860px; margin: 0 auto 10px; padding: 6px 20px; text-align: center; color: var(--blue); cursor: pointer; font-size: 12px; }
 .chat-earlier:hover { text-decoration: underline; }
@@ -2968,11 +2972,13 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-open-primary { color: var(--blue); cursor: pointer; text-decoration: underline; white-space: nowrap; }
 .chat-live-act { font-family: 'JetBrains Mono', Menlo, monospace; color: var(--text3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 60%; }
 @keyframes chat-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
-.chat-jump { position: absolute; right: 24px; bottom: 76px; padding: 5px 11px; border-radius: 14px; background: var(--bg3); border: 1px solid var(--border); color: var(--text); font-size: 12px; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.4); z-index: 2; }
+/* Centred over the scroll area, its bottom set from the scroll viewport (placeJump in chat.js). */
+.chat-jump { position: absolute; left: 50%; transform: translateX(-50%); bottom: 76px; white-space: nowrap; padding: 5px 11px; border-radius: 14px; background: var(--bg3); border: 1px solid var(--border); color: var(--text); font-size: 12px; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.4); z-index: 2; }
 .chat-jump:hover { border-color: var(--blue); }
 
 .ci { position: relative; margin: 0 0 14px; line-height: 1.55; }
-.ci-when { position: absolute; top: 2px; right: -2px; font-size: 10px; color: var(--text3); opacity: 0; transition: opacity 0.15s; pointer-events: none; }
+/* In the gap above the item: clear of a tool card's caret on the right. */
+.ci-when { position: absolute; top: -13px; right: 0; line-height: 12px; font-size: 10px; color: var(--text3); opacity: 0; transition: opacity 0.15s; pointer-events: none; }
 .ci:hover .ci-when { opacity: 1; }
 .ci-user { display: flex; justify-content: flex-end; padding-left: 15%; }
 .ci-user .ci-when { right: auto; left: 0; }
@@ -2984,6 +2990,10 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .ci-md.md-preview > :first-child { margin-top: 0; }
 .ci-md.md-preview > :last-child { margin-bottom: 0; }
 .ci-md.md-preview p { margin: 0 0 10px; }
+.ci-md.md-preview h1, .ci-md.md-preview h2, .ci-md.md-preview h3, .ci-md.md-preview h4 { border: none; padding-bottom: 0; margin: 16px 0 8px; line-height: 1.35; }
+.ci-md.md-preview h1 { font-size: 18px; }
+.ci-md.md-preview h2 { font-size: 16px; }
+.ci-md.md-preview h3, .ci-md.md-preview h4 { font-size: 14px; }
 .ci-trunc, .ci-dim { color: var(--text3); font-size: 11px; }
 .ci-think { margin: 0 0 8px; font-size: 12px; color: var(--text2); }
 .ci-think summary, .ci-out summary, .ci-boundary summary { cursor: pointer; color: var(--text3); list-style: none; user-select: none; }
@@ -3006,8 +3016,11 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .ci-tool-body { display: none; border-top: 1px solid var(--border); padding: 6px 10px; }
 .ci-tool.open .ci-tool-body { display: block; }
 .ci-pre, .ci-diff { margin: 0; padding: 6px 8px; background: var(--bg); border-radius: 4px; font-family: 'JetBrains Mono', Menlo, monospace; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow: auto; }
-.ci-l-del { color: var(--red); background: rgba(248, 81, 73, 0.08); display: block; }
-.ci-l-add { color: var(--green); background: rgba(63, 185, 80, 0.08); display: block; }
+.ci-l-del { color: var(--red); background: rgba(248, 81, 73, 0.08); display: inline-block; min-width: 100%; }
+.ci-l-add { color: var(--green); background: rgba(63, 185, 80, 0.08); display: inline-block; min-width: 100%; }
+.ci-medit-hd { margin: 6px 0 3px; }
+.ci-medit-hd:first-child { margin-top: 0; }
+.ci-deleted { margin-top: 2px; }
 .ci-tool-res { margin-top: 6px; }
 .ci-tool-res-hd { color: var(--text3); font-size: 11px; margin-bottom: 3px; }
 .ci-tool-res.err .ci-tool-res-hd { color: var(--red); }
@@ -3022,16 +3035,23 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .ci-nt[open] > summary { white-space: normal; }
 .ci-nt-g { display: inline-block; width: 1.2em; text-align: center; }
 .ci-nt pre { margin: 4px 0 0; padding: 6px 8px; background: var(--bg2); border-radius: 4px; font-size: 11px; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; }
-.ci-auto { opacity: 0.5; }
+/* Dimmed, its text raised so the blend still reads at ≥ 4.5:1 (#a5aeb8 at .75 → 5.2 on --bg). */
+.ci-auto { opacity: 0.75; --text2: #a5aeb8; --text3: #a5aeb8; }
 .ci-auto:hover { opacity: 1; }
 .ci-folded { display: none !important; }
 .chat-fold { font-size: 12px; color: var(--text3); cursor: pointer; padding: 2px 0 8px; user-select: none; }
 .chat-fold:hover { color: var(--text2); }
 .ci-sys-error { color: var(--red); }
 .ci-out { font-size: 12px; }
+.ci-out-hd { color: var(--text3); }
+.ci-out-tail { display: block; margin: 2px 0 0; padding: 4px 8px; background: var(--bg2); border-radius: 4px; font-family: 'JetBrains Mono', Menlo, monospace; font-size: 11.5px; color: var(--text2); white-space: pre-wrap; word-break: break-word; cursor: pointer; }
+.ci-out[open] .ci-out-tail { display: none; }
 .ci-out pre { margin: 4px 0 0; padding: 6px 8px; background: var(--bg2); border-radius: 4px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; }
 .ci-boundary-line, .ci-turn-txt { text-align: center; color: var(--text3); font-size: 11px; }
 .ci-turn { margin: -8px 0 10px; }
+/* The turn's fold row says how long it took: the record's own line goes. */
+.ci-turn-inrow .ci-turn-txt { display: none; }
+.ci-turn-inrow:not(:has(> :not(.ci-turn-txt))) { display: none; }
 .ci-files { margin: 8px 0 4px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg2); font-size: 12px; }
 .ci-files-hd { display: flex; gap: 6px; align-items: baseline; color: var(--text2); margin-bottom: 4px; }
 .ci-files-changes { margin-left: auto; color: var(--blue); cursor: pointer; }
@@ -3086,7 +3106,7 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-notice[hidden], .chat-outbox[hidden] { display: none; }
 .chat-notice-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .chat-notice-btn { cursor: pointer; color: var(--blue); text-decoration: underline; white-space: nowrap; }
-.chat-outbox { flex-shrink: 0; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 30%; overflow-y: auto; }
+.chat-outbox { flex-shrink: 3; min-height: 34px; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 30%; overflow-y: auto; }
 .ob-row { display: flex; align-items: baseline; gap: 10px; padding: 5px 10px; margin: 0 0 4px; border: 1px dashed var(--border); border-radius: 10px; color: var(--text2); font-size: 13px; background: var(--bg2); }
 .ob-text { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; max-height: 4.5em; overflow: hidden; }
 .ob-meta { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; font-size: 11px; color: var(--text3); flex-shrink: 0; }
@@ -3140,7 +3160,7 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-menu-note { padding: 6px 10px 2px; color: var(--text3); font-size: 11px; border-top: 1px solid var(--border); margin-top: 4px; }
 .chat-draft-off { color: var(--yellow); }
 /* the dialog card (G4): claude's permission / plan / question dialog, parsed from the pane */
-.chat-dialog { flex-shrink: 0; display: flex; flex-direction: column; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 45%; overflow: hidden; }
+.chat-dialog { flex-shrink: 1; min-height: 120px; display: flex; flex-direction: column; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 45%; overflow: hidden; }
 .cd-hdr, .cd-foot, .cd-textrow { flex-shrink: 0; }
 .cd-body { flex-shrink: 4; }           /* a short window scrolls the body first, the options last — the buttons are the point */
 .chat-dialog[hidden] { display: none; }
@@ -3193,6 +3213,14 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .ci-group-now { display: none; color: var(--blue); font-family: 'JetBrains Mono', Menlo, monospace; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .chat-working .ci-group-now { display: inline; }
 .ci-ingroup { display: none !important; }
+/* An open run's blocks hang under its row: a 14px indent, a 2px rail, 4px apart, no card borders. */
+.ci-grpkid { margin: 0 0 0 14px !important; padding: 2px 0 2px 10px; border-left: 2px solid var(--border); }
+.ci-tool.ci-grpkid { border-top: none; border-right: none; border-bottom: none; border-radius: 0; background: none; padding-bottom: 4px; }
+.ci-tool.ci-grpkid .ci-tool-hd { padding: 2px 6px; border-radius: 4px; }
+.ci-tool.ci-grpkid .ci-tool-body { border-top: none; padding: 2px 6px 0; }
+.ci-think.ci-grpkid { padding-bottom: 4px; }
+/* A message holding nothing but an open run's blocks adds no gap: the rail runs on into the next one. */
+.ci-assistant:has(> .ci-grpkid):not(:has(> [data-blk]:not(.ci-grpkid))), .ci-assistant:has(> [data-blk].ci-grpkid + .ci-when) { margin-bottom: 0; }
 .ci-grouptail { padding-top: 0 !important; padding-bottom: 0 !important; margin-top: 0 !important; margin-bottom: 0 !important; }
 .ci-grouptail .ci-when { display: none; }
 .ci-user.ci-agentmsg { justify-content: flex-start; padding-left: 0; padding-right: 15%; }
@@ -3203,8 +3231,53 @@ details.ci-amsg > summary::before { content: "▸ "; color: var(--text3); }
 details.ci-amsg[open] > summary::before { content: "▾ "; }
 .ci-amsg-body { white-space: pre-wrap; word-break: break-word; color: var(--text); }
 details.ci-amsg[open] .ci-amsg-body { margin-top: 6px; }
-.ci-clamp-txt { position: relative; }
+/* A prompt folds by its drawn height: 12 lines of the bubble's line-height. */
+.ci-clamp-txt { position: relative; max-height: calc(1.55em * 12); overflow: hidden; }
 .ci-clamp-fade { position: absolute; left: 0; right: 0; bottom: 0; height: 32px; background: linear-gradient(transparent, var(--bg3)); pointer-events: none; }
 .ci-clamp-btn { display: block; margin: 4px 0 0 auto; background: none; border: none; color: var(--blue); cursor: pointer; font-size: 11.5px; padding: 0; }
 .ci-clamp-btn:hover { text-decoration: underline; }
 .ci-out-inline { font-size: 12px; color: var(--text3); font-family: 'JetBrains Mono', Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+/* Turn fold: a finished turn's work before its final reply as one row. */
+.ci-tfolded { display: none !important; }
+.chat-turnfold { display: flex; align-items: center; gap: 8px; margin: 2px 0 10px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg2); font-size: 12.5px; color: var(--text2); cursor: pointer; user-select: none; white-space: nowrap; overflow: hidden; }
+.chat-turnfold:hover, .chat-turnfold:focus-visible { background: var(--bg3); outline: none; }
+.chat-turnfold.open { border-style: dashed; margin-bottom: 6px; }
+.chat-turnfold.open .ci-tool-caret { transform: rotate(90deg); }
+.chat-turnfold .ci-tool-st { flex-shrink: 0; }
+/* "New" divider above what arrived while the chat was not looked at. */
+.chat-new { display: flex; align-items: center; gap: 8px; margin: 6px 0 10px; color: var(--red); font-size: 11.5px; font-weight: 600; letter-spacing: 0.02em; }
+.chat-new::before, .chat-new::after { content: ""; flex: 1; height: 1px; background: var(--red); opacity: 0.6; }
+.chat-new::before { flex: 0 0 24px; }
+/* Sticky prompt: the current exchange's prompt over the top of the scroll area. */
+.chat-sticky { position: absolute; left: 0; right: 0; z-index: 3; max-width: 860px; margin: 0 auto; box-sizing: border-box; padding: 0 20px; cursor: pointer; background: var(--bg); }
+.chat-sticky-txt { display: block; padding: 5px 12px; background: var(--bg3); border: 1px solid var(--border); border-top: none; border-radius: 0 0 8px 8px; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35); font-size: 12.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-sticky:hover .chat-sticky-txt { border-color: var(--text3); }
+/* Structured cards. */
+.ci-todo { list-style: none; margin: 2px 0; padding: 0; font-size: 13px; }
+.ci-todo li { display: flex; gap: 8px; padding: 1px 0; }
+.ci-todo-gl { flex-shrink: 0; width: 1.1em; color: var(--text3); }
+.ci-todo-in_progress .ci-todo-gl, .ci-todo-in_progress .ci-todo-txt { color: var(--blue); }
+.ci-todo-completed .ci-todo-gl { color: var(--green); }
+.ci-todo-completed .ci-todo-txt { color: var(--text3); text-decoration: line-through; }
+.ci-plan .ci-plan-body { padding: 2px 4px; }
+.ci-plan .ci-tool-name, .ci-ask .ci-tool-name { color: var(--text); }
+.ci-q + .ci-q { margin-top: 10px; }
+.ci-q-hd { display: inline-block; font-size: 11px; color: var(--text2); border: 1px solid var(--border); border-radius: 4px; padding: 0 6px; margin-bottom: 4px; }
+.ci-q-text { font-size: 13.5px; color: var(--text); margin-bottom: 4px; }
+.ci-q-opts { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+.ci-q-opts li { display: flex; gap: 8px; padding: 2px 0; color: var(--text2); }
+.ci-q-opts li.picked { color: var(--text); }
+.ci-q-opts li.picked .ci-q-gl { color: var(--blue); }
+.ci-q-gl { flex-shrink: 0; color: var(--text3); }
+.ci-q-desc { color: var(--text3); }
+.ci-q-desc::before { content: "— "; }
+.ci-q-ans { margin-top: 4px; font-size: 13px; color: var(--text); }
+/* Todos strip above the composer while a list is unfinished. */
+.chat-todos { flex-shrink: 3; min-height: 28px; overflow-y: auto; margin: 4px auto 0; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; }
+.chat-todos-hd { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg2); font-size: 12px; color: var(--text2); cursor: pointer; user-select: none; white-space: nowrap; overflow: hidden; }
+.chat-todos.open .chat-todos-hd { border-radius: 6px 6px 0 0; }
+.chat-todos.open .ci-tool-caret { transform: rotate(90deg); }
+.chat-todos-hd .ci-tool-caret { margin-left: 0; order: -1; }
+.chat-todos-name { color: var(--text); font-weight: 600; }
+.chat-todos-cur { color: var(--blue); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.chat-todos .ci-todo { max-height: 30vh; overflow-y: auto; padding: 6px 10px; border: 1px solid var(--border); border-top: none; border-radius: 0 0 6px 6px; background: var(--bg2); }
