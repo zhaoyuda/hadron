@@ -463,17 +463,29 @@ export function turnFiles(conv, idx) {
       if (b.type !== "tool_use") continue;
       if (b.name === "Agent" || b.name === "Task") {
         if (!b.result) continue;
-        // codex writes one SubAgentActivity per step of a sub-agent; its thread id names the sub-agent.
-        const th = conv.dialect === "codex" && b.input && typeof b.input.agent_thread_id === "string" ? b.input.agent_thread_id : null;
+        // codex writes one SubAgentActivity per step of a sub-agent; the hash of its thread id names the sub-agent.
+        const th = conv.dialect === "codex" && b.input && typeof b.input.agent_thread === "string" ? b.input.agent_thread : null;
         if (th) threads.add(th); else subagents++;
         continue;
       }
       const op = fileOp(conv, b);
       if (!op) continue;
       let e = byPath.get(op.path);
+      const src = op.from && op.from !== op.path ? byPath.get(op.from) : undefined;
+      if (e && op.from && op.from !== op.path) {
+        // A move onto a path that already has a row: one row, the target's,
+        // with the source row's counts added. The target's status stands,
+        // except when the target was deleted earlier in this turn (nothing at
+        // the path when the move landed): then the row tells the source's
+        // story — created if the source was created this turn, else moved.
+        if (src) { byPath.delete(op.from); e.add += src.add; e.del += src.del; e.approx ||= src.approx; }
+        if (e.ops[e.ops.length - 1] === "deleted") { e.ops = [...(src ? src.ops : []), "moved"]; e.from = (src && src.from) || op.from; }
+        e.add += op.add; e.del += op.del; e.approx ||= op.approx;
+        continue;
+      }
       // A move carries the row it moved: one row, at the new path.
-      if (!e && op.from && byPath.has(op.from)) {
-        e = byPath.get(op.from); byPath.delete(op.from);
+      if (!e && src) {
+        e = src; byPath.delete(op.from);
         e.path = op.path; if (!e.from) e.from = op.from; byPath.set(op.path, e);
       }
       if (!e) { e = { path: op.path, ops: [], add: 0, del: 0, approx: false, from: op.from }; byPath.set(op.path, e); order.push(e); }
@@ -764,7 +776,9 @@ export function codexRecords(conv, rec) {
       return [tool(str(it.kind).slice(0, 60) || "extension", {}), result("", false)];
     }
     case "ImageView": return [tool("Read", { file_path: fileUrlPath(it.path) }), result("(image)", false)];
-    case "SubAgentActivity": return [tool("Agent", { description: `${str(it.kind)} ${str(it.agent_path)}`.trim(), ...(str(it.agent_thread_id) ? { agent_thread_id: str(it.agent_thread_id).slice(0, 100) } : {}) }), result("", false)];
+    // agent_thread_id is the sub-agent's own session id: only a short hash of it
+    // goes on the item (turnFiles tells threads apart by it).
+    case "SubAgentActivity": return [tool("Agent", { description: `${str(it.kind)} ${str(it.agent_path)}`.trim(), ...(str(it.agent_thread_id) ? { agent_thread: createHash("sha256").update(str(it.agent_thread_id)).digest("hex").slice(0, 12) } : {}) }), result("", false)];
     // An item type not mapped yet is a card named by its type — never nothing.
     default: return [tool(str(it.type).slice(0, 60) || "item", {}), result("", false)];
   }

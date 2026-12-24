@@ -3034,6 +3034,7 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .ci-files-hd { display: flex; gap: 6px; align-items: baseline; color: var(--text2); margin-bottom: 4px; }
 .ci-files-changes { margin-left: auto; color: var(--blue); cursor: pointer; }
 .ci-files-changes:hover { text-decoration: underline; }
+.ci-files-sub { display: flex; gap: 6px; align-items: baseline; margin: 6px 0 2px; font-size: 12px; }
 .ci-files-row { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; line-height: 1.6; }
 .ci-files-st { color: var(--text3); font-size: 11px; }
 .ci-files-st.st-created { color: var(--green); }

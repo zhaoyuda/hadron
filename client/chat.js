@@ -68,6 +68,7 @@ const CHAT_RULES = {
   longPrompt:   { compact: "clamp",  standard: "clamp", verbose: "open" }, // the operator's own long prompt / paste
   output:       { compact: "line",   standard: "line",  verbose: "open" }, // slash-command output over CHAT_INLINE_OUTPUT
   turnFiles:    { compact: "clamp",  standard: "clamp", verbose: "clamp" }, // a "files changed" card's rows past CHAT_TURN_FILES_SHOWN
+  turnSubagents: { compact: "hidden", standard: "line", verbose: "line" }, // a finished turn whose only changes went through subagents
 };
 const CHAT_TURN_FILES_SHOWN = 8;     // rows of a files card drawn before "and N more"
 const CHAT_CLAMP_LINES = 12, CHAT_CLAMP_CHARS = 1500;
@@ -537,9 +538,14 @@ const CHAT_QUIET_TEXT = 600;
 // Items drawn as nothing never count: a turn without a long duration, a queue
 // dequeue, the second copy of a notification (claude records it twice: in its
 // queue and as the prompt it became).
-// A turn that changed files always draws (its files card).
+// A turn that changed files always draws (its files card); one whose only
+// changes went through subagents draws its line unless CHAT_RULES.turnSubagents hides it.
+function chatTurnFilesShown(it) {
+  return !!it.files && !(chatTurnSubagentsOnly(it.files) && chatRule("turnSubagents") === "hidden");
+}
+function chatTurnSubagentsOnly(f) { return !(Array.isArray(f.list) && f.list.length); }
 function chatHidden(it) {
-  return (it.kind === "turn" && !(it.durationMs >= CHAT_TURN_SHOWN_MS) && !it.files) || (it.kind === "queue" && (it.op !== "enqueue" || it.dup)) || (it.kind === "notice" && it.dup);
+  return (it.kind === "turn" && !(it.durationMs >= CHAT_TURN_SHOWN_MS) && !chatTurnFilesShown(it)) || (it.kind === "queue" && (it.op !== "enqueue" || it.dup)) || (it.kind === "notice" && it.dup);
 }
 
 // Fold pass over the drawn list: an auto turn (a notification that arrives
@@ -813,7 +819,7 @@ function chatItemEl(m, it) {
       break;
     case "turn":
       if (chatHidden(it)) { div.hidden = true; break; }
-      if (it.files) div.append(chatTurnFilesCard(m, it, sess));
+      if (chatTurnFilesShown(it)) div.append(chatTurnFilesCard(m, it, sess));
       if (it.durationMs >= CHAT_TURN_SHOWN_MS) div.insertAdjacentHTML("beforeend", `<div class="ci-turn-txt">turn · ${esc(chatDuration(it.durationMs))}</div>`);
       break;
     case "notice": {
@@ -958,9 +964,26 @@ function chatMarkdown(text) {
 // The "files changed" card at the end of a finished turn — `files` on the turn
 // item, computed by the server (conversation.js turnFiles): {list [{path,
 // status, add, del, from?, approx?}], total, truncated?, partial?, subagents?}.
+// An empty list (only subagent calls) is one dim line instead of a card.
 // Every value goes in through textContent.
 function chatTurnFilesCard(m, it, sess) {
   const f = it.files, list = Array.isArray(f.list) ? f.list : [];
+  const changes = document.createElement("span");
+  changes.className = "ci-files-changes";
+  changes.textContent = "⎇ Changes";
+  changes.title = "Open the Changes view (git's picture of the agent's folder)";
+  changes.hidden = m.git !== true;
+  changes.addEventListener("click", () => { if (typeof switchTab === "function") switchTab("changes"); });
+  chatGitProbe(m);
+  if (!list.length) {
+    // Only subagent calls changed anything: one dim line, no "Files changed" header.
+    const line = document.createElement("div");
+    line.className = "ci-files-sub ci-dim";
+    const n = f.subagents || 0, txt = document.createElement("span");
+    txt.textContent = `${n} subagent ${n === 1 ? "call" : "calls"} — files they wrote are not listed `;
+    line.append(txt, changes);
+    return line;
+  }
   const card = document.createElement("div");
   card.className = "ci-files";
   const hd = document.createElement("div");
@@ -972,12 +995,6 @@ function chatTurnFilesCard(m, it, sess) {
   n.textContent = ` · ${f.total || list.length}`;
   hd.append(title, n);
   if (f.partial) hd.title = "The turn started before the part of the conversation read so far — Load earlier completes the list";
-  const changes = document.createElement("span");
-  changes.className = "ci-files-changes";
-  changes.textContent = "⎇ Changes";
-  changes.title = "Open the Changes view (git's picture of the agent's folder)";
-  changes.hidden = m.git !== true;
-  changes.addEventListener("click", () => { if (typeof switchTab === "function") switchTab("changes"); });
   hd.append(changes);
   card.append(hd);
   const key = `${it.id}:files`, rule = chatRule("turnFiles");
@@ -1006,7 +1023,6 @@ function chatTurnFilesCard(m, it, sess) {
     nt.textContent = notes.join(" · ");
     card.append(nt);
   }
-  chatGitProbe(m);
   return card;
 }
 const CHAT_FILE_STATUS = { edited: "edited", created: "created", deleted: "deleted", moved: "moved" };

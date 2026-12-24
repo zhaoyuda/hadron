@@ -820,6 +820,21 @@ console.log("\n[files changed per turn — the turn item's `files`]");
   ].map(line).join(""));
   const xm = createConversation({ dialect: "codex" }); readConversation(cxMvFile, xm);
   ok(JSON.stringify(turns(xm)[0]?.files?.list) === JSON.stringify([{ path: "/w/m2.py", status: "created", add: 3, del: 1 }]), `codex: a file created then moved in one turn is one row at the new path, created (${JSON.stringify(turns(xm)[0]?.files?.list)})`);
+  // A move onto a path that already has a row: one row (the target's), counts
+  // added, the target's status kept; onto a path deleted earlier in the turn,
+  // the source's story (created stays created).
+  const mvOnto = (ops) => {
+    const f = join(DIR, `cx-mvo-${Math.random().toString(36).slice(2)}.jsonl`);
+    writeFileSync(f, [done(0, { type: "UserMessage", id: "mou", content: [{ type: "text", text: "do" }] }),
+      ...ops.map((changes, k) => done(1 + k, { type: "FileChange", id: `mo${k}`, status: "completed", changes })),
+      cx(9, { type: "task_complete", turn_id: "tmo", duration_ms: 1000 })].map(line).join(""));
+    const c = createConversation({ dialect: "codex" }); readConversation(f, c);
+    return JSON.stringify(turns(c)[0]?.files?.list);
+  };
+  const mo1 = mvOnto([{ "/w/t.py": { type: "update", unified_diff: "@@\n-a\n+b" } }, { "/w/s.py": { type: "add", content: "x\ny" } }, { "/w/s.py": { type: "update", unified_diff: "@@\n-x\n+z", move_path: "/w/t.py" } }]);
+  ok(mo1 === JSON.stringify([{ path: "/w/t.py", status: "edited", add: 4, del: 2 }]), `move onto an edited row: one row for the target, counts added, still edited (${mo1})`);
+  const mo2 = mvOnto([{ "/w/t.py": { type: "delete" } }, { "/w/s.py": { type: "add", content: "x" } }, { "/w/s.py": { type: "update", unified_diff: "@@\n-x\n+z", move_path: "/w/t.py" } }]);
+  ok(mo2 === JSON.stringify([{ path: "/w/t.py", status: "created", add: 2, del: 1 }]), `move of a created file onto a path deleted this turn: one row, created (${mo2})`);
   // claude: a Write over an existing file counts its whole content — marked ≈;
   // a result wording not recognised leaves the status out.
   const cw = turns(fwd([user("go", 0), asst([{ type: "tool_use", id: "ow1", name: "Write", input: { file_path: "/w/o", content: "1\n2" } }, { type: "tool_use", id: "ow2", name: "Write", input: { file_path: "/w/u", content: "1" } }], 1, "owm"), result("ow1", "The file /w/o has been updated successfully.", 1), result("ow2", "Wrote it", 1), turnRec(2)]));
@@ -841,6 +856,11 @@ console.log("\n[files changed per turn — the turn item's `files`]");
   ].map(line).join(""));
   const xs = createConversation({ dialect: "codex" }); readConversation(cxSaFile, xs);
   ok(turns(xs)[0]?.files?.subagents === 2 && turns(xs)[0].files.total === 0, `codex: sub-agents counted by thread, not by activity item (${turns(xs)[0]?.files?.subagents})`);
+  ok(!JSON.stringify(conversationWire(xs)).includes("th-a") && !JSON.stringify(conversationWire(xs)).includes("th-b"), "codex: a sub-agent's thread id is on no item of the wire");
+  const cxFx = join(__dirname, "fixtures", "codex", "rollout-chat.jsonl");
+  const xf = createConversation({ dialect: "codex" }); readConversation(cxFx, xf);
+  const fxAgent = xf.items.flatMap((it) => it.blocks || []).find((bl) => bl.name === "Agent");
+  ok(!JSON.stringify(conversationWire(xf)).includes("00000000-0000-7000-8000-0000000000aa") && /^[0-9a-f]{12}$/.test(fxAgent?.input?.agent_thread || ""), `codex fixture: the sub-agent's thread id appears nowhere on the wire, a 12-hex hash stands for it (${fxAgent?.input?.agent_thread})`);
 
   // Tail-first + backfill = the forward read, turn for turn; a turn whose
   // start lies in the unread head says partial until the backfill reads it.

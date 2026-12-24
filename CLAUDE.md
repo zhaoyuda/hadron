@@ -519,11 +519,14 @@ npm test
 #                            only when the next prompt comes before any further reply: Pi's retried run, claude's retry inside a turn
 #                            and codex's error before its turn item stay one turn), paths resolved against the agent's cwd
 #                            (createConversation({cwd}); "src/a.ts", "./src/a.ts" and the absolute form are one row), merged per path
-#                            in first-seen order (codex created-then-moved = one "created" row at the new path), +/− from
+#                            in first-seen order (codex created-then-moved = one "created" row at the new path; a move onto a path
+#                            that already has a row merges into that row — counts added, its status kept, unless it was deleted
+#                            earlier in the turn: then created if the source was created, else moved), +/− from
 #                            client/tool-lines.js (the chat's one line counter, imported by the server; a Write that is not a known
 #                            create counts its whole content and is `approx`; a claude Write whose result wording is not recognised
 #                            has status null), failed calls left out, sidechain writes not listed — `subagents` counts the subagent
-#                            calls that have a result (claude Agent/Task, codex distinct agent_thread_id) and a turn with only those
+#                            calls that have a result (claude Agent/Task, codex distinct sub-agent threads — the Agent card carries
+#                            `agent_thread`, 12 hex of sha256 of codex's agent_thread_id, never the id) and a turn with only those
 #                            gets a card with an empty list, capped at TURN_FILES_MAX (50) with truncated; a turn whose start lies
 #                            beyond the read part (unread head, headCut, evicted) is `partial`, and a backfill recomputes the first
 #                            held turn (rev moves when its list changed) — tail-first + backfill = the forward read turn for turn,
@@ -1173,7 +1176,9 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            (only when GET …/changes says the cwd is a git repo — a no or a failed request is asked again after
 #                            CHAT_GIT_RETRY_MS (60 s) when a card is built, never sooner) opens the Changes view, "N subagent calls —
 #                            their writes are not listed" when the turn had any, the card is the same node across later polls and
-#                            raises no pill)
+#                            raises no pill (the reader stays on the tail after expanding); a turn whose list is empty (subagent
+#                            calls only) is one dim line "N subagent call(s) — files they wrote are not listed" + "⎇ Changes", no
+#                            "Files changed" header, and nothing under Compact (CHAT_RULES.turnSubagents))
 #   + test/e2e/m36-freeze-log.js (freeze log — client/perf.js: a 100-ms heartbeat, a gap ≥ 200 ms between beats is a freeze
 #                            (ms from the long-animation-frame entry when the browser timed one, else the gap — an upper
 #                            bound, so a 200-ms block is never missed), carrying the perfMark labels set inside it (an
