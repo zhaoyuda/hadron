@@ -172,6 +172,10 @@ function writeAgentFile(id, data) {
 }
 
 export function saveAgent(agent) {
+  // A record deleted for good (deleteAgent) is never written again: async
+  // holders of the object (resume, autostart, handoff, outbox, attention)
+  // that finish after the unlink would otherwise bring the agent back.
+  if (agent.deleted === true) return;
   const { id, name, group, task, icon, tmuxSession, artifacts, relatedAgents, notes, sortOrder, archived, archivedAt, deletable, cwd, launchCommand, autostartedAt, pinned, parked } = agent;
   const data = { id, name, group: group || "Workers", task, artifacts: artifacts || [], relatedAgents: relatedAgents || [], notes: notes || "" };
   // Never fabricate a name here: the real one is `hadron-<workspace>-<id>`
@@ -217,6 +221,8 @@ export function saveAgent(agent) {
     data.handoff = { peer: h.peer, dir: h.dir, ...(typeof h.at === "string" ? { at: h.at } : {}), ...(typeof h.file === "string" ? { file: h.file } : {}), ...(typeof h.error === "string" ? { error: h.error.slice(0, 300) } : {}), ...(h.pending === true ? { pending: true } : {}) };
   }
   if (autostartedAt) data.autostartedAt = autostartedAt;
+  // An autostart task not typed yet (index.js autostartAgent) — absent once typed or once anything was sent.
+  if (agent.autostartPending === true) data.autostartPending = true;
   // v0.9 resume: the runtime checkpoint and the opt-in post-resume command
   // (both absent unless the resume machinery / the user set them).
   // Triage: attentionRev counts entries into done/blocked, ackRev how far the
@@ -321,6 +327,10 @@ export function archiveAgent(id) {
   });
 }
 
-export function deleteAgent(id) {
-  try { unlinkSync(join(AGENTS_DIR, `${id}.json`)); } catch {}
+// agent: the in-memory record, when there is one — marked deleted (saveAgent
+// skips it from then on) before the unlink, which waits for a locked save in
+// flight.
+export function deleteAgent(id, agent = null) {
+  if (agent) agent.deleted = true;
+  return withAgentLock(id, () => { try { unlinkSync(join(AGENTS_DIR, `${id}.json`)); } catch {} });
 }

@@ -8,14 +8,23 @@
 # next answer" (a retried tool: the result line above, the dialog below, no
 # idle screen in between); I arms "swallow the next answer" (the keystroke is
 # logged, the screen does not change); M shows a "Needs input" screen that is
-# no dialog (a y/n question with no option list).
+# no dialog (a y/n question with no option list); R shows claude's API retry
+# banner over its empty input box (a block that is no dialog); P arms "show the dialog on
+# the next printable key" (a dialog that comes up while a paste lands: the rest
+# of the paste is logged, not drawn). An optional second argument picks the
+# first screen: idle (the ❯ prompt) or trust (the folder-trust list); default
+# the Bash dialog. "composer" is claude's input box instead: a rule, the ❯ row
+# with what was typed (wrapped at 60 columns, continuation rows indented two
+# spaces, a pasted newline starts a new indented row), a rule, and the bypass-
+# permissions footer ("shift+tab to cycle"); bracketed paste is on, Enter
+# outside a paste logs SUBMIT=<the box's text, base64> and empties the box.
 if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a claude bash "$0" "$@"; fi
 LOG="$1"
 log() { printf '%q\n' "$1" >> "$LOG"; }
 # claude pins its dialog at the bottom of the screen; the detector reads the
 # last 15 rows, so each screen is scrolled down past a tall pane first.
 fresh() { printf '\e[2J\e[H'; yes '' | head -n 120; }
-MODE=idle; SEL=0; REPEAT=0; IGNORE=0
+MODE=idle; SEL=0; REPEAT=0; IGNORE=0; POP=0; QUIET=0
 idle() { MODE=idle; fresh; printf '\n\xe2\x9d\xaf \n'; }
 dialog_bash() { MODE=bash; fresh; [ -n "$1" ] && printf '%s\n' "$1"; cat <<'EOT'
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -57,9 +66,39 @@ answered() { # a digit, Enter or Escape took the dialog
   if [ "$IGNORE" = 1 ]; then IGNORE=0; return; fi
   if [ "$REPEAT" = 1 ]; then REPEAT=0; dialog_bash ' ⎿  Removed zz.txt'; return; fi
   if [ "$MODE" = miss ]; then idle; return; fi
-  idle
+  QUIET=0; idle
 }
-dialog_bash
+RULE='──────────────────────────────────────────────────────────────────────'
+BUF=""; INPASTE=0
+composer() { MODE=composer; fresh
+  printf '%s\n' '──────────────────────────────────────────────────────────────────────'
+  local first=1 line rest
+  while IFS= read -r line; do
+    rest="$line"
+    while :; do
+      if [ "$first" = 1 ]; then printf '\xe2\x9d\xaf %s\n' "${rest:0:60}"; first=0; else printf '  %s\n' "${rest:0:60}"; fi
+      rest="${rest:60}"; [ -z "$rest" ] && break
+    done
+  done <<< "$BUF"
+  printf '%s\n' '──────────────────────────────────────────────────────────────────────'
+  printf '  \xe2\x8f\xb5\xe2\x8f\xb5 bypass permissions on (shift+tab to cycle)\n'
+  printf '\e[?2004h'
+}
+case "$2" in idle) idle;; trust) dialog_trust;; composer) composer;; *) dialog_bash;; esac
+while [ "$MODE" = composer ] && IFS= read -rsN1 ch; do
+  case "$ch" in
+    $'\e')
+      rest=""; IFS= read -rsN5 -t 0.2 rest
+      case "$rest" in
+        "[200~") INPASTE=1;;
+        "[201~") INPASTE=0; composer;;
+        *) log "ESC$rest";;
+      esac;;
+    $'\r'|$'\n')
+      if [ "$INPASTE" = 1 ]; then BUF+=$'\n'; else log "SUBMIT=$(printf %s "$BUF" | base64 -w0)"; BUF=""; composer; fi;;
+    *) BUF+="$ch"; [ "$INPASTE" = 0 ] && composer;;
+  esac
+done
 while IFS= read -rsN1 ch; do
   case "$ch" in
     $'\e')
@@ -78,6 +117,9 @@ while IFS= read -rsN1 ch; do
     A) log A; REPEAT=1;;
     I) log I; IGNORE=1;;
     M) log M; MODE=miss; fresh; printf '\n Do you want to proceed? (y/n) \n';;
-    *) log "$ch"; printf '%s' "$ch";;
+    P) log P; POP=1;;
+    R) log R; MODE=retry; fresh; printf '\xe2\x9c\xbb 529 Overloaded \xc2\xb7 Retrying in 8s \xc2\xb7 attempt 3/10\n%s\n\xe2\x9d\xaf \n%s\n  \xe2\x8f\xb5\xe2\x8f\xb5 auto mode on (shift+tab to cycle)\n' "$RULE" "$RULE";;
+    *) log "$ch"
+       if [ "$POP" = 1 ]; then POP=0; QUIET=1; dialog_bash; elif [ "$QUIET" = 0 ]; then printf '%s' "$ch"; fi;;
   esac
 done

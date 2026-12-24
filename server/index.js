@@ -11,7 +11,7 @@ import { connect as netConnect } from "net";
 import { networkInterfaces, hostname, tmpdir, homedir } from "os";
 import { URL } from "url";
 import { randomBytes, createHash, createHmac, timingSafeEqual } from "crypto";
-import { StateDetector, detectState, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend, retryBannerLine } from "./state-detector.js";
+import { StateDetector, detectState, claudeDialogHold, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend, retryBannerLine, paneProgramOf } from "./state-detector.js";
 import { probeClaudeCaps, RuntimeTracker, performResume, BOOT, isClaudeCmd, decideResume, verifyAdoption, UUID_RE, PINNED_CONFIDENCE, sessionFileExists, claudeProjectDir } from "./resume.js";
 import { randomUUID } from "crypto";
 import { loadAgents, loadAgent, saveAgent, saveAgentLocked, archiveAgent, deleteAgent, initWorkspace, getWorkspaceDir, appendAgentField, removeAgentArtifact, isSelfWrite } from "./agent-store.js";
@@ -24,6 +24,7 @@ import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, 
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
 import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots, homeRule, cwdGrants, spawnCwdShape, openRegular, readRegular, FILE_READ_MAX } from "./file-jail.js";
 import { parseDialog } from "./dialog.js";
+import { liveDialog } from "./composer.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
 import { detectCodexState, codexPasteHold, codexIsUp, codexStore, resolveCodex } from "./codex-state.js";
 import { detectPiState, piPasteHold, resolvePi, piStore, piIsUp, PI_LAUNCH_FLAGS, PI_EXTENSION, verifyPiClaim, validatePiEvent, nextPiEvent, piSessionSwitch } from "./pi.js";
@@ -652,50 +653,90 @@ function autostartAgent(id, launchCommand, task) {
   if (!launcher) return; // shell → nothing to launch
   if (launchLocks.has(id)) return;
   const session = sessions.get(id);
-  if (session && session.autostartedAt) return; // once per creation
+  if (!session || session.autostartedAt) return; // once per creation
   launchLocks.add(id);
   const tmuxName = tmuxSessionName(id);
+  // This creation's own agent: a delete (and a spawn of the same id) while the
+  // task waits ends the wait — the old task is never typed into the new agent.
+  const current = () => sessions.get(id) === session;
   (async () => {
     try {
       const cmdLine = await launchLine(id, launcher);
+      if (!current()) return; // read right before the launch line is typed
       await tmuxAsync(["send-keys", "-t", tmuxName, "--", cmdLine, "Enter"]);
+      // An archive + revive (or a delete + spawn) of the id during that await
+      // made a new record: this one is never saved over it.
+      if (!current()) return;
       const clean = task ? sanitizeForKeystrokes(task) : "";
-      if (clean && isScreenBackend(launcher.kind)) {
+      let typed = !clean;
+      if (clean) {
+        // Pending until it is typed (or the operator sends anything): a restart
+        // never types it later, `hadron doctor` names it.
+        session.autostartPending = true;
+        saveAgent(session);
+      }
+      // A kind-less launcher whose pane turns out to run claude takes claude's
+      // guarded path; only a program Hadron cannot recognise is typed into blind.
+      const kind = launcher.kind || (clean && await paneRunsClaude(tmuxName, current) ? "claude" : undefined);
+      if (clean && isScreenBackend(kind)) {
         // cursor-agent / Pi: never typed blind. Wait for its composer to be on
         // screen and empty (a trust, approval or extension dialog takes Enter as
         // an answer), then paste under the pane lock like the composer does.
-        await cursorAutostartTask(id, tmuxName, String(task).trim(), launcher.kind);
-      } else if (clean) {
+        typed = await cursorAutostartTask(id, tmuxName, String(task).trim(), kind, current);
+      } else if (clean && kind === "claude") {
+        // claude: never typed blind either — a first-run folder-trust or
+        // permission dialog takes Enter (and digits) as its answer.
+        typed = await claudeAutostartTask(id, tmuxName, clean, current);
+      } else if (clean && current()) {
         await new Promise((r) => setTimeout(r, 4000)); // let the agent boot
-        await tmuxAsync(["send-keys", "-t", tmuxName, "-l", "--", clean]);
-        await new Promise((r) => setTimeout(r, 300));
-        await tmuxAsync(["send-keys", "-t", tmuxName, "Enter"]);
+        if (current()) {
+          await tmuxAsync(["send-keys", "-t", tmuxName, "-l", "--", clean]);
+          await new Promise((r) => setTimeout(r, 300));
+          await tmuxAsync(["send-keys", "-t", tmuxName, "Enter"]);
+          typed = true;
+        }
       }
-      if (session) {
+      if (typed && current()) {
+        delete session.autostartPending;
         session.autostartedAt = new Date().toISOString();
         saveAgent(session);
       }
     } catch (e) {
       console.error(`[autostart] ${id}: ${e.message}`);
     } finally {
-      launchLocks.delete(id);
+      // A delete released the lock already; a spawn of the same id may hold it now.
+      if (current()) launchLocks.delete(id);
     }
   })();
+}
+
+// Does the pane run claude, by the pane command or the program under it
+// (paneProgram)? Asked for up to 10 s while the launch comes up.
+async function paneRunsClaude(tmuxName, current) {
+  for (let i = 0; i < 10 && current(); i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const cmd = (await tmuxAsync(["display-message", "-p", "-t", tmuxName, "#{pane_current_command}"], { timeout: 2000 })).trim();
+      if (isClaudeCmd(cmd)) return true;
+      if (await paneProgramOf(tmuxName) === "claude") return true;
+    } catch {}
+  }
+  return false;
 }
 
 // The task goes in once cursor-agent's composer is up and empty — up to two
 // minutes, so a trust box the operator answers in the terminal still gets it.
 // Re-read under the pane lock right before the paste; never ready → said once.
 const CURSOR_AUTOSTART_WAIT_MS = Number(process.env.HADRON_CURSOR_AUTOSTART_WAIT_MS) || 120000;
-async function cursorAutostartTask(id, tmuxName, task, backend = "cursor") {
+async function cursorAutostartTask(id, tmuxName, task, backend = "cursor", current = () => sessions.has(id)) {
   const shellCheck = paneShellCheck(tmuxName);
   const until = Date.now() + CURSOR_AUTOSTART_WAIT_MS;
   let booted = false;
-  while (Date.now() < until && sessions.has(id)) {
+  while (Date.now() < until && current()) {
     await new Promise((r) => setTimeout(r, 1000));
     const sent = await withPaneLock(id, async () => {
       // Until the pane command leaves the shell, a "→" on screen is not cursor-agent's.
-      if (shellCheck()) return false;
+      if (!current() || shellCheck()) return false;
       let snap;
       try { ({ snap } = await readCursorPane(tmuxName, backend)); } catch { return false; }
       booted = true;
@@ -703,9 +744,49 @@ async function cursorAutostartTask(id, tmuxName, task, backend = "cursor") {
       await deliverToPane(tmuxName, task, true, shellCheck);
       return true;
     });
-    if (sent) { monitors.get(id)?.wake(); return; }
+    if (sent) { monitors.get(id)?.wake(); return true; }
   }
-  warnOnce(`cursor-autostart:${id}`, `[autostart] ${id}: ${backend === "pi" ? "Pi" : backend === "codex" ? "codex" : "cursor-agent"} ${booted ? "never showed an empty input box" : "did not start"} within ${Math.round(CURSOR_AUTOSTART_WAIT_MS / 1000)} s — the task was not typed; send it from the chat or the terminal`);
+  if (current()) autostartNotTyped(id, `${backend === "pi" ? "Pi" : backend === "codex" ? "codex" : "cursor-agent"} ${booted ? "never showed an empty input box" : "did not start"} within ${Math.round(CURSOR_AUTOSTART_WAIT_MS / 1000)} s — the task was not typed; send it from the chat or the terminal`);
+}
+// A task autostart could not type: once in the log and on `hadron doctor`
+// (runtime-only autostartError, until the server restarts).
+function autostartNotTyped(id, why) {
+  const s = sessions.get(id);
+  if (s) s.autostartError = { at: new Date().toISOString(), error: why };
+  warnOnce(`autostart:${id}`, `[autostart] ${id}: ${why}`);
+}
+
+// claude-kind autostart: the task goes in once claude is the pane's process,
+// its ❯ input box is on screen and empty (atClaudePrompt) and no dialog is up
+// (claudeDialogHold — a first-run folder-trust box the operator answers in the
+// terminal still gets the task afterwards). Re-read under the pane lock right
+// before the paste and again before the Enter; never ready → said once.
+const CLAUDE_AUTOSTART_WAIT_MS = Number(process.env.HADRON_CLAUDE_AUTOSTART_WAIT_MS) || 120000;
+async function claudeAutostartTask(id, tmuxName, task, current = () => sessions.has(id)) {
+  const shellCheck = paneShellCheck(tmuxName);
+  const until = Date.now() + CLAUDE_AUTOSTART_WAIT_MS;
+  let booted = false, dialog = false;
+  while (Date.now() < until && current()) {
+    await new Promise((r) => setTimeout(r, 1000));
+    let sent;
+    try {
+      sent = await withPaneLock(id, async () => {
+        if (!current() || shellCheck()) return false;
+        booted = true;
+        if (await claudePaneHold(tmuxName)) { dialog = true; return false; }
+        if (!(await atClaudePrompt(tmuxName))) return false;
+        await deliverToPane(tmuxName, task, true, shellCheck, () => claudeEnterHold(tmuxName));
+        return true;
+      });
+    } catch (e) {
+      if (!e.pasted) continue; // nothing typed (claude exited, tmux did not answer): asked again
+      // Pasted, Enter held (a dialog came up) or lost: never typed a second time.
+      if (current()) autostartNotTyped(id, e.enterHeld || e.captureFailed ? `the task ${e.message.replace(/^the text /, "")}` : `the task was pasted but Enter may not have landed (${e.message}) — Primary shows where it is`);
+      return false;
+    }
+    if (sent) { monitors.get(id)?.wake(); return true; }
+  }
+  if (current()) autostartNotTyped(id, `claude ${!booted ? "did not start" : dialog ? "was showing a dialog (folder trust or a permission?)" : "never showed an empty input box"} within ${Math.round(CLAUDE_AUTOSTART_WAIT_MS / 1000)} s — the task was not typed; send it from the chat or the terminal`);
 }
 
 // Stamp Hadron's own port + token onto a freshly created tmux session so the
@@ -1303,6 +1384,19 @@ app.get("/api/doctor", async (req, res) => {
       finding.message += ` · ▷ Run: a run tab's watcher was not running ${session.runWatchFails}× (perl missing, or the pipe closed) — Run refused or opened another tab`;
       if (finding.level !== "red") finding.level = "yellow";
     }
+    if (session.outboxHold?.warned && Date.now() - session.outboxHold.lastAt < 10000) {
+      finding.message += ` · a queued chat message has been held since ${new Date(session.outboxHold.since).toISOString()} — ${session.outboxHold.reason} (answer it in the terminal; if no dialog is up, the screen reader misreads this pane)`;
+      if (finding.level !== "red") finding.level = "yellow";
+    }
+    if (session.autostartError) {
+      finding.message += ` · autostart: ${session.autostartError.error}`;
+      if (finding.level !== "red") finding.level = "yellow";
+    } else if (session.autostartPending && !launchLocks.has(session.id)) {
+      // Persisted: an autostart task that was never typed (a restart since, or
+      // the wait ended) — Hadron never types it later; nothing sent since either.
+      finding.message += " · autostart: the agent's task was never typed into it — send it from the chat or the terminal";
+      if (finding.level !== "red") finding.level = "yellow";
+    }
     if (session.dialogMisses) {
       finding.message += ` · ${session.dialogMisses} "Needs input" screen(s) the chat view could not read as a dialog — answer those in the terminal (a dialog shape server/dialog.js does not know?)`;
       if (finding.level !== "red") finding.level = "yellow";
@@ -1768,7 +1862,7 @@ function openSessionWire(s) {
 // routes call it without, `authenticated` adding the token-only readers.
 function resolvedSession(s, { authenticated = false, open = false } = {}) {
   if (open) return openSessionWire(s);
-  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, runWatchFails, usageResetAt, usageTry, usageArmed, usageHold, usageWindow, usageSince, runtime, ...rest } = s;
+  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, runWatchFails, autostartError, outboxHold, usageResetAt, usageTry, usageArmed, usageHold, usageWindow, usageSince, runtime, ...rest } = s;
   const dr = authenticated ? draftOut(s) : null;
   if (recoveredFrom) rest.recoveredFrom = safeRecoveredFrom(recoveredFrom);
   const context = contextWire(s);
@@ -1868,6 +1962,7 @@ app.post("/api/sessions/:id/restore", (req, res) => {
   if (!agent.archived) return res.status(400).json({ error: "agent is not archived" });
   delete agent.archived;
   delete agent.archivedAt;
+  delete agent.autostartPending; // a restored record's untyped task is no longer pending
   agent.state = "idle";
   agent.tmuxSession = tmuxSessionName(id);
   canonicalizeArtifactsOn(agent); // an archived record missed the boot-time passes
@@ -2072,12 +2167,12 @@ app.post("/api/hook/pi-control", (req, res) => {
   piControl.poll(who.id, r, (body) => { if (!res.writableEnded) res.json(body); }, (fn) => res.on("close", fn));
 });
 
-app.delete("/api/sessions/:id/permanent", (req, res) => {
+app.delete("/api/sessions/:id/permanent", async (req, res) => {
   const { id } = req.params;
   const agent = loadAgent(id);
   if (!agent) return res.status(404).json({ error: "agent not found" });
   if (!agent.archived) return res.status(400).json({ error: "agent must be archived before permanent delete" });
-  deleteAgent(id);
+  await deleteAgent(id);
   res.json({ ok: true });
 });
 
@@ -2136,6 +2231,7 @@ function adoptOrphanId(id) {
     : { id, name: id, group: "Workers", task: null, state: "idle", tmuxSession: tmuxSessionName(id), artifacts: [], relatedAgents: [], notes: "" };
   delete session.archived;
   delete session.archivedAt;
+  delete session.autostartPending; // a restored record's untyped task is no longer pending
   if (existing) console.log(`[orphans] adopted ${id}: restored existing record${existing.archived ? " (was archived)" : ""}`);
   takeRecordedCwd(session, { record: !!existing }); // no record: nothing outside the workspace
   sessions.set(id, session);
@@ -2256,7 +2352,9 @@ async function createAgentSession({ id, name, group, task, cwd, launchCommand, l
     if (Array.isArray(relatedAgents)) session.relatedAgents = relatedAgents;
     if (task !== undefined) session.task = task || null;
   }
-  // A new creation re-arms autostart.
+  // A new creation re-arms autostart; a revived record's untyped task is no
+  // longer pending (its autostart, if one still waits, belongs to the old record).
+  delete session.autostartPending;
   if (!existing) delete session.autostartedAt;
   // The folder the agent was spawned in (spawnCwd, persisted) — the detector
   // moves session.cwd with the pane and never touches this one; the jail
@@ -2433,7 +2531,9 @@ app.patch("/api/sessions/:id", async (req, res) => {
   res.json(resolvedSession(session));
 });
 
-// Low-level pane-write primitive. Types `keys` literally (no shell) and optionally Enter.
+// Low-level pane-write primitive (`hadron send`). Types `keys` literally (no shell)
+// and optionally Enter, unconditionally: no shell, dialog or turn check — into a
+// dialog the keys are its answer. Messages go through /message, which checks.
 app.post("/api/sessions/:id/send-keys", async (req, res) => {
   const { id } = req.params;
   if (!isValidId(id)) return res.status(400).json({ error: "invalid id" });
@@ -2469,14 +2569,14 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     // Pi stops through its own extension (ctx.abort) — no keystroke that a
     // dialog could take as its answer. Without the channel: the terminal.
     if (!piControl.connected(id)) return res.status(409).json({ error: "Hadron's Pi extension is not connected — press Escape in the terminal" });
-    if (s.state !== "working") return res.status(409).json({ error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null });
+    if (s.state !== "working") return res.status(409).json({ error: nothingToStop(s), state: s.state || null });
     const r = await piControl.command(id, "abort");
     if (!r.ok) return res.status(r.noAnswer ? 504 : 409).json({ error: r.error });
     monitors.get(id)?.wake();
     ackByInput(id);
     return res.json({ ok: true, via: "pi" });
   }
-  if (s.state !== "working") return res.status(409).json({ error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null });
+  if (s.state !== "working") return res.status(409).json({ error: nothingToStop(s), state: s.state || null });
   const tmuxName = tmuxSessionName(id);
   const shell = paneShellCheck(tmuxName)();
   if (shell) return res.status(409).json({ error: `the pane is a ${shell} prompt — nothing to stop`, shell });
@@ -2485,13 +2585,18 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     // screen, and the detector reads a tick behind it: a dialog already up
     // would take the Escape as its Cancel. An unreadable screen sends nothing.
     const refused = await withPaneLock(id, async () => {
-      if (s.state !== "working") return { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
+      if (s.state !== "working") return { status: 409, body: { error: nothingToStop(s), state: s.state || null } };
       const sh = paneShellCheck(tmuxName)();
       if (sh) return { status: 409, body: { error: `the pane is a ${sh} prompt — nothing to stop`, shell: sh } };
       let lines;
       try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
       catch (e) { return { status: 503, body: { error: `the pane could not be read (${e.message}) — nothing sent` } }; }
-      if (parseDialog(lines)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
+      // A dialog — one the parser reads, or a "Needs input" screen it does not
+      // know (claudeDialogHold; claude's composer rows never count) — would take
+      // the Escape as its Cancel. A block that is no dialog (an API retry
+      // banner, a usage limit) takes it as "stop": the operator's way out of a
+      // retry loop.
+      if (claudeDialogHold(lines) || liveDialog(lines)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
       await tmuxAsync(["send-keys", "-t", tmuxName, "Escape"]);
       return null;
     });
@@ -2503,6 +2608,11 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+// The 409 of a ■ that finds no turn, naming the block when that is why.
+function nothingToStop(s) {
+  return `nothing to stop — the agent is ${s.state || "unknown"}${s.state === "blocked" && s.blockReason ? ` (${s.blockReason})` : ""}`;
+}
 
 // codex's ■: one Escape, which codex takes as "interrupt" while its status row
 // says "esc to interrupt". Judged on a fresh read under the pane lock — an
@@ -2618,7 +2728,7 @@ app.post("/api/sessions/:id/dialog/answer", async (req, res) => {
       if (s.dialog !== d) throw stale("the dialog changed while waiting for the pane");
       try {
         const lines = await capture();
-        const fresh = parseDialog(lines);
+        const fresh = liveDialog(lines);
         if (!fresh || fresh.key !== d.key) {
           // the card was behind the pane: hand back what is there now
           const mon = monitors.get(id);
@@ -2706,7 +2816,9 @@ app.post("/api/sessions/:id/message", async (req, res) => {
       return res.status(202).json({ ok: true, queued: true, entry });
     }
     entry.state = "sending";
-    const done = await withPaneLock(id, () => deliverOutboxEntry(s, entry, { auto: when !== "now" }));
+    // when:"now" is the operator's word like "Send now": it skips the wait for
+    // the turn, never the screen check.
+    const done = await withPaneLock(id, () => deliverOutboxEntry(s, entry, { auto: when !== "now", sendNow: when === "now" }));
     if (done.state === "queued") {
           if (done.saveError) {
             const e = done.saveError; delete done.saveError;
@@ -2714,7 +2826,8 @@ app.post("/api/sessions/:id/message", async (req, res) => {
             saveAgentLocked(s).catch(() => {}); // best effort: the disk may still say `sending` from before the hold
             return res.status(500).json({ error: `could not save the record (${e.code || "error"}) — not queued` });
           }
-          return res.status(202).json({ ok: true, queued: true, entry: done });
+          const why = outboxHoldWhy.get(done);
+          return res.status(202).json({ ok: true, queued: true, entry: done, ...(why ? { error: `${why} — nothing was typed, it is queued until the screen allows it` } : {}) });
         }
     if (done.state !== "handed") return res.status(409).json({ error: done.error, entry: done });
     return res.json({ ok: true, bytes: Buffer.byteLength(text), entry: done });
@@ -2752,21 +2865,28 @@ app.post("/api/sessions/:id/message", async (req, res) => {
       // bare shell" only — it never answers a cursor dialog.
       const backend = sessions.get(id)?.backend;
       const cursor = isScreenBackend(backend);
-      if (cursor && !(force && shellCheck())) {
-        const hold = screenPasteHold((await readCursorPane(tmuxName, backend)).snap, backend);
-        if (hold) throw Object.assign(new Error(`${hold} — not sent`), { cursorHold: true });
+      // claude: a digit or an Enter in the pasted text answers its permission
+      // dialog — the screen is read under the lock, held on a dialog, and read
+      // again before the Enter. force means "paste into a bare shell" only.
+      const intoShell = force && shellCheck();
+      if (!intoShell) {
+        const hold = cursor ? screenPasteHold((await readCursorPane(tmuxName, backend)).snap, backend) : await claudePaneHold(tmuxName);
+        if (hold) throw Object.assign(new Error(cursor ? `${hold} — not sent` : `${hold} — not sent; answer it in the terminal or the chat's card, then send again`), { cursorHold: true });
       }
-      await deliverToPane(tmuxName, text, enter, force ? null : shellCheck, cursor && !(force && shellCheck()) ? () => cursorEnterHold(tmuxName, backend) : null);
+      await deliverToPane(tmuxName, text, enter, force ? null : shellCheck, intoShell ? null : cursor ? () => cursorEnterHold(tmuxName, backend) : () => claudeEnterHold(tmuxName));
     });
     monitors.get(id)?.wake();   // input landed: capture at full rate again
   } catch (e) {
     if (e.shell) return res.status(409).json({ error: `agent exited while the message was in flight — pane is now a ${e.shell} prompt; nothing pasted`, shell: e.shell });
     if (e.cursorHold) return res.status(409).json({ error: e.message });
     if (e.enterHeld) return res.status(409).json({ error: e.message, pasted: true });
+    if (e.pasted) return res.status(409).json({ error: e.captureFailed ? e.message : `the text was pasted but Enter may not have landed (${e.message}) — the terminal (Primary) shows whether it went`, pasted: true, uncertain: true });
     if (e.piUncertain) return res.status(504).json({ error: e.message, uncertain: true });
     if (e.piRefused) return res.status(409).json({ error: e.message });
     return res.status(500).json({ error: e.message });
   }
+  const sent = sessions.get(id);
+  if (sent?.autostartPending) { delete sent.autostartPending; saveAgent(sent); } // an untyped autostart task is the operator's now
   res.json({ ok: true, bytes: Buffer.byteLength(text), ...(viaPi ? { via: "pi" } : {}) });
 });
 
@@ -2859,11 +2979,12 @@ async function atClaudePrompt(tmuxName) {
 // is already marked `sending` by the caller (synchronously, so a dispatcher
 // tick cannot pick it a second time while the lock is held by someone else).
 // Ends `handed` (pasted + Enter) or `failed` with the reason; saved both ways.
-// `auto` (the dispatcher and a when:"auto" POST): the pane is captured under
-// the lock and a dialog on it — one the detector has not read yet, its
-// verdict is up to a tick behind the screen — puts the entry back to `queued`
-// instead of pasting into the dialog's field. "Send now" and when:"now" skip
-// the check: the operator asked for it, dialog or not.
+// On every path (the dispatcher, a when:"auto" or when:"now" POST, "Send
+// now") the pane is captured under the lock and a dialog on it — one the
+// detector has not read yet, its verdict is up to a tick behind the screen —
+// or a screen that cannot be read puts the entry back to `queued` instead of
+// pasting into the dialog's field, and the screen is read again before the
+// Enter.
 // Does this message go to a Pi agent through Hadron's extension? Yes when the
 // channel is connected and the text is a message for the model — Pi's own
 // commands (/tree, /compact) and bash lines (!ls) are typed at its prompt
@@ -2887,7 +3008,28 @@ function piChannelFor(s, text) {
   return false;
 }
 
-async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}) {
+// Why the last delivery of an entry held it (runtime only): the "Send now"
+// answer names it.
+const outboxHoldWhy = new WeakMap();
+// An auto entry the SCREEN held (a dialog, an unreadable pane) while the
+// detector let it through: past this long it is said once in the log and on
+// `hadron doctor` — a hold that never ends is a feature silently off.
+const OUTBOX_HOLD_WARN_MS = Number(process.env.HADRON_OUTBOX_HOLD_WARN_MS) || 60000;
+function noteOutboxHold(s, reason) {
+  // held on every dispatcher pass in a row (1 s apart; a pass skipped while the
+  // detector reads blocked is a new hold)
+  if (!s.outboxHold || Date.now() - s.outboxHold.lastAt > 5000) s.outboxHold = { since: Date.now(), reason };
+  s.outboxHold.reason = reason;
+  s.outboxHold.lastAt = Date.now();
+  if (Date.now() - s.outboxHold.since >= OUTBOX_HOLD_WARN_MS) {
+    s.outboxHold.warned = true;
+    warnOnce(`outbox-hold:${s.id}`, `[outbox] ${s.id}: a queued message has been held for over ${Math.round(OUTBOX_HOLD_WARN_MS / 1000)} s — ${reason}; \`hadron doctor\` has the note`);
+  }
+}
+// sendNow: the operator's word ("Send now", a when:"now" POST) — it skips the
+// wait for the turn to end, never the dialog check: a claude screen showing a
+// dialog (or one that cannot be read) keeps the entry queued.
+async function deliverOutboxEntry(s, entry, { auto = false, sendNow = false, usage = false } = {}) {
   const tmuxName = tmuxSessionName(s.id);
   delete entry.error;
   try { await saveAgentLocked(s); } catch {}
@@ -2919,6 +3061,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
       const r = await piControl.command(s.id, "send", { text: entry.text });
       if (r.ok) {
         monitors.get(s.id)?.wake();
+        delete s.autostartPending;
         entry.state = "handed"; entry.handedAt = new Date().toISOString();
         // Steered into a running turn: Pi records it when it takes it.
         entry.handedWhile = r.value?.as === "steer" ? "working" : "prompt";
@@ -2949,7 +3092,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
       try { await saveAgentLocked(s); } catch (e) { entry.saveError = e; }
       return entry;
     }
-    if (auto || entry.idleOnly || cursor) {
+    if (auto || sendNow || entry.idleOnly || cursor) {
       // The detector's verdict is a tick behind and a quiet pane is captured only
       // every 5th tick: read the screen now. A dialog holds the entry — and so
       // does a tmux that does not answer: an unknown screen is never pasted into
@@ -2969,14 +3112,15 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
       if (lines) { delete s.outboxCaptureFails; delete s.outboxCaptureRetryAt; }
       const cursorHold = cursor && lines ? screenPasteHold(cursorSnap, s.backend) : null;
       let usageHold = null;
+      const dialogHold = !cursor && lines ? claudeDialogHold(lines) : null;
       if (usage) usageHold = !lines ? "the pane could not be captured"
         : behind ? "an earlier message is still queued"
-        : parseDialog(lines) ? "a dialog is on screen"
+        : dialogHold || parseDialog(lines) ? "a dialog is on screen"
         : !usageScreen(lines, s.usageWindow) ? "the pane no longer shows the usage limit"
         : !(await atClaudePrompt(tmuxName)) ? "claude's empty prompt is not on screen (a draft in its box, an editor, or the prompt off screen)"
         : await turnOnScreen(tmuxName, lines) ? "a turn or a retry is running"
         : null;
-      if (usage ? usageHold : (!lines || idleHold || behind || (cursor ? cursorHold : parseDialog(lines)) || (!cursor && entry.idleOnly && (!(await atClaudePrompt(tmuxName)) || await turnOnScreen(tmuxName, lines))))) {
+      if (usage ? usageHold : (!lines || idleHold || behind || (cursor ? cursorHold : dialogHold) || (!cursor && entry.idleOnly && (!(await atClaudePrompt(tmuxName)) || await turnOnScreen(tmuxName, lines))))) {
         entry.state = "queued";
         if (usage) {
           s.outboxHoldRetryAt = Date.now() + 2000;
@@ -2986,6 +3130,9 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
             warnOnce(`usage-hold:${s.id}`, `[outbox] ${s.id}: the usage limit has reset but the queued message is still held — ${usageHold}; \`hadron doctor\` has the note`);
           }
         }
+        const why = usage ? null : !lines ? "the pane could not be read" : cursorHold ? cursorHold : dialogHold ? `claude is showing a dialog (${dialogHold})` : null;
+        if (why) outboxHoldWhy.set(entry, why); else outboxHoldWhy.delete(entry);
+        if (why && auto && !entry.idleOnly) noteOutboxHold(s, why);
         // A cursor screen can hold for long (a draft, an unknown screen) while the
         // detector reads idle: the dispatcher asks again in 2 s, not every second.
         if (cursorHold) s.outboxHoldRetryAt = Date.now() + 2000;
@@ -2995,8 +3142,12 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
         return entry;
       }
     }
-    await deliverToPane(tmuxName, entry.text, true, shellCheck, cursor ? () => cursorEnterHold(tmuxName, s.backend) : null);
+    // Read again between the paste and the Enter wherever the screen was read
+    // before it: a dialog that came up in between gets no Enter.
+    await deliverToPane(tmuxName, entry.text, true, shellCheck, cursor ? () => cursorEnterHold(tmuxName, s.backend) : auto || sendNow || entry.idleOnly ? () => claudeEnterHold(tmuxName) : null);
     monitors.get(s.id)?.wake();
+    delete s.outboxHold;
+    delete s.autostartPending; // the operator sent something: an untyped autostart task is theirs now
     entry.state = "handed"; entry.handedAt = new Date().toISOString();
     // Pasted into a working pane: claude takes it with its next step and
     // records it as a prompt then (staging 2026-11-08) — the chat view words
@@ -3012,7 +3163,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
     if (usage && !e.pasted) {
       entry.state = "queued";
       console.error(`[outbox] ${s.id}: the send after the usage-limit reset failed before the paste (${e.message}) — kept queued`);
-    } else if (e.pasted) { entry.state = "uncertain"; entry.error = e.enterHeld ? e.message : "the text was pasted but Enter may not have landed — the terminal (Primary) shows whether it went"; }
+    } else if (e.pasted) { entry.state = "uncertain"; entry.error = e.enterHeld || e.captureFailed ? e.message : "the text was pasted but Enter may not have landed — the terminal (Primary) shows whether it went"; }
     else { entry.state = "failed"; entry.error = e.shell ? `agent is not running — its pane is at a ${e.shell} prompt` : e.message; }
   }
   try { await saveAgentLocked(s); } catch (e) { console.error(`[outbox] ${s.id}: could not save: ${e.message}`); }
@@ -3053,6 +3204,7 @@ function startOutboxDispatcher() {
       let next = queued[0];
       // A switch may go past ordinary messages held by a block it can end.
       if (next && !next.idleOnly && outboxSwitchBlock(s)) next = queued.find((e) => e.idleOnly) || next;
+      if (!next) delete s.outboxHold;
       const verdictSeen = monitors.get(s.id)?.verdictSeen;
       // The usage limit has reset (per the receipt): the head ordinary entry
       // goes out as if claude were at an idle prompt — once per reset.
@@ -3079,10 +3231,11 @@ app.get("/api/sessions/:id/outbox", (req, res) => {
   if (!s || s.archived) return res.status(404).json({ error: "agent not found" });
   res.json({ outbox: outboxOut(s) });
 });
-// "Send now": a queued entry (held while the pane shows a dialog) goes out at
-// the operator's word, whatever the pane shows — into a dialog the text lands
-// wherever its cursor is, which the button's title says. Answers like
-// POST /message: 200 handed, 409 failed with the entry.
+// "Send now": a queued entry goes out at the operator's word without waiting
+// for the turn to end (claude takes mid-turn input itself). The screen is read
+// under the pane lock first and again before the Enter: a dialog on it (or a
+// pane that cannot be read) keeps the entry queued — 202 with the reason.
+// Answers like POST /message: 200 handed, 409 failed with the entry.
 app.post("/api/sessions/:id/outbox/:entryId/send", async (req, res) => {
   if (!tokenPresent(req)) return res.status(401).json({ error: "invalid or missing token" });
   const id = req.params.id;
@@ -3093,7 +3246,9 @@ app.post("/api/sessions/:id/outbox/:entryId/send", async (req, res) => {
   if (entry.state !== "queued") return res.status(409).json({ error: `this message is ${entry.state}, not queued`, entry });
   if (outboxEntryStale(entry, currentConversationId(s))) return res.status(409).json({ error: "this message was written for an earlier conversation — take it back into the composer first", entry: { ...entry, stale: true } });
   entry.state = "sending";
-  const done = await withPaneLock(id, () => deliverOutboxEntry(s, entry));
+  const done = await withPaneLock(id, () => deliverOutboxEntry(s, entry, { sendNow: true }));
+  const why = outboxHoldWhy.get(done);
+  if (done.state === "queued" && !isScreenBackend(s.backend) && why) { delete done.saveError; return res.status(202).json({ ok: true, queued: true, entry: done, error: `${why} — nothing was typed, it is still queued; answer the dialog in the terminal or the chat's card` }); }
   if (done.state === "queued") { delete done.saveError; return res.status(202).json({ ok: true, queued: true, entry: done, error: s.backend === "cursor" ? "cursor-agent's screen is not its empty input box (an approval, a draft, or a screen Hadron cannot read) — it is still queued" : s.backend === "pi" ? "Pi's screen is not its empty input box (a dialog, a draft, or a screen Hadron cannot read) — it is still queued" : s.backend === "codex" ? "codex's screen is not its empty input box (an approval, a draft, or a screen Hadron cannot read) — it is still queued" : "a model/effort switch goes only at claude's prompt — it is still queued" }); }
   if (done.state !== "handed") return res.status(409).json({ error: done.error, entry: done });
   res.json({ ok: true, entry: done });
@@ -3143,6 +3298,30 @@ async function cursorEnterHold(tmuxName, backend = "cursor") {
   catch { return "the pane could not be read"; }
   return snap.state === "blocked" || snap.state === "unknown" ? screenPasteHold(snap, backend) : null;
 }
+// claude: the screen read now — a dialog on it (claudeDialogHold) holds the
+// keystrokes. An unreadable pane holds too: nothing is typed into a screen
+// nobody has seen. Used before a paste and again between paste and Enter (a
+// permission dialog that came up in between would take the Enter as "Yes").
+async function claudePaneHold(tmuxName) {
+  let lines;
+  try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
+  catch { return "the pane could not be read"; }
+  const hold = claudeDialogHold(lines);
+  return hold ? `agent is showing a dialog (${hold})` : null;
+}
+// claude, between the paste and the Enter: a dialog on screen now holds the
+// Enter. The text just pasted sits in claude's composer, and the composer's
+// rows are never read as a dialog (server/composer.js) — a message wrapping
+// under a "shift+tab" footer, starting "1. " or quoting a dialog is no hold.
+// A capture that fails throws: deliverToPane reports it as its own error.
+async function claudeEnterHold(tmuxName) {
+  const lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n");
+  const hold = claudeDialogHold(lines);
+  return hold ? `agent is showing a dialog (${hold})` : null;
+}
+// Test hook: a pasted text containing this marker finds the step after the
+// paste failing — the pre-Enter capture where there is one, else the Enter.
+const TEST_ENTER_FAIL = process.env.HADRON_TEST_ENTER_FAIL || "";
 // The paste guard of a screen-read backend (null = safe to paste).
 const screenPasteHold = (snap, backend) => (backend === "pi" ? piPasteHold(snap) : backend === "codex" ? codexPasteHold(snap) : cursorPasteHold(snap));
 
@@ -3166,9 +3345,19 @@ async function deliverToPane(tmuxName, text, enter = true, guard = null, beforeE
     await new Promise((r) => setTimeout(r, 250));
     // The text is in claude's input box from here on: a failure now is NOT
     // "not delivered" — a retry would paste it a second time, concatenated.
-    const held = beforeEnter ? await beforeEnter() : null;
+    const testFail = TEST_ENTER_FAIL && text.includes(TEST_ENTER_FAIL);
+    let held = null;
+    try {
+      if (testFail && beforeEnter) throw new Error("capture failed (test hook)");
+      held = beforeEnter ? await beforeEnter() : null;
+    } catch (e) {
+      throw Object.assign(new Error(`the text was pasted but the pane could not be read before Enter (${e.message}), so Enter was not sent — the terminal (Primary) shows the text in the input box; Enter there submits it`), { pasted: true, captureFailed: true });
+    }
     if (held) throw Object.assign(new Error(`the text was pasted but Enter was not sent: ${held} — Primary shows where the text is`), { pasted: true, enterHeld: true });
-    try { await tmuxAsync(["send-keys", "-t", tmuxName, "Enter"]); } catch (e) { throw Object.assign(e, { pasted: true }); }
+    try {
+      if (testFail) throw new Error("send-keys failed (test hook)");
+      await tmuxAsync(["send-keys", "-t", tmuxName, "Enter"]);
+    } catch (e) { throw Object.assign(e, { pasted: true }); }
   }
 }
 
@@ -3215,9 +3404,31 @@ async function dispatchReviewTrigger(id) {
   // /hadron-review is a claude skill, and an Enter typed blind into cursor-agent
   // could answer its approval box: the comments stay saved, nothing is typed.
   if (isScreenBackend(sessions.get(id)?.backend)) throw new Error(`${{ pi: "Pi", codex: "codex" }[sessions.get(id).backend] || "cursor"} agents have no /hadron-review — the comments are saved; tell the agent to read them`);
+  // Typed only into claude at rest, under the pane lock (never interleaved with
+  // an outbox paste): not into a bare shell (it would run as a command), not
+  // onto a dialog (the Enter answers it), not mid-turn (claude would queue it
+  // as prompt text). Each refusal is the annotation's dispatchError; Retry
+  // sends it again.
   const tmuxName = tmuxSessionName(id);
-  await tmuxAsync(["send-keys", "-t", tmuxName, "-l", "--", "/hadron-review"]);
-  await tmuxAsync(["send-keys", "-t", tmuxName, "Enter"]);
+  await withPaneLock(id, async () => {
+    const shell = paneShellCheck(tmuxName)();
+    if (shell) throw new Error(`agent is not running — its pane is at a ${shell} prompt; the comments are saved, nothing was typed`);
+    let lines;
+    try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
+    catch { throw new Error("the pane could not be read — nothing was typed; retry the dispatch"); }
+    const hold = claudeDialogHold(lines);
+    if (hold) throw new Error(`agent is showing a dialog (${hold}) — nothing was typed; answer it, then retry the dispatch`);
+    if (await turnOnScreen(tmuxName, lines)) throw new Error("agent is mid-turn — nothing was typed; retry the dispatch once it is done");
+    await tmuxAsync(["send-keys", "-t", tmuxName, "-l", "--", "/hadron-review"]);
+    // Read again before the Enter, after the same 250 ms deliverToPane gives a
+    // paste to land: a dialog that came up meanwhile takes no Enter.
+    await new Promise((r) => setTimeout(r, 250));
+    let enterHold;
+    try { enterHold = await claudeEnterHold(tmuxName); }
+    catch { throw new Error("\"/hadron-review\" was typed but the pane could not be read before Enter, so Enter was not sent — Enter in the terminal (Primary) submits it"); }
+    if (enterHold) throw new Error(`"/hadron-review" was typed but ${enterHold.replace(/^agent /, "the agent ")} now, so Enter was not sent — answer it in the terminal; the trigger is in the input box`);
+    await tmuxAsync(["send-keys", "-t", tmuxName, "Enter"]);
+  });
   monitors.get(id)?.wake();
 }
 
@@ -3899,17 +4110,23 @@ app.delete("/api/sessions/:id", async (req, res) => {
   }
   const force = req.query.force === "true";
   if (force) {
+    // marked before anything else: a save still in flight on this object must
+    // not write the record back (agent-store saveAgent skips a deleted one)
+    session.archived = true; session.archivedAt = new Date().toISOString();
     piControl.drop(id); piControlMissingSince.delete(id);
     sessions.delete(id);
+    launchLocks.delete(id); // a waiting autostart sees its agent gone and stops
     stopMonitor(id);
     killTmuxSession(id);
     dropRunTabs(id);
-    deleteAgent(id);
+    await deleteAgent(id, session);
   } else {
     const session = sessions.get(id);
     session.archived = true;
+    session.archivedAt = new Date().toISOString(); // a late saveAgent keeps it
     piControl.drop(id); piControlMissingSince.delete(id);
     sessions.delete(id);
+    launchLocks.delete(id);
     stopMonitor(id);
     killTmuxSession(id);
     dropRunTabs(id);
@@ -5089,6 +5306,13 @@ function ackByInput(sessionId) {
   saveAgentLocked(s).catch((e) => console.error(`[attention] ${sessionId}: ${e.message}`));
 }
 
+function clearAutostartPending(sessionId) {
+  const s = sessions.get(sessionId);
+  if (!s?.autostartPending) return;
+  delete s.autostartPending;
+  saveAgentLocked(s).catch((e) => console.error(`[autostart] ${sessionId}: ${e.message}`));
+}
+
 function persistCheckpoint(session) {
   if (session.runtime) session.runtime.lastPersistedAt = new Date().toISOString();
   saveAgent(session);
@@ -5164,9 +5388,17 @@ function startMonitor(sessionId, { ensured = null } = {}) {
     // the provider config); non-claude/unknown launchers fall back to bare claude.
     const launcher = getLaunchers()[session.launchCommand];
     const launchArgv = launcher?.kind === "claude" ? launcher.argv : ["claude"];
+    // The cursor path's rule: decide first, then hold launchLocks for the whole
+    // resume — autostart and a pending handoff delivery (resumeHandoffDeliveries)
+    // see the same fresh shell and would type a second launch into it.
+    const decision = decideResume(session.runtime, { runtimeName: "claude" });
+    if (!decision.resume) { console.log(`[resume] ${sessionId}: skip — ${decision.reason}`); return; }
+    if (launchLocks.has(sessionId)) { console.log(`[resume] ${sessionId}: skip — a launch (autostart or handoff) holds the pane`); return; }
+    launchLocks.add(sessionId);
     performResume(session, tmuxSessionName(sessionId), { deliver: (...a) => withPaneLock(sessionId, () => deliverToPane(...a)), save: (s) => saveAgent(s), launchArgv })
       .then((r) => { if (r.reason) console.log(`[resume] ${sessionId}: skip — ${r.reason}`); })
-      .catch((e) => console.error(`[resume] ${sessionId}: ${e.message}`));
+      .catch((e) => console.error(`[resume] ${sessionId}: ${e.message}`))
+      .finally(() => launchLocks.delete(sessionId));
   }
 }
 
@@ -5223,7 +5455,7 @@ function startCursorTracking(sessionId, session, detector, created) {
   // second launch into it.
   const decision = decideResume(session.runtime, { runtimeName: runtime });
   if (!decision.resume) { console.log(`[resume] ${sessionId}: skip — ${decision.reason}`); return; }
-  if (launchLocks.has(sessionId)) return;
+  if (launchLocks.has(sessionId)) { console.log(`[resume] ${sessionId}: skip — a launch (autostart or handoff) holds the pane`); return; }
   launchLocks.add(sessionId);
   performResume(session, tmuxSessionName(sessionId), { deliver: (...a) => withPaneLock(sessionId, () => deliverToPane(...a)), save: (s) => saveAgent(s), launchArgv, cursor })
     .then((r) => { if (r.reason) console.log(`[resume] ${sessionId}: skip — ${r.reason}`); })
@@ -5739,7 +5971,10 @@ async function handleTerminalConnection(ws) {
   const onInput = (data) => {
     pty.write(data);
     monitors.get(sessionId)?.wake();   // keystrokes: end any capture backoff
-    if (!isShell && isKeystroke(data)) ackByInput(sessionId); // typing into the agent's pane = you have seen it
+    if (!isShell && isKeystroke(data)) {
+      ackByInput(sessionId); // typing into the agent's pane = you have seen it
+      clearAutostartPending(sessionId); // …and an untyped autostart task is the operator's now
+    }
   };
   ws.on("message", (msg) => {
     try {

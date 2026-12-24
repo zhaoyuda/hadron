@@ -28,6 +28,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
+import { claudeProjectDir } from "../../server/resume.js";
 import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, HANDOFF_TEXT_MAX } from "../../server/handoff.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -132,7 +133,8 @@ writeFileSync(join(HOME, ".bashrc"), `export PATH="${FIX}:$PATH"\n`);
 const FIXTURE = join(FIX, "claude");
 writeFileSync(FIXTURE, `#!/usr/bin/env bash
 if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a claude bash "$0" "$@"; fi
-LOG="$1"
+LOG="$1"; shift
+case "$LOG" in /*) printf 'ARGS %s\\n' "$*" >> "$LOG" ;; esac   # \`claude --help\` (a capability probe) is no launch
 printf '\\n❯ \\n'
 while IFS= read -r line; do
   printf '%s\\n' "$line" >> "$LOG"; printf '\\n❯ \\n'
@@ -407,6 +409,33 @@ async function live() {
   tmuxSafe(["send-keys", "-t", paneOf(pid), "C-c"]);
   ok(await until(() => onDisk(pid).runtime?.cleanExitAt && onDisk(pid).runtime.desiredRuntime === "shell", 15000), "cursor-agent → shell: clean-exit tombstone on the record");
   ok(await until(async () => /exited cleanly/.test((await doctorRow(pid)).message || ""), 8000), "…doctor says it exited cleanly");
+
+  console.log("\n6b2. reboot with the way back to claude still pending → one launch line, the handoff after it");
+  {
+    // claude wrote its transcript on the first turn (the fixture writes none);
+    // the operator pinned that conversation to the agent.
+    const sid = "0f1e2d3c-4b5a-4968-8776-655443322110";
+    const tdir = join(HOME, ".claude", "projects", claudeProjectDir(PROJ));
+    mkdirSync(tdir, { recursive: true });
+    writeFileSync(join(tdir, `${sid}.jsonl`), JSON.stringify({ type: "user", uuid: "u-1", sessionId: sid, cwd: PROJ, message: { role: "user", content: "port the lexer" } }) + "\n");
+    const ad = await api("POST", `/api/sessions/${id}/adopt`, { sessionId: sid });
+    ok(ad.status === 200 && await until(async () => /resumes as manual/.test((await doctorRow(id)).message || ""), 10000), `the claude source holds a resumable conversation (${ad.status}: ${(await doctorRow(id)).message})`);
+    { const g = new Promise((r) => server.once("exit", r)); server.kill("SIGTERM"); await g; }
+    // the machine went down inside the delivery window of a way back to claude
+    const rec = onDisk(id);
+    writeFileSync(join(WS, ".hadron", "agents", `${id}.json`), JSON.stringify({ ...rec, parked: false, handoff: { ...rec.handoff, dir: "in", file: join(WS, b.json.file), pending: true } }, null, 2));
+    tmuxSafe(["kill-session", "-t", `=${paneOf(id)}`]);
+    const L0 = read(LOG).length;
+    await startServer("handoff-boot-2b");
+    ok(await until(() => read(LOG).slice(L0).includes("# Handoff from Cursor"), 30000), "the pending handoff reached the resumed claude");
+    await sleep(2000);
+    const after = read(LOG).slice(L0).split("\n");
+    const launches = after.filter((l) => l.startsWith("ARGS "));
+    ok(launches.length === 1 && launches[0] === `ARGS --resume ${sid}`, `exactly one launch: claude --resume <the same id> (${JSON.stringify(launches.map((l) => l.replace(/[0-9a-f-]{36}/g, "<id>")))})`);
+    ok(!after.some((l) => !l.startsWith("ARGS ") && (l.includes(FIXTURE) || /--resume|--session-id/.test(l))), `no launch line was typed into claude as a prompt (${JSON.stringify(after.filter((l) => l.includes(FIXTURE)).map((l) => l.replace(T, "<T>").replace(/[0-9a-f-]{36}/g, "<id>")))})`);
+    ok(after.findIndex((l) => l.startsWith("ARGS ")) < after.findIndex((l) => l.includes("# Handoff from Cursor")), "…the handoff came after the launch");
+    ok(await until(() => onDisk(id).runtime?.sessionId === sid && !onDisk(id).handoff?.pending, 8000), "the checkpoint still names the conversation; the handoff is no longer pending");
+  }
 
   console.log("\n6c. Grok Build (cursor-agent's successor)");
   {

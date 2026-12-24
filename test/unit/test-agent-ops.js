@@ -19,6 +19,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { privateTmux, trackChild, trackDir } from "./private-tmux.js";
+import { initWorkspace as storeInit, withAgentLock, saveAgent, saveAgentLocked, deleteAgent } from "../../server/agent-store.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -39,6 +40,10 @@ const PT = privateTmux(WS);
 // private dir keeps this suite's records out of the user's ~/.hadron.
 const HH = trackDir(mkdtempSync(join(tmpdir(), "hadron-opshome-")));
 process.env.HADRON_HOME = HH;
+// A private tmux server (tmux -S): every session this suite makes, the
+// server's included, lives there and goes with one kill-server at the end.
+const SOCK = PT.sock;
+delete process.env.TMUX; delete process.env.TMUX_PANE;
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
 let server, TOKEN;
 
@@ -389,6 +394,43 @@ async function main() {
       try { paneS = PT.tmux(["capture-pane", "-p", "-t", `hadron-${WS_NAME}-${S}`], { encoding: "utf-8" }); } catch {}
     }
     ok(/^one two;three$/m.test(paneS), "argv element with space + metachar survives as ONE argument (quoted through the shell)");
+  }
+
+  console.log("\n[DELETE ?force=true — a save still in flight never writes the record back]");
+  {
+    // A claude-kind autostart is still waiting for claude's prompt when the
+    // agent is force-deleted; when its wait ends it saves the object it holds.
+    const cfgPath = join(WS, ".hadron", "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf-8"));
+    cfg.launchers = { ...(cfg.launchers || {}), "cc-hold": { argv: ["bash", "-c", "sleep 600"], kind: "claude" } };
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    const rF = await req("POST", "/api/sessions", { name: "Ops Force", launchCommand: "cc-hold", autostart: true, task: "do the thing" });
+    ok(rF.status === 201, "agent on a claude-kind launcher whose claude never shows a prompt → 201");
+    const F = (await rF.json()).id;
+    await sleep(1500);
+    ok(existsSync(agentFile(F)), "record on disk while autostart waits");
+    const del = await req("DELETE", `/api/sessions/${F}?force=true`);
+    ok(del.status === 200 && !existsSync(agentFile(F)), `force delete → 200, record unlinked (${del.status})`);
+    await sleep(3000);                                    // the autostart's wait ends and it saves what it holds
+    ok(!existsSync(agentFile(F)), "the late save did not write the record back");
+    ok(!tmuxAlive(F) && !(await liveList()).some((x) => x.id === F) && !(await archivedList()).some((x) => x.id === F), "gone from tmux, the live list and the archived list");
+
+    // the store's own rule, without the race window: a locked save queued before
+    // the delete runs first, and nothing after the delete writes the file again
+    const WS2 = mkdtempSync(join(tmpdir(), "hadron-opsstore-"));
+    storeInit(WS2);
+    const rec = { id: "store-del", name: "x", group: "Workers" };
+    saveAgent(rec);
+    const f2 = join(WS2, ".hadron", "agents", "store-del.json");
+    let release; const gate = new Promise((r) => { release = r; });
+    const held = withAgentLock("store-del", () => gate);
+    const inflight = saveAgentLocked(rec);                // queued behind the gate
+    const gone = deleteAgent("store-del", rec);
+    release(); await held; await inflight; await gone;
+    ok(!existsSync(f2), "deleteAgent waits for a locked save in flight, then unlinks");
+    saveAgent(rec); await saveAgentLocked(rec);
+    ok(!existsSync(f2) && rec.deleted === true, "a deleted record is never saved again");
+    rmSync(WS2, { recursive: true, force: true });
   }
 
   console.log("\n[auth: Authorization Bearer accepted as alias for x-hadron-token]");

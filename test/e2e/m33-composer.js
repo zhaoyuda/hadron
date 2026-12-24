@@ -21,7 +21,8 @@
  *     on the record, nothing typed into the dialog), idle again → delivered;
  *     × cancels a queued one, nothing ever typed; switching to another agent
  *     and back keeps the queued row; two queued → "Merge" folds them into one
- *     message; "Send now" forces a queued one out while blocked
+ *     message; "Send now" sends a queued one before the turn ends (the
+ *     verdict says blocked, the screen shows no dialog)
  *   - the POST lost on the wire → "Not sure this was sent", never resent on
  *     its own, "Send again" delivers exactly once
  *   - an image pasted into the composer is uploaded and its path inserted
@@ -231,7 +232,8 @@ try {
   r.ok(await until(async () => (await row.count()) === 0 && (await ta.inputValue()) === "先别回答"), "Edit takes it back into the composer");
   await ta.fill("");
 
-  // two queued → Merge folds them into one; Send now forces it out while blocked
+  // two queued → Merge folds them into one; Send now sends it although the
+  // verdict says blocked: the screen it reads shows no dialog
   await api("PATCH", "/api/sessions/alpha", { state: "blocked" });
   // The first one is longer than the wire clips to (500 chars): after a reload
   // the rows come off the sessions list clipped, and Merge must still send
@@ -249,7 +251,7 @@ try {
   r.ok(await until(async () => (await chat.locator(".ob-row:not(.ob-merge)").count()) === 1 && (await outbox()).length === 1 && (await outbox())[0].state === "queued" && (await outbox())[0].text === `${long}\n\n第二句`), "Merge → one queued message with both whole texts, in order (the record has one entry)");
   r.ok((await chat.locator(".ob-act[data-act=merge]").count()) === 0 && !typed().join("\n").includes("第一句"), "…no Merge button for one row, nothing typed yet");
   await chat.locator(".ob-act[data-act=now]").click();
-  r.ok(await until(async () => typed().join("\n").includes(long) && typed().join("\n").includes("第二句"), 15000), "Send now → pasted at once although the pane is blocked, the long text whole");
+  r.ok(await until(async () => typed().join("\n").includes(long) && typed().join("\n").includes("第二句"), 15000), "Send now → pasted at once although the verdict says blocked (no dialog on screen), the long text whole");
   r.ok(await until(async () => (await chat.locator(".ob-row").count()) === 0), "…the bubble appears and the row goes");
   await api("PATCH", "/api/sessions/alpha", { state: "idle" });
 

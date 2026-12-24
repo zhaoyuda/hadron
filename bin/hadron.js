@@ -1326,8 +1326,10 @@ Commands:
                                            a hadron agent session, the text is prefixed with a
                                            sender-attribution line (--raw suppresses it).
                                            Refused when the agent's pane is a bare shell
-                                           (agent exited) — --force pastes anyway
-  hadron send <name|id> "keys"             low-level: type raw keys into a pane (single short line)
+                                           (agent exited) — --force pastes anyway — and
+                                           while it shows a dialog (never typed into one)
+  hadron send <name|id> "keys"             low-level: type raw keys + Enter into a pane, unconditionally —
+                                           into a dialog they are its answer; use \`hadron message\` for messages
 
 Targets accept an agent id or its exact name (case-insensitive); ambiguous
 names list the candidates and exit. Unrecognised --flags are an error (exit 1);

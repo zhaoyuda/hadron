@@ -2577,7 +2577,7 @@ function chatComposer(el, m, sessionId, { list }) {
       const st = document.createElement("span"); st.className = "ob-st"; st.textContent = label(row);
       meta.appendChild(st);
       const act = (name, lbl, title) => { const b = document.createElement("span"); b.className = "ob-act"; b.dataset.act = name; b.textContent = lbl; b.title = title; b.addEventListener("click", () => action(name, row)); meta.appendChild(b); };
-      if (row.state === "queued") { if (!row.stale && !row.idleOnly) act("now", "Send now", "Send it now, dialog or not — into a dialog the text lands wherever its cursor is"); act("edit", "Edit", row.stale ? "Take it back into the composer, for this conversation" : "Take it back into the composer"); act("cancel", "×", "Cancel — not sent"); }
+      if (row.state === "queued") { if (!row.stale && !row.idleOnly) act("now", "Send now", "Send it now, mid-turn — the agent takes it with its next step; never while a dialog is up"); act("edit", "Edit", row.stale ? "Take it back into the composer, for this conversation" : "Take it back into the composer"); act("cancel", "×", "Cancel — not sent"); }
       if (row.state === "failed") { act("retry", "Retry", "Send it again"); act("edit", "Edit", "Take it back into the composer"); act("discard", "Discard", "Forget it"); }
       if (row.state === "uncertain") { act("retry", "Send again", "Send it again — if the first one did land, claude gets it twice"); act("edit", "Edit", "Take it back into the composer — if the first one did land, claude gets it twice"); act("discard", "Discard", "Forget it"); }
       div.appendChild(text); div.appendChild(meta);

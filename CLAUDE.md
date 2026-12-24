@@ -242,7 +242,11 @@ npm test
 #                            a hard link in the workspace to .hadron/config.json or .hadron/agents/<id>.json → 403, HEAD too)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
 #                            bare-shell pane is refused 409 unless force — no paste into zsh; an annotation on a file
-#                            outside the workspace is 403 until the file is pinned, then scope external, stored absolute)
+#                            outside the workspace is 403 until the file is pinned, then scope external, stored absolute;
+#                            test-annotations runs on a
+#                            private tmux socket against the claude-m34 fixture: the review trigger types "/hadron-review"
+#                            once, a pane at a bare shell gets nothing and the comment's dispatchError says "not running —
+#                            its pane is at a <shell> prompt")
 #   + test-resume.js        (v0.9 auto-resume gate: checkpoint, tombstone, scrape validation; tracker
 #                            drops a correlated id whose transcript is gone (injectable fileExists);
 #                            claude's session registry (server/session-registry.js: ~/.claude/sessions/
@@ -278,7 +282,10 @@ npm test
 #                            allowed outside roots (a home dot-folder file or folder, /etc/hostname "system folder") → 400 with
 #                            the reason on the same three paths, <home>/notes/ok.md pins and reads; a legacy dot-folder pin
 #                            seeded before boot stays on the record through a whole-array PATCH and reads 403)
-#   + test-agent-ops.js     (agent ops: pinned AND parked strict-boolean PATCH + absent-unless-true persistence;
+#   + test-agent-ops.js     (agent ops, on a private tmux socket: DELETE ?force=true marks the record archived and deleted
+#                            before the unlink, so a save in flight (autostart, a PATCH) never writes it back — deleteAgent
+#                            waits for a save holding the agent lock, then unlinks, and saveAgent of a deleted record is a
+#                            no-op; pinned AND parked strict-boolean PATCH + absent-unless-true persistence;
 #                            coreDismissed PATCH = array of path strings (400 on any other shape, NUL/newline, > 4096
 #                            chars, > 200 entries), de-duplicated, replaced whole, absent on disk when empty, on the
 #                            token-bearing list only
@@ -555,7 +562,9 @@ npm test
 #                            POST with a random pid → 403, a NESTED claude launched by the conversation's Bash tool → 403,
 #                            proven with a real two-claude fixture), transcriptPath must be <sessionId>.jsonl under the
 #                            project dir of the agent's cwd (400 / 409 — a token holder cannot pin an arbitrary UUID), `at`
-#                            may not be in the future (400 — it would refuse every later claim); registry `matched` with another id wins over the claim (409), a same-id
+#                            may not be more than 5 s in the future (400) and the stored watermark (hookAt) is the claim's
+#                            `at` clamped to the server clock (applyHookClaim `now`) — a claim stamped a little ahead never
+#                            refuses the genuine one /clear makes right after it; registry `matched` with another id wins over the claim (409), a same-id
 #                            claim keeps a pinned provenance (registry/manual/authoritative), scraped → promoted to
 #                            `hook`, a different id replaces any provenance (transcriptSeen reset unless the file exists),
 #                            a claim older than the last accepted one is refused (freshness across /clear); `hadron
@@ -700,9 +709,13 @@ npm test
 #                            pane lock right before the paste and a dialog on it — one the detector's verdict is still a
 #                            tick behind — puts the entry back to `queued`, nothing typed into the field; a capture tmux does not
 #                            answer holds it the same way, never `failed` (warnOnce + a yellow doctor note, retried with backoff up to 30 s); a hold that cannot be saved → 500 "not queued",
-#                            off the record, never delivered), `when:now` goes
-#                            at once; POST …/outbox/:entryId/send forces a queued entry out now (200 handed / 409 unless
-#                            queued or when the entry is `stale` / 404) — the chat's "Send now"; deliveries are
+#                            off the record, never delivered), `when:now` (the default with a requestId) goes
+#                            at once with the same screen checks as "Send now" (a dialog → 202 queued with the reason,
+#                            delivered once it is answered); POST …/outbox/:entryId/send forces a queued entry out now (200 handed / 409 unless
+#                            queued or when the entry is `stale` / 404) — the chat's "Send now", which overrides only the
+#                            wait for the turn: a dialog on screen or an unreadable pane → 202 still queued with the reason,
+#                            nothing typed; an auto entry held over HADRON_OUTBOX_HOLD_WARN_MS (60 s) → warnOnce
+#                            outbox-hold:<id> + a yellow doctor note naming the reason ("claude is showing a dialog (…)"); deliveries are
 #                            serialised per pane (withPaneLock — five concurrent multi-line sends arrive in order, the
 #                            legacy no-requestId path takes the same lock); a shell pane → 409 `failed` with the error
 #                            on the entry; handed entries are forgotten after HADRON_OUTBOX_HANDED_TTL_MS (15 min); 20
@@ -712,9 +725,11 @@ npm test
 #                            ones; wire form on the token list `outbox` (text clipped to 500 + chars/truncated), absent
 #                            when empty; an entry stamped with the conversation id it was written for is `stale:true` once
 #                            the pane's conversation changed (never dispatched); a failed/uncertain entry gives way at the cap
-#                            (makeRoom) and is pruned after a day; an Enter lost after the paste (pane renamed away inside the
-#                            250-ms window) is `uncertain` with "Enter may not have landed" — never "failed" (a retry would
-#                            paste it twice) and the operator's Enter in Primary submits it once; a record that cannot be
+#                            (makeRoom) and is pruned after a day; a failure after the paste (HADRON_TEST_ENTER_FAIL: a text
+#                            carrying the marker fails the pre-Enter capture where there is one, else the Enter) is `uncertain`
+#                            — "could not be read before Enter" for when:now and auto, legacy 409
+#                            {pasted, uncertain} — never "failed" (a retry would paste it twice), and the operator's Enter
+#                            in Primary submits it once; a record that cannot be
 #                            saved (agents dir 0o500) → 500 "not queued", nothing on the record, never delivered; dispatch
 #                            waits for the detector's first post-boot verdict (detector.verdictSeen);
 #                            `when:"idle"` (the composer bar's /model and /effort) is an `idleOnly` entry (persisted): queued while
@@ -729,7 +744,8 @@ npm test
 #                            read with capture-pane -e — the pick would join it), or a paste was handed < 3 s ago; "Send now" cannot force it
 #                            (202 still queued), and anything posted after a queued entry queues behind it, re-checked under the
 #                            lock so a message cannot overtake a pick being judged (order kept); POST /interrupt sends Escape
-#                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else);
+#                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else;
+#                            "nothing to stop — the agent is blocked (<blockReason>)" while the verdict is a block);
 #                            no tmux buffers / temp files / token left behind; usage limit (0 / 0b pure + 2g live): the timed send is ARMED
 #                            only for a claude agent on the builtin `claude` launcher (argv exactly ["claude"]; a wrapper's account may not be
 #                            the receipt's) whose block head names the subscription window (state-detector usageWindowHead → session.usageWindow,
@@ -831,7 +847,43 @@ npm test
 #                            away before the click is not a parser miss); 400 on shape (text one line ≤ 500 chars —
 #                            dialog text deliberately goes in with send-keys -l, NOT the buffer-paste path of
 #                            /message: a paste into claude's dialog field is not proven and the field is one line;
-#                            -l is reliable only for short text, hence the cap); no token → 401)
+#                            -l is reliable only for short text, hence the cap); no token → 401. Keystroke guards (same
+#                            fixture: `P` arms a dialog on the next printable byte, $2 picks the start screen idle/trust/
+#                            bash dialog): legacy /message to claude re-captures the pane under the pane lock and refuses
+#                            409 with nothing typed while a dialog is up (claudeDialogHold: parseDialog or detectState's
+#                            "Needs input"; an API-error block is no dialog), force included (force = paste into a bare
+#                            shell, never answer a dialog), `hadron message` exits 1, the same message goes once the dialog
+#                            is answered; the screen is read again between the paste and the Enter — a dialog that came up
+#                            in between gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`; claude's input
+#                            box is never a dialog (server/composer.js findComposer: a column-0 ❯ row under a ──── rule, its
+#                            two-space continuation rows, the closing rule, footer rows to the last drawn row with no dialog
+#                            hint — "shift+tab to cycle" is none; liveDialog = no box → parseDialog): claudeDialogHold,
+#                            detectState 5a/5b, session.dialog, /interrupt and the answer route skip it, so text the paste
+#                            just put in the box — wrapped, multi-line, starting "1. ", quoting a dialog — is no hold: with
+#                            `composer` as the fixture's first screen (box + bypass footer, wrapped echo, SUBMIT logged
+#                            base64) each such text via outbox auto, legacy /message and attributed `hadron message` is
+#                            submitted exactly once, and left in the box (enter:false) it reads idle with no card (unit 1b:
+#                            the same on spliced captures, every blocked-dialog-*-v2 fixture still a dialog, an earlier
+#                            "❯ 1. …" prompt or a reply quoting a dialog above an empty box no hold); the annotation review
+#                            trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a turn on
+#                            screen (dispatchError, nothing typed) and reads the screen again 250 ms after typing, before
+#                            its Enter (a dialog up by then → dispatchError, no Enter), a retry types it once; /interrupt
+#                            refuses 409 on a fresh read that is a dialog (claudeDialogHold — a Needs-input screen the parser
+#                            cannot read included) while the verdict still says working — no Escape; a block that is no dialog
+#                            (the fixture's R: claude's API retry banner over its box) gets the Escape, and while the verdict
+#                            reads it blocked the 409 names the reason ("… blocked (API error)"); the plan dialog drawn
+#                            box-like is a dialog by its "ctrl+g to edit" row (composer.js shares dialog.js's hint list
+#                            minus "shift+tab", which the box's footer says too); autostart of a claude-kind launcher — or a kind-less one whose pane runs claude
+#                            (pane command or its direct child, 10 s) — waits for claude's empty ❯ box (1-s polls under the
+#                            pane lock, never typing into the folder-trust or any dialog, HADRON_CLAUDE_AUTOSTART_WAIT_MS,
+#                            default 120 s) — the task goes once the trust screen is answered; never ready → nothing typed,
+#                            one [autostart] log line, warnOnce autostart:<id> and runtime-only autostartError → doctor row
+#                            " · autostart: …" (yellow); `autostartPending: true` is on the record until the task is typed
+#                            (then autostartedAt is stamped), any message is delivered, the operator types into the agent's own
+#                            terminal, or the record is revived or restored; boot never types it, doctor says so
+#                            once no launch holds the pane; an autostart stops when its agent object is no longer the live
+#                            one and DELETE releases launchLocks — spawn → force delete → spawn the same id types only the
+#                            new task, once)
 #   + test-shell-run.js     (▷ Run on a chat code block — POST /api/sessions/:id/shell-run {text, shell?, dryRun?, cwd?, expectNew?}
 #                            (token) at the REAL tmux boundary (private socket): server/shell-run.js RUN_CHAR is client/chat.js
 #                            CHAT_RUN_CHAR character for character (the suite reads both); every line printable ASCII / CJK with
@@ -1053,7 +1105,11 @@ npm test
 #                            Grok session store, answering `export`) — launched --no-alt-screen --session-id <Hadron's id>,
 #                            takes the handoff, doctor green with no claude-transcript note (cursor agents never read a
 #                            claude transcript), the way back carries `grok export`'s exchanges, a reboot relaunches
-#                            --resume <the same session>; 6d: claude → codex — a script named codex painting codex's
+#                            --resume <the same session>; 6b2: a reboot while the way back to claude is still pending (a
+#                            manual id with its transcript, source pane gone) → claude's resume holds launchLocks after
+#                            decideResume says resume, so exactly one launch reaches the pane (`claude --resume <id>`, the
+#                            fixture logs its argv) and handoffDeliver types no second launch line into the running claude;
+#                            the handoff text follows it and pending clears; 6d: claude → codex — a script named codex painting codex's
 #                            composer (fixtures/codex narrowed to 80 columns, bracketed paste, a turn writes a cli rollout
 #                            under CODEX_HOME): no launcher named and no codex installed → the workspace's codex-kind
 #                            launcher, a peer <id>-codex beside the cursor one, the handoff an ordinary (not idle-only)

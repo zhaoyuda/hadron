@@ -248,6 +248,14 @@ async function main() {
   rt = { sessionId: sidA, confidence: "registry" };
   r = applyHookClaim(rt, { sessionId: sidA, at: 1, claudePid: 200 });
   ok(r.accepted && !r.changed && rt.confidence === "registry", "same id keeps a pinned provenance (registry)");
+  // a claim stamped ahead of the server clock (inside the route's 5-s skew)
+  // stores the server's now: the /clear claim right after it is accepted
+  const NOW = 1_000_000;
+  rt = { sessionId: sidA, confidence: "correlated" };
+  r = applyHookClaim(rt, { sessionId: sidA, at: NOW + 4000, claudePid: 200 }, { now: NOW });
+  ok(r.accepted && rt.hookAt === NOW, `a claim 4 s ahead is accepted, the watermark is the server clock (${rt.hookAt - NOW})`);
+  r = applyHookClaim(rt, { sessionId: sidB, at: NOW + 1000, claudePid: 200 }, { now: NOW + 1000 });
+  ok(r.accepted && r.changed && rt.sessionId === sidB && rt.hookAt === NOW + 1000, "the /clear claim 1 s later (stamped before the first one's `at`) is accepted");
 
   // ── settings.json hook install (relocated CLAUDE_CONFIG_DIR) ─────────────
   console.log("\n--install-hook / --uninstall-hook");
