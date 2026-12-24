@@ -11,7 +11,7 @@ import { connect as netConnect } from "net";
 import { networkInterfaces, hostname, tmpdir, homedir } from "os";
 import { URL } from "url";
 import { randomBytes, createHash } from "crypto";
-import { StateDetector, detectState, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend } from "./state-detector.js";
+import { StateDetector, detectState, staleLabel, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend } from "./state-detector.js";
 import { probeClaudeCaps, RuntimeTracker, performResume, BOOT, isClaudeCmd, decideResume, verifyAdoption, UUID_RE, PINNED_CONFIDENCE, sessionFileExists, claudeProjectDir } from "./resume.js";
 import { randomUUID } from "crypto";
 import { loadAgents, loadAgent, saveAgent, saveAgentLocked, archiveAgent, deleteAgent, initWorkspace, getWorkspaceDir, appendAgentField, removeAgentArtifact, isSelfWrite } from "./agent-store.js";
@@ -2134,6 +2134,9 @@ app.post("/api/sessions/:id/send-keys", async (req, res) => {
 // a dialog would answer it (that is the card's Cancel) and at the prompt it
 // does nothing useful; anything else is a 409 carrying the state. A shell in
 // the foreground is refused like a message is. Acks attention like a keystroke.
+// When ■ last sent an Escape, per agent (runtime only): see INTERRUPT_GRACE_MS.
+const interruptSentAt = new Map();
+const INTERRUPT_GRACE_MS = 3000;
 app.post("/api/sessions/:id/interrupt", async (req, res) => {
   const { id } = req.params;
   if (!isValidId(id)) return res.status(400).json({ error: "invalid id" });
@@ -2171,14 +2174,22 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
       try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
       catch (e) { return { status: 503, body: { error: `the pane could not be read (${e.message}) — nothing sent` } }; }
       if (parseDialog(lines)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
-      // After a stale settle only a screen that reads a running turn gets the
-      // Escape: a strong indicator (a tool, a retry), or a stale one whose row
-      // moved in a second look 1.1 s later (a live spinner redraws its timer, a
-      // leftover never does). An unreadable second look sends nothing.
+      // Every call: only a fresh read of a running turn gets the Escape, and
+      // one Escape per turn — a second ■ within INTERRUPT_GRACE_MS of the last
+      // Escape is refused while claude redraws (two calls queued on the lock
+      // would otherwise both send it).
+      const none = { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
+      const first = detectState(lines);
+      if (first.state !== "working") return { ...none, body: { ...none.body, error: "nothing to stop — the screen shows no running turn" } };
+      const sentAt = interruptSentAt.get(id);
+      if (sentAt && Date.now() - sentAt < INTERRUPT_GRACE_MS) return { status: 409, body: { error: `Escape already sent ${((Date.now() - sentAt) / 1000).toFixed(1)}s ago — wait for claude to stop`, state: s.state || null } };
+      // After a stale settle the screen must also read a running turn a
+      // second time: a strong indicator (a tool, a retry), or a stale row with
+      // the same label whose timer moved in a second look 1.1 s later (a live
+      // spinner redraws its timer, a leftover never does; a redraw that drops
+      // the leftover and shows an older one changes the label). An unreadable
+      // second look sends nothing.
       if (s.state !== "working") {
-        const none = { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
-        const first = detectState(lines);
-        if (first.state !== "working") return none;
         if (first.stale) {
           await new Promise((r) => setTimeout(r, 1100));
           let again;
@@ -2186,10 +2197,11 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
           catch { return none; }
           if (parseDialog(again)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
           const second = detectState(again);
-          if (second.state !== "working" || (second.stale && second.evidence === first.evidence)) return none;
+          if (second.state !== "working" || (second.stale && (second.evidence === first.evidence || staleLabel(second) !== staleLabel(first)))) return none;
         }
       }
       await tmuxAsync(["send-keys", "-t", tmuxName, "Escape"]);
+      interruptSentAt.set(id, Date.now());
       return null;
     });
     if (refused) return res.status(refused.status).json(refused.body);

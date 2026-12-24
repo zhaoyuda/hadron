@@ -80,7 +80,7 @@ if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a claude bash "$0
 LOG="$1"; DLG="$2"
 printf '\\n❯ \\n'
 while IFS= read -r line; do
-  if [ -n "$SPIN" ] && { [ "$line" = DIALOG ] || [ "$line" = IDLE ] || [ "$line" = WORK ] || [ "$line" = STALE ]; }; then kill "$SPIN" 2>/dev/null; wait "$SPIN" 2>/dev/null; SPIN=; fi
+  if [ -n "$SPIN" ] && { [ "$line" = DIALOG ] || [ "$line" = IDLE ] || [ "$line" = WORK ] || [ "$line" = STALE ] || [ "$line" = STALEOLD ]; }; then kill "$SPIN" 2>/dev/null; wait "$SPIN" 2>/dev/null; SPIN=; fi
   if [ "$line" = DIALOG ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$DLG"; continue; fi
   if [ "$line" = IDLE ]; then printf '\\e[2J\\e[H\\n❯ \\n'; continue; fi
   if [ "$line" = WORK ]; then ( i=1; while :; do printf '\\e[2J\\e[H\\n✻ Thinking… (%ss · 12 tokens)\\n\\n❯ \\n' "$i"; i=$((i+1)); sleep 0.3; done ) & SPIN=$!; continue; fi
@@ -95,6 +95,7 @@ while IFS= read -r line; do
   if [ "$line" = RATELIM ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/ratelim.txt"; continue; fi
   if [ "$line" = NOPROMPT ]; then printf '\\e[2J\\e[Hplain output, no prompt\\n'; continue; fi
   if [ "$line" = STALE ]; then printf '\\e[2J\\e[H\\n✻ Thinking… (3s · 12 tokens)\\n\\n❯ \\n'; continue; fi
+  if [ "$line" = STALEOLD ]; then printf '\\e[2J\\e[H\\n✻ Pondering… (9s · 40 tokens)\\n\\n❯ \\n'; continue; fi
   printf '%s\\n' "$line" >> "$LOG"; printf '\\n❯ \\n'
 done
 `);
@@ -430,7 +431,21 @@ async function main() {
   ok(it.status === 200 && it.json.ok === true, `working → 200 (${it.status})`);
   tmuxS(["send-keys", "-t", paneOf(id), "Enter"]);
   ok(await until(() => typed().slice(before).some((l) => l.includes("\x1b")), 3000), "…the pane got the Escape");
+  // two ■ at once, serialised by the pane lock: one Escape (re-check of 7d5bae7 #5)
+  await sleep(3200); // past the first Escape's grace
+  const before2 = typed().length;
+  const [i1, i2] = await Promise.all([api("POST", `/api/sessions/${id}/interrupt`), api("POST", `/api/sessions/${id}/interrupt`)]);
+  ok([i1.status, i2.status].sort().join() === "200,409", `two concurrent /interrupt → one 200, one 409 (${i1.status} ${i2.status} ${i1.json?.error || i2.json?.error || ""})`);
+  tmuxS(["send-keys", "-t", paneOf(id), "Enter"]);
+  await until(() => typed().length > before2, 3000);
+  const escs = typed().slice(before2).join("").split("\x1b").length - 1;
+  ok(escs === 1, `…exactly one Escape reached the pane (${escs})`);
+  // the verdict says working, the screen shows the prompt: nothing to stop
   tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);
+  await sleep(300);
+  await setState(id, "working");
+  it = await api("POST", `/api/sessions/${id}/interrupt`);
+  ok(it.status === 409 && /no running turn/.test(it.json?.error || ""), `a prompt on screen while the verdict says working → 409 (${it.status} ${it.json?.error || ""})`);
   await until(async () => (await listed(id))?.state === "idle", 8000);
   ok(!typed().slice(before).some((l) => /DIALOG/.test(l)), "no stray keys");
 
@@ -451,6 +466,15 @@ async function main() {
   let beforeEsc = typed().length;
   it = await api("POST", `/api/sessions/${id}/interrupt`);
   ok(it.status === 409, `the frozen screen after a stale settle: /interrupt → 409 (${it.status} ${it.json?.error || ""})`);
+  await sleep(500);
+  ok(!typed().slice(beforeEsc).some((l) => l.includes("\x1b")), "…no Escape typed");
+  // a redraw during the second look drops the row and shows an older leftover
+  // (another label): the evidence moved, nothing ticked → 409 (re-check of 7d5bae7 #3)
+  const pOld = api("POST", `/api/sessions/${id}/interrupt`);
+  await sleep(400);
+  tmuxS(["send-keys", "-t", paneOf(id), "STALEOLD", "Enter"]);
+  it = await pOld;
+  ok(it.status === 409, `an older leftover drawn during the second look: /interrupt → 409 (${it.status} ${it.json?.error || ""})`);
   await sleep(500);
   ok(!typed().slice(beforeEsc).some((l) => l.includes("\x1b")), "…no Escape typed");
   tmuxS(["send-keys", "-t", paneOf(id), "WORK", "Enter"]);

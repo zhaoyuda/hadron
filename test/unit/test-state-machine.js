@@ -372,6 +372,21 @@ console.log("\n[stale settle over real captures (review 2026-12-24)]");
     for (let i = 0; i < 10; i++) det.feed(promptOnly);
     ok(s.state === "done" && s.attentionRev === 2, `…its done raises (rev ${s.attentionRev})`);
   }
+  // Re-check of 7d5bae7 #2: a resize re-wraps the operator's prompt row and cuts
+  // the spinner label short on a frozen screen — the same turn, never a new raise. Six
+  // narrow/wide alternations under the unread and the read raise.
+  for (const ackFirst of [false, true]) {
+    const sp = spin.findIndex((l) => l.startsWith("✢"));
+    const wide = [...spin.slice(0, sp), "❯ please rename the configuration files and run the full test suite", "", "✢ Spelunking through the codebase… (32s · 1.8k tokens)", ...spin.slice(sp + 1)];
+    const narrow = [...spin.slice(0, sp), "❯ please rename the configuration", "files and run the full test suite", "", "✢ Spelunking through the… (32s · 1.8k tokens)", ...spin.slice(sp + 1)];
+    const s = { id: `sm-r10-resize-${ackFirst}`, state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) det.feed(wide);
+    ok(s.state === "done" && s.attentionRev === 1, `${ackFirst ? "acked" : "unread"} resize: the frozen spinner settles to done (rev ${s.attentionRev})`);
+    if (ackFirst) s.ackRev = 1;
+    for (let k = 0; k < 6; k++) for (let i = 0; i < 8; i++) det.feed(k % 2 ? wide : narrow);
+    ok(s.attentionRev === 1 && det.settledFromStale === true, `…six narrow/wide re-wraps of the same frozen screen raise nothing more (rev ${s.attentionRev}, rule ${det.settledFromStale})`);
+  }
   // Re-check of 2083f8a #6: one clean prompt frame (claude redrawing) does not
   // end the rule — the turn ticks on and ends with one raise in total
   {

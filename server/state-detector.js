@@ -623,7 +623,7 @@ const DIALOG_CHROME_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|
 // Is the parsed dialog the last thing on the pane? Its hint row or an option is
 // the bottom row, or the bottom rows are claude's chrome under it: up to 4 rows
 // under a solid rule (the statusline is the operator's own text), or
-// chrome-shaped rows with no rule. A ❯ row in that chrome is a composer, and a
+// chrome-shaped rows with no rule. A ❯ or "!" row in that chrome is a composer, and a
 // numbered list whose "1." row sits right under a rule is a draft in the input
 // box, never a dialog.
 function dialogAtBottom(rawLines, dialog) {
@@ -641,7 +641,7 @@ function dialogAtBottom(rawLines, dialog) {
   const chrome = [];
   while (t !== null && !rule && !isDialogRow(t)) {
     if (isRuleRow(t)) rule = true;
-    else if (/^❯/.test(t) || ++rows > 4) return false;
+    else if (/^[❯!]/.test(t) || ++rows > 4) return false; // a composer (❯, or bash mode's "!")
     else chrome.push(t);
     i--; t = up();
   }
@@ -757,9 +757,13 @@ export function detectState(rawLines, opts = {}) {
 
   // ── Step 4: A question claude is asking ──
   // 4a. Selection prompt (❯ 1. Option text) in the last 5 drawn rows.
-  const bottom5 = rawLines.slice(Math.max(0, end - 5), end);
-  for (const line of bottom5) {
-    if (SELECTION_PROMPT_RE.test(line.trim())) {
+  // A selection row inside the input box (under the composer's ❯ row, above
+  // the footer) is a draft quoting a menu.
+  // One above the prompt row is transcript (the composer is gone while claude asks).
+  const inDraft = (i) => hasPrompt && box.top < promptIdx && i > promptIdx && i < box.chromeFrom;
+  for (let i = Math.max(0, end - 5); i < end; i++) {
+    const line = rawLines[i];
+    if (SELECTION_PROMPT_RE.test(line.trim()) && !inDraft(i) && !(hasPrompt && i < promptIdx)) {
       return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: parseDialog(rawLines) };
     }
   }
@@ -868,7 +872,28 @@ export function detectState(rawLines, opts = {}) {
 // A stale verdict's spinner label: its evidence row without the spinner glyph
 // and the "(…)" timer ("✢ Spelunking… (32s · …)" → "Spelunking…"); null for a
 // wait row (the agents verdict's row names a count, not a turn).
-function staleLabel(snap) {
+// Two reads of one row across a resize (`now` this read's, `then` the
+// settle's): the same text with every blank and a trailing ellipsis removed,
+// or one a prefix of the other — a narrower pane wraps the prompt row (its
+// first line is the start of the wide one) and cuts the spinner label short.
+// A row gone from this read (null — scrolled off) is no evidence; a row the
+// settle did not see (then null, now drawn) is another one.
+function sameRowText(now, then) {
+  if (now == null) return true;
+  if (then == null) return false;
+  const norm = (t) => String(t).replace(/\s+/g, "").replace(/(?:…|\.{3})+$/, "");
+  const x = norm(now), y = norm(then);
+  return x.startsWith(y) || y.startsWith(x);
+}
+
+// The spinner row's parenthesised timer, blanks removed ("(32s·1.8ktokens)"),
+// or null: two settles on the same timer saw a screen that never ticked.
+function staleTimer(evidence) {
+  const m = typeof evidence === "string" && evidence.match(/\([^()]*\)/);
+  return m ? m[0].replace(/\s+/g, "") : null;
+}
+
+export function staleLabel(snap) {
   if (!snap?.evidence || snap.substatus?.type === "agents") return null;
   return snap.evidence.trim().replace(/^\S+\s+/, "").replace(/\s*\(.*$/, "").trim() || null;
 }
@@ -955,7 +980,12 @@ function findBox(rawLines, end) {
     if (!bang) openBox = true;
   }
   let promptIdx = -1;
-  for (let i = end - 1; i >= 0; i--) if (PROMPT_ROW(rawLines[i].trim())) { promptIdx = i; break; }
+  for (let i = end - 1; i >= 0; i--) {
+    const t = rawLines[i].trim();
+    if (PROMPT_ROW(t)) { promptIdx = i; break; }
+    // bash mode's "!" row at column 0 right under a rule, its lower rule not drawn
+    if (COMPOSER_ROW(t) && rawLines[i].startsWith("!") && i > 0 && isRuleRow(rawLines[i - 1].trim())) { promptIdx = i; break; }
+  }
   let lastRule = -1;
   for (let i = end - 1; i >= Math.max(0, end - 15); i--) if (isRuleRow(rawLines[i].trim())) { lastRule = i; break; }
   if (promptIdx >= 0) {
@@ -984,12 +1014,13 @@ const TIP_ROW_RE = /^\s{0,4}(?:⎿\s+)?Tip: /;
 const IMAGE_ROW_RE = /^\s{0,4}(?:\[Image #\d{1,3}\]\s*){1,9}(?:\([^()]*\))?$/; // pasted images over the box
 // claude's todo list, in the two shapes it draws: rows at column 0
 // ("☐ task", text at column 2), or a block led by "  ⎿  ◼ task" whose
-// following rows sit at indent 5 ("     ◻ task", text at column 7). A long task
-// wraps onto rows indented to its text column.
+// following rows sit at indent 5 ("     ◻ task", text at column 7, or the
+// "     … +4 pending, 2 completed" tail) with at most one blank row among them.
+// A long task wraps onto rows indented to its text column (7 or 8 in the block).
 const TODO_GLYPH = "[☐☒◻◼✔✓□■]";
 const TODO_COL0_RE = new RegExp(`^${TODO_GLYPH}\\s`);
 const TODO_LEAD_RE = new RegExp(`^ {2}⎿ {2}${TODO_GLYPH}\\s`);
-const TODO_SUB_RE = new RegExp(`^ {5}${TODO_GLYPH}\\s`);
+const TODO_SUB_RE = new RegExp(`^ {5}(?:${TODO_GLYPH}\\s|… \\+\\d+ )`); // a task, or "… +4 pending, 2 completed"
 const QUEUED_Q_RE = /^[●⏺]\s+Next task queued: /;
 const QUEUED_A_RE = /^\s{0,4}⎿\s+waiting for the current turn to finish$/;
 const indentOf = (l) => l.length - l.trimStart().length;
@@ -1008,7 +1039,8 @@ function liveRowsAboveBox(rawLines, top) {
     if (TODO_SUB_RE.test(line)) { if (need && need.wrap === 2) break; need = { lead: true }; seen = true; continue; }
     if (need) {
       const ind = line.trim() ? indentOf(line) : -1;
-      if (ind === (need.lead ? 7 : need.wrap)) continue;
+      if (need.lead ? ind === 7 || ind === 8 : ind === need.wrap) continue;
+      if (need.lead && ind < 0 && !need.blank) { need.blank = true; continue; } // one blank row inside the block
       break;
     }
     if (!line.trim()) continue;
@@ -1018,7 +1050,7 @@ function liveRowsAboveBox(rawLines, top) {
     if (QUEUED_A_RE.test(line) && i > 0 && QUEUED_Q_RE.test(rawLines[i - 1].trim() ? rawLines[i - 1].trimEnd() : "")) { i--; continue; }
     if (BACKGROUND_AGENTS_RE.test(line)) { if (out.wait < 0) out.wait = i; continue; }
     if (SHELL_RUNNING_RE.test(line) || LOCAL_AGENT_RE.test(line)) { out.banners.push(i); continue; }
-    if (indentOf(line) === 2 || indentOf(line) === 7) { need = { wrap: indentOf(line) }; continue; }
+    if ([2, 7, 8].includes(indentOf(line))) { need = { wrap: indentOf(line) }; continue; }
     break;
   }
   return out;
@@ -1684,13 +1716,14 @@ export class StateDetector {
     // input through Hadron: two clean prompt reads in a row of the agent under
     // the stale-settled done (the row gone, nothing working — one frame drawn
     // mid-redraw is no end), or a stale read naming another prompt row or
-    // another spinner label than the settle saw.
+    // another spinner label than the settle saw (compared as sameRowText: a
+    // resize re-wraps both and is no new turn).
     const isAgentFg = typeof agent === "boolean" ? agent : AGENT_PROCESS_RE.test(cmd);
     const clean = isAgentFg && snap && !snap.altScreen && snap.state === null && snap.promptVisible;
     this.cleanReads = clean ? this.cleanReads + 1 : 0;
     if (this.settledFromStale) {
       if (this.session.state === "done" && this.cleanReads >= 2) this.settledFromStale = false;
-      else if (snap?.state === "working" && snap.stale && ((snap.asked ?? null) !== this.settledAsked || (this.settledLabel != null && staleLabel(snap) !== this.settledLabel))) this.settledFromStale = false;
+      else if (snap?.state === "working" && snap.stale && (!sameRowText(snap.asked ?? null, this.settledAsked) || (this.settledLabel != null && !sameRowText(staleLabel(snap), this.settledLabel)))) this.settledFromStale = false;
     }
 
     // The boot rule in _setState is used up by the first CONCLUSIVE read of
@@ -1705,12 +1738,17 @@ export class StateDetector {
 
     if (decision) {
       if (decision.state) {
+        // a second settle under the rule on the timer the first one froze on:
+        // nothing ticked, the frozen screen was only redrawn (a resize)
+        let redrawn = false;
         if (decision.settledFromStale) {
+          const t = staleTimer(snap.evidence);
+          redrawn = this.settledFromStale && t != null && t === staleTimer(this.settledEvidence);
           this.settledEvidence = snap.evidence ?? null;
           this.settledAsked = snap.asked ?? null;
           this.settledLabel = staleLabel(snap);
         }
-        this._setState(decision.state, decision.blockReason, decision.substatus, { settledFromStale: !!decision.settledFromStale });
+        this._setState(decision.state, decision.blockReason, decision.substatus, { settledFromStale: !!decision.settledFromStale, redrawn });
       } else if (decision.blockReason && this.session.state === "blocked"
         && !(this.session._manualOverrideUntil && Date.now() < this.session._manualOverrideUntil)) {
         this.session.blockReason = decision.blockReason;
@@ -1765,7 +1803,7 @@ export class StateDetector {
     return Date.now() - this.stateEnteredAt >= this.minStateDuration;
   }
 
-  _setState(state, blockReason, substatus, { settledFromStale = false } = {}) {
+  _setState(state, blockReason, substatus, { settledFromStale = false, redrawn = false } = {}) {
     if (this.session.state === state) return;
 
     if (this.session._manualOverrideUntil && Date.now() < this.session._manualOverrideUntil) {
@@ -1802,8 +1840,9 @@ export class StateDetector {
     const firstVerdict = !bootVerdicts.has(this.session.id);
     bootVerdicts.add(this.session.id);
     // the rule holds only while the settle's raise is unread: once the
-    // operator has read it, another done is news again
-    const sameTurn = this.settledFromStale && needsAttention(this.session);
+    // operator has read it, another done is news again — except a settle on
+    // the very timer the last one froze on (`redrawn`: nothing ticked)
+    const sameTurn = this.settledFromStale && (needsAttention(this.session) || (state === "done" && redrawn));
     if (state === "working" && sameTurn) {
       // the frozen turn drew again: keep the rule for its done
     } else if (state === "done" && sameTurn) {

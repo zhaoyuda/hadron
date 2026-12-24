@@ -120,7 +120,12 @@ npm test
 #                            where claude draws them (synthetic idle-reply-* screens, CJK and 40-col: a reply quoting them is at
 #                            the prompt with no substatus) — the input box is the LOWEST ❯ row with a ──── rule within 2 rows
 #                            above it (a labelled top border included) and one below — claude's "!" bash-mode composer row
-#                            counts as the ❯ row there only at column 0 and below any ❯ box whose lower rule is not drawn; footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
+#                            counts as the ❯ row there only at column 0 and below any ❯ box whose lower rule is not drawn, or directly under a rule when
+#                            no lower rule is drawn ("! ls" over a quoted list reads at the prompt); a selection row ("❯ 1."
+#                            / "Enter to confirm") in the bottom 5 rows blocks only outside the input box — a draft's rows
+#                            (under the ❯ row, above claude's chrome) and rows above the prompt row are no dialog: a 2+ row
+#                            draft whose last row holds a hint token, or a pasted 3-option menu under the draft's first row
+#                            over status + mode footer rows, reads at the prompt (working under a spinner); footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
 #                            done") only below its lower rule, and with the lower rule missing from the first footer-shaped row
 #                            (statusline / mode line / task row) under the prompt row when a rule sits above it (a draft's
 #                            continuation row is never footer); a mode line "(shift+tab to cycle)" under a draft is footer,
@@ -132,7 +137,8 @@ npm test
 #                            background agents" row and the "N shells / local agents still running" banner only as whole,
 #                            anchored rows directly above the box top (only blanks, the survey pair, Tip lines, an "[Image
 #                            #N]" attachment row directly above the box, claude's todo list in its own shapes — column-0 rows,
-#                            or a "  ⎿  ◻" row opening indent-5 rows — with wrapped rows at the task's text column confirmed by
+#                            or a "  ⎿  ◻" row opening indent-5 rows, its "     … +N pending" sub-row, one blank row inside the list
+#                            (synthetic fixtures) — with wrapped rows at the task's text column (indent 7 or 8) confirmed by
 #                            the todo row above them (an indented "  ✔" / "  ☐" reply bullet, an unconfirmed indented prose
 #                            row end the run) and the queued-message notice pair
 #                            between; a row read trimmed — a CR or trailing blanks keep its count) — a reply quoting them, a
@@ -166,8 +172,12 @@ npm test
 #                            (test-pane-resolution) — once the operator read it, the next done (a second stale settle included)
 #                            raises; the mark is dropped on evidence of a new turn: two clean prompt reads in a row with the
 #                            agent in the foreground (one redraw frame, or a shell's prompt, is no end), or a stale read with
-#                            another `asked` row or another spinner label than the settle saw (a later turn's working acks,
-#                            its done raises); a second stale settle in the same unread turn raises nothing; a changed pane
+#                            another `asked` row or another spinner label than the settle saw — compared with all whitespace removed and
+#                            a trailing ellipsis dropped, one a prefix of the other counts as the same row (sameRowText: a resize
+#                            re-wraps the prompt and truncates the label, narrow/wide alternations raise nothing) — (a later
+#                            turn's working acks,
+#                            its done raises); a second stale settle in the same unread turn raises nothing, nor does one on the
+#                            same spinner timer once the first raise was read (a redraw of the same frozen frame); a changed pane
 #                            content restarts the streak (the check bites: the settle lands only threshold polls after it);
 #                            while that done is on screen with its evidence (staleSettledOnScreen, runtime-only) the handoff
 #                            and idleOnly outbox entries refuse/hold; a "Waiting for N background agents" verdict (substatus
@@ -609,11 +619,14 @@ npm test
 #                            read with capture-pane -e — the pick would join it), or a paste was handed < 3 s ago; "Send now" cannot force it
 #                            (202 still queued), and anything posted after a queued entry queues behind it, re-checked under the
 #                            lock so a message cannot overtake a pick being judged (order kept); POST /interrupt sends Escape
-#                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else);
+#                            only after re-checking working + no shell + no dialog on a fresh capture under the lock, for EVERY
+#                            call — the screen must read a running turn whatever the verdict says (409 "no running turn") —
+#                            and once per INTERRUPT_GRACE_MS (3 s): two concurrent POSTs → one 200, one 409, one Escape;
 #                            2g (HADRON_STALE_SETTLE_POLLS=8): a done read from a frozen spinner holds an idleOnly entry (202,
 #                            nothing typed) and refuses a handoff (409 "middle of a turn", the entry still held); /interrupt
 #                            there is offered but on the frozen screen is 409 with no Escape (a stale read sends only when a
-#                            second capture 1.1 s later shows its row moved, a strong indicator at once), and once the
+#                            second capture 1.1 s later shows its row moved with the same label — only the timer — a strong
+#                            indicator at once; an older leftover drawn during the second look is 409), and once the
 #                            spinner ticks again it sends the Escape (200); once the pane
 #                            reads a clean prompt the entry is delivered and /interrupt is 409 again;
 #                            no tmux buffers / temp files / token left behind)
@@ -651,7 +664,9 @@ npm test
 #                            `at`) and the keystroke is recent (DIALOG_ANSWER_GRACE_MS 10 s, HADRON_DIALOG_ANSWER_GRACE_MS
 #                            in tests — a dialog claude never took the answer for is answerable again); an unnumbered
 #                            ❯ list without claude's hint row is not a dialog (quoted output), nor are ❯ rows between two box
-#                            rules (a multi-line draft in the composer), and claude's mode line "(shift+tab to cycle)" is
+#                            rules (a multi-line draft in the composer) or under the ❯ row of claude's input box (inInputBox: a draft
+#                            quoting a numbered menu, a hint token on its last row — ctrl+g, "Enter to confirm" — whatever chrome
+#                            is under the box; draft × hint matrix), and claude's mode line "(shift+tab to cycle)" is
 #                            never a hint row — it ends an unnumbered sibling run, so a draft over the mode line and the
 #                            task HUD's "↑/↓ to select" row is no select card (draft × footer matrix; every dialog fixture
 #                            with claude's footer appended, with and without a rule, parses as before); a "Needs input" screen the

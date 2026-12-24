@@ -144,6 +144,24 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
     if (parseDialog(["● done", "", R, ...d, ...(lower ? [R] : []), ...f]) !== null) bad.push(`draft ${di} footer ${fi} ${lower ? "with" : "without"} the lower rule`);
   }
   ok(bad.length === 0, `draft × footer matrix (${drafts.length * footers.length * 2} screens): no dialog${bad.length ? ` — ${bad.join("; ")}` : ""}`);
+  // Re-check of 7d5bae7 #1: the input box is no dialog whatever the draft holds —
+  // a last row with a hint token, or a pasted menu under the draft's first row
+  // (status + mode footer under the box), mid-turn under a spinner too
+  ok(parseDialog(["● Done.", R, "❯ two things:", "  rename the file", "  and bind ctrl+g to open it", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === null, "a draft whose last row says ctrl+g → no dialog");
+  ok(parseDialog(["● Done.", R, "❯ two things:", "  rename the file", "  then Enter to confirm", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === null, "a draft whose last row says Enter to confirm → no dialog");
+  const menu = ["  ❯ 1. Yes", "    2. No", "    3. Always"];
+  const foot2 = ["  Opus 5 | ctx [####] 40%", "  ⏵⏵ accept edits on (shift+tab to cycle)"];
+  ok(parseDialog([R, "❯ explain this menu", ...menu, R, ...foot2]) === null, "a draft quoting a 3-option menu under its first row → no dialog");
+  ok(parseDialog(["✻ Thinking… (12s · 300 tokens)", "", R, "❯ explain this menu", ...menu, R, ...foot2]) === null, "…typed mid-turn under a spinner → no dialog");
+  ok(parseDialog([R, "❯ explain this menu", "  it says:", ...menu, R, ...foot2]) === null, "a draft quoting the menu under its second row → no dialog");
+  ok(parseDialog([R, "❯ explain this menu", "  ❯ Yes", "    No", "    Always", R, ...foot2]) === null, "a draft quoting an unnumbered menu → no dialog");
+  // the draft × hint-token-last-row matrix
+  bad = [];
+  const hintRows = ["  and bind ctrl+g to open it", "  shift+tab cycles modes", "  use ↑/↓ to pick", "  then Enter to confirm", "  or Esc to cancel", "  Enter to select · Tab to amend"];
+  for (const [hi, h] of hintRows.entries()) for (const lead of [[], ["  second row"]]) for (const lower of [true, false]) for (const f of footers) {
+    if (parseDialog(["● done", "", R, "❯ two things:", ...lead, h, ...(lower ? [R] : []), ...f]) !== null) bad.push(`hint ${hi} lead ${lead.length} ${lower ? "with" : "without"} the lower rule footer ${footers.indexOf(f)}`);
+  }
+  ok(bad.length === 0, `draft × hint-token last row matrix (${hintRows.length * 2 * 2 * footers.length} screens): no dialog${bad.length ? ` — ${bad.slice(0, 6).join("; ")}` : ""}`);
   // every real dialog fixture still parses with claude's chrome appended under it
   bad = [];
   for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options"]) {

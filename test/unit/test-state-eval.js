@@ -450,6 +450,23 @@ for (const file of files) {
     [["● old", R, "! ls", R, "✢ Spelunking… (32s · ↓ 1k tokens)", "", R, "❯ ", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], "working", "thinking", "R9 an old `! ls` box above a live box with no lower rule is not the composer"],
     [["● hi", "", R, "❯ fix the bug", "  · 1 local agent is enough"], null, null, "R9 a draft continuation with a \"· 1 local agent\" phrase, no lower rule"],
     [["● hi", "", R, "❯ fix the bug", "  more of the draft", "  Opus 4.8  |  ctx [███░░░░░░░] 35% (200k)  · 2 local agents"], "working", "agents", "R9 no lower rule: the statusline under a draft is still read"],
+    // re-check of 7d5bae7 #1: the input box holding a draft is at the prompt —
+    // a last row with a hint token, a pasted menu under the draft's first row
+    // (status + mode footer under the box), the same mid-turn under a spinner
+    [["● Done.", R, "❯ two things:", "  rename the file", "  and bind ctrl+g to open it", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "R10 a draft whose last row says ctrl+g"],
+    [[R, "❯ explain this menu", "  ❯ 1. Yes", "    2. No", "    3. Always", R, "  Opus 5 | ctx [####] 40%", "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "R10 a draft quoting a 3-option menu"],
+    [["✻ Thinking… (12s · 300 tokens)", "", R, "❯ explain this menu", "  ❯ 1. Yes", "    2. No", "    3. Always", R, "  Opus 5 | ctx [####] 40%", "  ⏵⏵ accept edits on (shift+tab to cycle)"], "working", "thinking", "R10 the menu draft typed mid-turn under a spinner"],
+    [[R, "❯ explain this menu", "  it says:", "  ❯ 1. Yes", "    2. No", "    3. Always", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "R10 the menu quoted under the draft's second row (selection row in the bottom 5)"],
+    // the bang composer under a quoted list
+    [["● Options were:", "  ❯ 1. Yes", "    2. No", "", R, "! ls", R, "  ! for bash mode"], null, null, "R10 `! ls` with a quoted list above"],
+    [["● Options were:", "❯ 1. Yes", "  2. No", "", R, "! ls", "  ! for bash mode"], null, null, "R10 `! ls` with no lower rule, a quoted list right above"],
+    // #4: claude's todo block in its other shapes between a wait / banner and the box
+    // (synthetic screens)
+    [["✻ Waiting for 1 background agent to finish", "", "  ⎿  ◻ write the parser", "     ✔ read the spec", "     … +4 pending, 2 completed", "", R, "❯ ", R], "working", "agents", "R10 a ⎿ todo block ending in its \"… +4 pending\" row"],
+    [["  2 shells still running", "  ⎿  ◻ write the parser", "     ◻ a long task that wraps", "        onto the next row", "", R, "❯ ", R], null, "shell", "R10 a ⎿ todo block with an indent-8 continuation under a shells banner (idle, the shell counted)"],
+    [["✻ Waiting for 2 background agents to finish", "  ⎿  ◻ write the parser", "", "     ✔ read the spec", "", R, "❯ ", R], "working", "agents", "R10 a ⎿ todo block with one blank row inside"],
+    [["✻ Waiting for 2 background agents to finish", "  ⎿  ◻ write the parser", "", "", "     ✔ read the spec", "", R, "❯ ", R], null, null, "R10 two blank rows inside the block end the run"],
+    [["✻ Waiting for 2 background agents to finish", "     … +4 pending, 2 completed", "", R, "❯ ", R], null, null, "R10 a \"… +4\" row with no ⎿ row above it ends the run"],
   ];
   // the draft × footer matrix and every dialog fixture with chrome appended
   // (re-check of 2083f8a #1 #2): drafts read at the prompt, dialogs blocked

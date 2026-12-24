@@ -42,6 +42,20 @@ function isBoxRule(l) {
   const t = (l ?? "").trim();
   return t.length >= 6 && t.startsWith("──") && t.endsWith("──");
 }
+// Is the option block typed into the input box? Its first row sits directly
+// under a box rule, or under the composer's own ❯ row (reached over the draft's
+// other rows, none a rule) that sits directly under one. claude draws a dialog
+// in place of the composer, its options under a question or a blank row — a
+// draft quoting a menu ("❯ explain this menu" / "  ❯ 1. Yes" …) is never one.
+function inInputBox(lines, first) {
+  if (isBoxRule(lines[first - 1])) return true;
+  for (let k = first - 1; k >= Math.max(0, first - 10); k--) {
+    const l = lines[k] ?? "";
+    if (!l.trim() || isBoxRule(l) || SOLID_RULE_RE.test(l)) return false;
+    if (/^❯\s/.test(l) && !NUMBERED_RE.test(l)) return isBoxRule(lines[k - 1]);
+  }
+  return false;
+}
 // Where a dialog's body ends going upwards: claude's own transcript bullets.
 const TRANSCRIPT_MARK_RE = /^(\s*⎿|[●⏺✻]\s|❯\s(?!\d{1,2}\.\s))/;
 const TIP_RE = /^\s*Tip: /;
@@ -93,6 +107,7 @@ function findOptions(lines) {
     if (!rows.length || rows[0].n !== 1) return null;
     for (let k = 1; k < rows.length; k++) if (rows[k].n !== rows[k - 1].n + 1) return null;
     if (!rows.some((r) => r.selected)) return null;
+    if (inInputBox(lines, rows[0].i)) return null;
     // continuation lines BELOW the last numbered line (… "from this project")
     let end = rows[rows.length - 1].i;
     for (let j = end + 1; j < lines.length; j++) {
@@ -114,9 +129,9 @@ function findOptions(lines) {
     for (let j = i - 1; j >= 0; j--) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.unshift({ i: j, label: l.trim(), selected: false }); else break; }
     for (let j = i + 1; j < lines.length; j++) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.push({ i: j, label: l.trim(), selected: false }); else break; }
     if (rows.length < 2) return null;
-    // a ❯ row with its continuation rows between two rules is claude's input
-    // box holding a multi-line draft
-    if (isBoxRule(lines[rows[0].i - 1]) && isBoxRule(lines[rows[rows.length - 1].i + 1])) return null;
+    // a ❯ row in claude's input box (a draft, its continuation rows aligned) is
+    // no list
+    if (inInputBox(lines, rows[0].i)) return null;
     // a quoted "❯ something" with aligned neighbours is not a dialog: the real
     // list has claude's hint row ("Enter to confirm · Esc to cancel") under it;
     // the first hint-shaped row decides — the composer's mode line is no hint,
