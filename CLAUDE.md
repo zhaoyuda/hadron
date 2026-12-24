@@ -346,7 +346,8 @@ npm test
 #                            null, FILES_MAX evicts the oldest read-only entry first and flags `evicted`; filesWire:
 #                            written files newest first, FILES_WIRE on the list + total + complete + truncated)
 #   + test-quota.js         (quota widget — server/quota.js readers: claude's statusline receipt (allowlisted
-#                            five_hour/seven_day only, never the session id; atomic write, rewritten on change or
+#                            five_hour/seven_day only — rounded percentage + resets_at, `at_limit` when claude's own figure is ≥ 100 (99.5 shows 100, not at
+#                            the limit; the reader's `atLimit`) —, never the session id; atomic write, rewritten on change or
 #                            after 5 min), codex's rollouts newest-first by mtime across day dirs (last `rate_limits`
 #                            line in a 256 KB tail, torn first line skipped; a just-launched codex owns the newest
 #                            file with no rate_limits yet → the previous rollout's picture, capped at 3 files, but a
@@ -555,27 +556,38 @@ npm test
 #                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else);
 #                            no tmux buffers / temp files / token left behind; usage limit (0 / 0b pure + 2g live): the timed send is ARMED
 #                            only for a claude agent on the builtin `claude` launcher (argv exactly ["claude"]; a wrapper's account may not be
-#                            the receipt's) whose block head names the subscription window (state-detector usageWindowHead: "Goal paused · usage
-#                            limit reached" or a message head "Session|Weekly|Opus|Sonnet|Fable limit reached"; never out of credits / credit balance /
-#                            org or team budget / monthly spend / API 429 / rate limited / any ✻ retry banner) — the detector carries it as
-#                            session.usageWindow (runtime); unarmed → wire resetsAt null, nothing sent, a reset learned earlier in the same block kept;
-#                            the reset is the LATEST resets_at of a receipt window at 100 % (<CLAUDE_CONFIG_DIR>/hadron-quota.json, quotaResetAt);
-#                            first attempt at reset + USAGE_GRACE_MS (90 s, HADRON_USAGE_GRACE_MS); a paste that landed (handed, or uncertain —
-#                            e.pasted) back on the limit with no later reset → ONE more attempt USAGE_RETRY_MS (15 min, HADRON_USAGE_RETRY_MS)
-#                            after the first, then none for that reset (wire gaveUp); a later reset restarts the count; idle/done forgets it all; a
-#                            held attempt never counts. Under the pane lock the attempt is re-judged: usageReady again (a block that changed while
-#                            it waited for the lock → back to queued, nothing typed — proven with HADRON_TEST_USAGE_PICK_HOLD, a file whose
-#                            existence holds the picked delivery inside the lock while the test flips the pane to Login needed), then the FRESH
-#                            capture: still a usage-window screen, no dialog, claude's empty ❯ (a draft holds it, nothing joined), no turn or
-#                            "Retrying in" banner (the anchored RETRYING_RE, retryBannerLine), nothing queued ahead; a hold is s.usageHold
-#                            {reason, since} (runtime), retried every 2 s, and once more than USAGE_HOLD_WARN_MS (5 min, HADRON_USAGE_HOLD_WARN_MS)
-#                            past due → wire holdReason + warnOnce usage-hold:<id> + a yellow doctor note; armed with no receipt file → a yellow
-#                            doctor note "no quota receipt exists"; usage* fields are runtime-only (not on the record, dropped on backend follow);
-#                            wire `usageLimit: {resetsAt, sendAt, retry?, gaveUp?, holdReason?}` while so blocked and `handoffTo` (the backends
+#                            the receipt's) whose block head names the subscription window (state-detector usageWindowHead → session.usageWindow,
+#                            runtime): ARM = "You've hit your session limit · resets …" and "You've hit your 5-hour limit · resets …" (→ the receipt's
+#                            five_hour window) and "/goal paused · usage limit reached" (names no window → the LATEST reset of a used-up window);
+#                            BLOCK ONLY (blocked "Usage limit", handoff offered, never sent at a reset) = "You've hit your Fable|Opus|Sonnet limit"
+#                            (a model's own limit), "You've hit your usage limit" / "…your limit", out of credits / credit balance / org or team budget /
+#                            monthly spend / API 429 / goal paused rate limited / any ✻ retry banner; no weekly head is read (none found in claude's
+#                            records or its 2.1.357 bundle); 0b runs detectState on full-screen fixtures for both lists, a reply quoting the line and
+#                            the line above a later prompt read no block; unarmed → wire resetsAt null, nothing sent, a reset learned earlier in the
+#                            same block kept; a used-up window is the receipt's `at_limit` (claude's own used_percentage ≥ 100 — the rounded 100 of
+#                            99.5 is not), and a receipt whose `at` is older than the block's start (usageSince, 60-s slack) gives no reset (doctor
+#                            note "gives no reset time"); first attempt at reset + USAGE_GRACE_MS (90 s, HADRON_USAGE_GRACE_MS); every attempt
+#                            counts, two per reset (usageTry {for, n, at, entry, landed}): a paste that landed (handed, or uncertain — e.pasted)
+#                            with claude back on the limit → nothing more for that reset, the NEXT queued entry is not sent (wire gaveUp +
+#                            stopReason); an attempt that failed before the paste → the entry back to queued and the SAME entry once more
+#                            USAGE_RETRY_MS (15 min, HADRON_USAGE_RETRY_MS) later, only while it is still first in the queue; a later reset restarts
+#                            the count; idle/done forgets it all; a held attempt never counts. Under the pane lock the attempt is re-judged:
+#                            usageReady again (a block that changed while it waited for the lock → back to queued, nothing typed — proven with
+#                            HADRON_TEST_USAGE_PICK_HOLD, a file whose existence holds the picked delivery inside the lock while the test flips the
+#                            pane to Login needed), then the FRESH capture: still the same kind of usage-window screen, no dialog, claude's empty ❯
+#                            (a draft holds it, nothing joined), no turn or "Retrying in" banner (the anchored RETRYING_RE, retryBannerLine), nothing
+#                            queued ahead; a hold is s.usageHold {reason, since} (runtime), retried every 2 s, and once more than
+#                            USAGE_HOLD_WARN_MS (5 min, HADRON_USAGE_HOLD_WARN_MS) past due → wire holdReason + warnOnce usage-hold:<id> + a yellow
+#                            doctor note; armed with no receipt file → a yellow doctor note "no quota receipt exists"; usage* fields are
+#                            runtime-only (not on the record, dropped on backend follow); 2g live: the goal-paused screen for the hold / race /
+#                            draft cases, claude's session-limit screen for the landed attempt → gaveUp with the next entry kept, a weekly-only
+#                            used-up receipt sends nothing there, a later five_hour reset sends the head entry only;
+#                            wire `usageLimit: {resetsAt, sendAt, retry?, gaveUp? + stopReason, holdReason?}` while so blocked and `handoffTo` (the backends
 #                            the handoff route would accept, handoffLauncher memoised 2 s), both on the token-bearing list only; the server's paste
 #                            temp dirs land in a TMPDIR of the run, so "no hadron-msg-* temp dirs" never counts another process's — chat.js:
 #                            the HEAD queued row "Send when the limit resets · HH:MM" ("Fri 09:00" when not today), later rows "Follows the first
-#                            queued message", retry / gaveUp / holdReason / "reset time unknown" rows; live line "Continue in Codex / Cursor /
+#                            queued message", retry / gaveUp ("Not sent after the limit reset — <stopReason>; send it yourself") / holdReason /
+#                            "reset time unknown" rows; live line "Continue in Codex / Cursor /
 #                            Claude" buttons on a Usage limit block; app.js context menu offers handoffTo)
 #   + test-dialog.js        (permission cards — server/dialog.js parseDialog over the pane: the dialog claude shows
 #                            (fixtures blocked-dialog-*-v2 from claude 2.1.304: Bash / Write / WebFetch permission, the
@@ -1199,7 +1211,7 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #   + test/e2e/m40-usage-limit.js (a usage-limit block in the chat view, client half — the sessions poll rewritten in the page
 #                            (page.route) to a claude-style block: state blocked "Usage limit", usageLimit, handoffTo, two queued entries → the
 #                            head row reads "Send when the limit resets · HH:MM" (local time; "Fri 09:00" for a reset three days out) with Send now
-#                            kept, the second "Follows the first queued message"; retry / gaveUp / holdReason rows; resetsAt null → "Waiting for
+#                            kept, the second "Follows the first queued message"; retry / gaveUp (with the server's stopReason) / holdReason rows; resetsAt null → "Waiting for
 #                            the usage limit — reset time unknown"; the live line has one "Continue in …" button per handoffTo entry, a click POSTs
 #                            /handoff {to}, every button disabled while it is in flight (stub answers after 1.5 s), a refusal shows "Handoff not
 #                            done — …" and the buttons come back; the context menu offers exactly handoffTo; the server half is test-outbox.js 0 + 2g)

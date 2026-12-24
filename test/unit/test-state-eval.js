@@ -216,6 +216,23 @@ const EXPECTED = {
   "blocked-model-issue-wrapped-45":    { state: "blocked", blockReason: "Model unavailable" },
   // /goal notice, prefixed by a goal-spinner frame (∴ ∷ ∵): the API-caused pauses count
   "blocked-goal-paused-rate-limited":  { state: "blocked", blockReason: "Usage limit" },
+  // claude's subscription / model limit heads, full screens (the line above an empty ❯
+  // box). Wording from claude's own isApiErrorMessage records: "You've hit your session
+  // limit · resets <time> (UTC)" (2.1.170-2.1.304), "…your 5-hour limit · …" (2.1.323),
+  // "…your Fable limit · resets <date>, <time> (UTC). /model to switch models."
+  // (2.1.323-2.1.333); "You've hit your usage limit" and the /goal "usage limit reached ·
+  // continues automatically when it resets" are strings of the 2.1.357 bundle. Everything
+  // else on these screens is invented. Which of them arm the outbox's timed send is
+  // test-outbox 0b.
+  "blocked-session-limit":             { state: "blocked", blockReason: "Usage limit" },
+  "blocked-5hour-limit":               { state: "blocked", blockReason: "Usage limit" },
+  "blocked-fable-limit":               { state: "blocked", blockReason: "Usage limit" },
+  "blocked-usage-limit-bare":          { state: "blocked", blockReason: "Usage limit" },
+  "blocked-goal-paused-usage-limit":   { state: "blocked", blockReason: "Usage limit" },
+  // …a reply quoting the line (indented under its bullet) and the line above a later
+  // prompt that answered it are not the block
+  "idle-session-limit-quoted":         { state: null },
+  "idle-session-limit-answered":       { state: null },
   // the window is full: claude refuses the turn locally ("<synthetic>" record) and draws
   // "⎿  Context limit reached · /compact or /clear to continue" or "Prompt is too long";
   // "Context full", never "Usage limit" (the text carries "limit reached")
@@ -359,6 +376,8 @@ for (const [line, want] of [
   ["✻ Weekly limit reached · Retrying in 1h · attempt 3/10", "Usage limit"],
   ["✻ 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}} · Retrying in 8s · attempt 3/10", "Usage limit"],
   ["● You've hit your monthly spend limit.", "Usage limit"],
+  ["● You've hit your session limit · resets 4:50pm (UTC)", "Usage limit"],
+  ["● You've hit your Opus limit · resets 1am (UTC). /model to switch models.", "Usage limit"],
   ["∴ Goal paused · usage limit reached · send a message to retry", "Usage limit"],
   ["  Error: no healthy deployments available for this model", "Model unavailable"],
   ["✻ 529 Overloaded · Retrying in 8s · attempt 3/10", "API error"],

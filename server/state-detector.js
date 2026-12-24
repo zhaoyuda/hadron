@@ -355,6 +355,13 @@ const API_ERROR_LINE_RE = new RegExp(
     "(?:Error: )?no healthy deployments\\b",
     "You've hit your (?:channel's )?(?:fast|monthly spend) limit(?: ·|\\.|$)",
     "You've hit your team's shared budget(?: ·|\\.|$)",
+    // claude's subscription / model limits, drawn as "● You've hit your session limit ·
+    // resets 4:50pm (UTC)" (isApiErrorMessage records of claude 2.1.170-2.1.304), "…your
+    // 5-hour limit · resets 6:30am (UTC)" (2.1.323), "…your Fable limit · resets Nov 25,
+    // 1am (UTC). /model to switch models." (2.1.323-2.1.333); "Opus limit" / "Sonnet
+    // limit" and "You've hit your usage limit" / "…your limit" are strings of the 2.1.357
+    // bundle beside them. No weekly head was found in any of these sources.
+    "You've hit your (?:(?:session|5-hour|Fable|Opus|Sonnet|usage) )?limit(?: ·|$)",
     "You're out of usage credits(?: ·|\\.|$)",
     "Your organization is out of usage credits(?: ·|\\.|$)",
     "Your organization's usage credit cap is reached(?: for |$)",
@@ -477,13 +484,19 @@ function truncatedLimitHead(line) {
 }
 // The usage-limit heads that describe the SUBSCRIPTION window (the one claude's
 // statusline receipt reports, server/quota.js) on a message claude does not retry
-// itself: "/goal paused · usage limit reached" and a "<Session|Weekly|Opus|Sonnet|
-// Fable> limit reached" message head. Credits, spend caps, organisation / team
-// budgets, a 429 / rate limit, "Usage credit limit" and every ✻ retry banner are
-// "Usage limit" too but not this: the receipt says nothing about them. Only
-// the outbox's timed send reads it (usageWindow on the 5d verdict).
-const USAGE_WINDOW_RE = /^(?:[●⏺⚠∴∷∵]\uFE0F? ?| {0,2})(?:Goal paused · usage limit reached|(?:Session|Weekly|Opus|Sonnet|Fable) limit reached)\b/;
-export const usageWindowHead = (line) => typeof line === "string" && USAGE_WINDOW_RE.test(line) && apiErrorReason(line) === "Usage limit";
+// itself, and which of the receipt's windows each names: "You've hit your session
+// limit · resets …" and "You've hit your 5-hour limit · …" → five_hour; "/goal
+// paused · usage limit reached" names none → "any" (the latest reset of a full
+// window). A model's own limit (Fable / Opus / Sonnet), "usage limit", credits,
+// spend caps, organisation / team budgets, a 429 / rate limit and every ✻ retry
+// banner are "Usage limit" too but not this: the receipt says nothing about them.
+// Only the outbox's timed send reads it (usageWindow on the 5d verdict).
+const USAGE_WINDOW_RE = /^(?:[●⏺⚠∴∷∵]\uFE0F? ?| {0,2})(?:Goal paused · usage limit reached\b|You've hit your (session|5-hour) limit(?: ·|$))/;
+export function usageWindowHead(line) {
+  if (typeof line !== "string" || apiErrorReason(line) !== "Usage limit") return null;
+  const m = USAGE_WINDOW_RE.exec(line);
+  return m ? (m[1] ? "five_hour" : "any") : null;
+}
 // claude's own retry banner on a line (the anchored forms of 3b'), for callers
 // that must tell "claude is retrying" from a line that merely says so.
 export const retryBannerLine = (line) => RETRYING_RE.test(String(line ?? ""));
@@ -781,7 +794,7 @@ export function detectState(rawLines, opts = {}) {
   const apiErr = findApiError(lastAsked >= 0 ? liveFrom(lastAsked) : tail);
   if (apiErr !== null) {
     const blockReason = apiErrorReason(apiErr);
-    return { state: "blocked", blockReason, substatus: null, ...(blockReason === "Usage limit" && usageWindowHead(apiErr) ? { usageWindow: true } : {}) };
+    return { state: "blocked", blockReason, substatus: null, ...(blockReason === "Usage limit" && usageWindowHead(apiErr) ? { usageWindow: usageWindowHead(apiErr) } : {}) };
   }
 
   // ── Step 6: Final state ──
@@ -1380,7 +1393,7 @@ export class StateDetector {
     this._applyDialog(snap);
     // Runtime-only: the error on screen is a subscription-window head (the
     // outbox's timed send arms only for that — server/outbox.js usageArmed).
-    if (this.session.state === "blocked" && snap.state === "blocked" && snap.usageWindow) this.session.usageWindow = true;
+    if (this.session.state === "blocked" && snap.state === "blocked" && snap.usageWindow) this.session.usageWindow = snap.usageWindow;
     else if (this.session.usageWindow) delete this.session.usageWindow;
   }
 

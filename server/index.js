@@ -421,10 +421,11 @@ function builtinClaude(s) {
   const l = getLaunchers().claude;
   return Boolean(l && l.kind === "claude" && l.argv.length === 1 && l.argv[0] === "claude");
 }
-// The screen shows a subscription-window usage limit (state-detector.js usageWindow).
-function usageScreen(lines) {
+// The screen shows the same subscription-window usage limit the block was read
+// with (state-detector.js usageWindow: "five_hour" or "any").
+function usageScreen(lines, kind) {
   const v = detectState(lines);
-  return v.state === "blocked" && v.blockReason === "Usage limit" && v.usageWindow === true;
+  return v.state === "blocked" && v.blockReason === "Usage limit" && Boolean(v.usageWindow) && v.usageWindow === kind;
 }
 const launchLocks = new Set(); // ids currently autostarting (TOCTOU guard)
 
@@ -1101,6 +1102,12 @@ app.get("/api/doctor", async (req, res) => {
       finding.message += " · waiting on a usage limit, and no quota receipt exists — queued messages are not sent at the reset (`hadron quota --install` installs the statusline sink)";
       if (finding.level !== "red") finding.level = "yellow";
     }
+    // …and with a receipt that gives no reset for this block (written before it
+    // began, or no used-up window of the kind the head names) nothing is sent either.
+    else if (usageLimitBlock(session) && session.usageArmed && !session.usageResetAt) {
+      finding.message += " · waiting on a usage limit, but claude's quota receipt gives no reset time for it (older than the block, or no used-up window) — queued messages are not sent at the reset";
+      if (finding.level !== "red") finding.level = "yellow";
+    }
     if (usageLimitBlock(session) && session.usageHold) {
       const due = usageDueAt(session);
       if (due !== null && Date.now() - due > USAGE_HOLD_WARN_MS) {
@@ -1522,7 +1529,7 @@ function piControlWire(id) {
   return { connected: true, models: info.models, model: info.model, thinking: info.thinking, levels: PI_THINKING_LEVELS };
 }
 function resolvedSession(s, { authenticated = false } = {}) {
-  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, usageResetAt, usageTry, usageArmed, usageHold, usageWindow, ...rest } = s;
+  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, usageResetAt, usageTry, usageArmed, usageHold, usageWindow, usageSince, ...rest } = s;
   const dr = authenticated ? draftOut(s) : null;
   if (recoveredFrom) rest.recoveredFrom = safeRecoveredFrom(recoveredFrom);
   const context = contextWire(s);
@@ -2656,7 +2663,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
     // dispatcher picked it before the lock wait; a block that changed meanwhile
     // (Login needed, Context full, an API error) puts it back, nothing typed.
     const wantedUsage = usage;
-    usage = usage && !cursor && usageReady(s);
+    usage = usage && !cursor && usageReady(s, Date.now(), entry.id);
     if (wantedUsage && !usage) {
       entry.state = "queued";
       try { await saveAgentLocked(s); } catch (e) { entry.saveError = e; }
@@ -2685,7 +2692,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
       if (usage) usageHold = !lines ? "the pane could not be captured"
         : behind ? "an earlier message is still queued"
         : parseDialog(lines) ? "a dialog is on screen"
-        : !usageScreen(lines) ? "the pane no longer shows the usage limit"
+        : !usageScreen(lines, s.usageWindow) ? "the pane no longer shows the usage limit"
         : !(await atClaudePrompt(tmuxName)) ? "claude's empty prompt is not on screen (a draft in its box, an editor, or the prompt off screen)"
         : await turnOnScreen(tmuxName, lines) ? "a turn or a retry is running"
         : null;
@@ -2716,10 +2723,16 @@ async function deliverOutboxEntry(s, entry, { auto = false, usage = false } = {}
     // the wait by this.
     entry.handedWhile = s.state === "working" ? "working" : "prompt";
     // An attempt made (server/outbox.js: at most USAGE_ATTEMPTS per reset).
-    if (usage) markUsageTry(s);
+    if (usage) markUsageTry(s, entry.id, true);
   } catch (e) {
-    if (usage && e.pasted) markUsageTry(s);
-    if (e.pasted) { entry.state = "uncertain"; entry.error = e.enterHeld ? e.message : "the text was pasted but Enter may not have landed — the terminal (Primary) shows whether it went"; }
+    // A timed send counts as an attempt whether or not the paste went in. One
+    // that failed before anything was pasted stays queued: the same entry is
+    // tried once more (server/outbox.js), never the next one.
+    if (usage) markUsageTry(s, entry.id, Boolean(e.pasted));
+    if (usage && !e.pasted) {
+      entry.state = "queued";
+      console.error(`[outbox] ${s.id}: the send after the usage-limit reset failed before the paste (${e.message}) — kept queued`);
+    } else if (e.pasted) { entry.state = "uncertain"; entry.error = e.enterHeld ? e.message : "the text was pasted but Enter may not have landed — the terminal (Primary) shows whether it went"; }
     else { entry.state = "failed"; entry.error = e.shell ? `agent is not running — its pane is at a ${e.shell} prompt` : e.message; }
   }
   try { await saveAgentLocked(s); } catch (e) { console.error(`[outbox] ${s.id}: could not save: ${e.message}`); }
@@ -2763,7 +2776,7 @@ function startOutboxDispatcher() {
       const verdictSeen = monitors.get(s.id)?.verdictSeen;
       // The usage limit has reset (per the receipt): the head ordinary entry
       // goes out as if claude were at an idle prompt — once per reset.
-      const usage = Boolean(next && !next.idleOnly && verdictSeen && usageReady(s));
+      const usage = Boolean(next && !next.idleOnly && verdictSeen && usageReady(s, Date.now(), next.id));
       if (!next || !(usage || outboxEntryReady(s, verdictSeen, next))) continue;
       if ((next.idleOnly || usage) && outboxRecentlyHanded(s.outbox)) continue;
       if (s.outboxCaptureRetryAt && Date.now() < s.outboxCaptureRetryAt) continue; // capture failing: backed off

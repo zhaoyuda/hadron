@@ -1495,7 +1495,7 @@ function chatComposer(el, m, sessionId, { list }) {
   let obSig = "";
   // Blocked on claude's usage limit: the server sends the head of the queue
   // once the reset it read from claude's statusline receipt has passed
-  // (usageLimit: resetsAt, sendAt, retry, gaveUp, holdReason); the rows behind
+  // (usageLimit: resetsAt, sendAt, retry, gaveUp + stopReason, holdReason); the rows behind
   // it follow it as usual.
   const usageLabel = (row) => {
     const u = sess()?.usageLimit;
@@ -1504,7 +1504,7 @@ function chatComposer(el, m, sessionId, { list }) {
       .find((r) => r.state === "queued" && !r.stale && !r.idleOnly);
     if (head && head.id !== row.id) return "Follows the first queued message";
     if (u.holdReason) return `Limit reset · waiting for claude's prompt — ${u.holdReason}`;
-    if (u.gaveUp) return "Still on the usage limit after two tries — send it yourself";
+    if (u.gaveUp) return `Not sent after the limit reset — ${u.stopReason || "no attempt left"}; send it yourself`;
     const t = u.retry ? (u.sendAt ? new Date(u.sendAt) : null) : (u.resetsAt ? new Date(u.resetsAt) : null);
     if (!t || !Number.isFinite(t.getTime())) return "Waiting for the usage limit — reset time unknown";
     return u.retry ? `Still on the limit · trying once more at ${chatWhen(t)}` : `Send when the limit resets · ${chatWhen(t)}`;

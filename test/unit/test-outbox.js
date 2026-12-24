@@ -66,6 +66,8 @@ for (const [to, from] of [["model.txt", "blocked-model-issue.txt"], ["ratelim.tx
   writeFileSync(join(T, "window.txt"), gp.replace("the request was rate limited", "usage limit reached"));
   writeFileSync(join(T, "windowdraft.txt"), gp.replace("the request was rate limited", "usage limit reached").replace(/^❯[ \u00a0]$/m, "❯ half-typed thought"));
   writeFileSync(join(T, "login.txt"), gp.replace(/^.*Goal paused.*$/m, "● Please run /login · API Error: 401"));
+  // claude's "You've hit your session limit · resets …" screen (test-state-eval fixture).
+  writeFileSync(join(T, "session.txt"), readFileSync(new URL("./fixtures/state-detector/blocked-session-limit.txt", import.meta.url), "utf-8").split("\n").filter((l) => l.trim()).slice(-14).join("\n") + "\n");
 }
 // claude's Bash permission dialog (the blocked-dialog-bash-v2 shape) — what the
 // fixture paints on a DIALOG line, pinned at the bottom like claude does.
@@ -111,15 +113,15 @@ while IFS= read -r line; do
   if [ "$line" = WINDOW ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/window.txt"; continue; fi
   if [ "$line" = WINDOWDRAFT ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/windowdraft.txt"; continue; fi
   if [ "$line" = LOGIN ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/login.txt"; continue; fi
-  # LIMITED: every turn typed lands back on the usage limit (the window screen
-  # is drawn again instead of the prompt) until UNLIMITED.
-  if [ "$line" = LIMITED ]; then LIMITED=1; printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/window.txt"; continue; fi
+  # LIMITED: every turn typed lands back on the session limit (that screen is
+  # drawn again instead of the prompt) until UNLIMITED.
+  if [ "$line" = LIMITED ]; then LIMITED=1; printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/session.txt"; continue; fi
   if [ "$line" = UNLIMITED ]; then LIMITED=; printf '\\e[2J\\e[H\\n❯ \\n'; continue; fi
   if [ "$line" = USAGERETRY ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/usageretry.txt"; continue; fi
   if [ "$line" = NOPROMPT ]; then printf '\\e[2J\\e[Hplain output, no prompt\\n'; continue; fi
   if [ "$line" = STALE ]; then printf '\\e[2J\\e[H\\n✻ Thinking… (3s · 12 tokens)\\n\\n❯ \\n'; continue; fi
   printf '%s\\n' "$line" >> "$LOG"
-  if [ -n "$LIMITED" ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/window.txt"; else printf '\\n❯ \\n'; fi
+  if [ -n "$LIMITED" ]; then printf '\\e[2J\\e[H'; yes '' | head -n 40; cat "$(dirname "$DLG")/session.txt"; else printf '\\n❯ \\n'; fi
 done
 `);
 chmodSync(FIXTURE, 0o755);
@@ -222,77 +224,105 @@ const rid = () => `t-${Date.now().toString(36)}-${++seq}`;
 // claude's statusline receipt (server/quota.js) in the server's config dir
 // (HOME/.claude — the server's CLAUDE_CONFIG_DIR default under the test HOME).
 const RECEIPT = join(HOME, ".claude", "hadron-quota.json");
-function writeReceipt(fiveHour) {
+// at_limit as the sink writes it: claude's own percentage ≥ 100.
+const rlWindow = (w) => (w && w.used_percentage >= 100 ? { ...w, at_limit: true } : w);
+function writeReceipt(fiveHour, sevenDay) {
   mkdirSync(dirname(RECEIPT), { recursive: true });
-  writeFileSync(RECEIPT, JSON.stringify({ at: new Date().toISOString(), rate_limits: { five_hour: fiveHour } }));
+  writeFileSync(RECEIPT, JSON.stringify({ at: new Date().toISOString(), rate_limits: { five_hour: rlWindow(fiveHour), ...(sevenDay ? { seven_day: rlWindow(sevenDay) } : {}) } }));
 }
 
 function pureUsage() {
   console.log("\n0. usage-limit reset (pure): quotaResetAt / trackUsageLimit / usageReady");
   const now = 1_800_000_000_000;
-  const q = (...w) => ({ windows: w });
+  const at = new Date(now).toISOString();
+  const q = (...w) => ({ at, windows: w });
+  const full = (key, resetsAt) => ({ key, usedPct: 100, atLimit: true, resetsAt });
   ok(quotaResetAt(null, now) === null && quotaResetAt(q(), now) === null, "no receipt / no windows → unknown");
-  ok(quotaResetAt(q({ usedPct: 80, resetsAt: now / 1000 + 600 }), now) === null, "a window under 100 % says nothing about the block");
-  ok(quotaResetAt(q({ usedPct: 100, resetsAt: now / 1000 - 5 }), now) === null, "a reset already passed is no reset to wait for");
-  ok(quotaResetAt(q({ usedPct: 100, resetsAt: now / 1000 + 600 }, { usedPct: 100, resetsAt: now / 1000 + 9000 }, { usedPct: 40, resetsAt: now / 1000 + 99999 }), now) === now + 9000 * 1000,
-    "two windows used up → the LATER reset (both must have reset)");
-  const s = { state: "blocked", blockReason: "Usage limit" };
+  ok(quotaResetAt(q({ key: "five_hour", usedPct: 80, resetsAt: now / 1000 + 600 }), now) === null, "a window under 100 % says nothing about the block");
+  ok(quotaResetAt(q({ key: "five_hour", usedPct: 100, resetsAt: now / 1000 + 600 }), now) === null, "a window the widget rounds to 100 % (claude's number 99.5) is not at the limit — atLimit decides");
+  ok(quotaResetAt(q(full("five_hour", now / 1000 - 5)), now) === null, "a reset already passed is no reset to wait for");
+  const both = q(full("five_hour", now / 1000 + 600), full("seven_day", now / 1000 + 9000));
+  ok(quotaResetAt(both, now) === now + 9000 * 1000, "a head naming no window (goal paused), two windows used up → the LATER reset");
+  ok(quotaResetAt(both, now, { window: "five_hour" }) === now + 600 * 1000, "a session / 5-hour head → the five_hour window's reset, not the weekly one");
+  ok(quotaResetAt(q(full("seven_day", now / 1000 + 9000)), now, { window: "five_hour" }) === null, "…and only five_hour: a used-up weekly window alone is no reset for a session head");
+  ok(quotaResetAt(both, now, { since: now + 5 * 60000 }) === null && quotaResetAt(both, now, { since: now + 30000 }) === now + 9000 * 1000 && quotaResetAt({ windows: both.windows }, now, { since: now }) === null,
+    "a receipt written before the block began (beyond the 60-s slack), or without `at`, gives no reset");
+  const s = { state: "blocked", blockReason: "Usage limit", usageWindow: "five_hour" };
   ok(usageLimitBlock(s) && !usageLimitBlock({ ...s, backend: "cursor" }) && !usageLimitBlock({ ...s, dialog: { key: "x" } }) && !usageLimitBlock({ ...s, blockReason: "Model unavailable" }),
     "usageLimitBlock: claude only, no dialog, Usage limit only");
-  const window = q({ usedPct: 100, resetsAt: now / 1000 + 60 });
+  const window = q(full("five_hour", now / 1000 + 60));
   // armed = the window head on screen + the builtin claude launcher (index.js decides)
   trackUsageLimit(s, window, now, { armed: false });
-  ok(!s.usageResetAt && !usageReady(s, now + 3600000) && usageWire(s).resetsAt === null, "not armed (credits, a wrapper launcher …) → the receipt is not applied, reset unknown");
+  ok(!s.usageResetAt && !usageReady(s, now + 3600000) && usageWire(s).resetsAt === null && s.usageSince === now, "not armed (credits, a model's limit, a wrapper launcher …) → the receipt is not applied, reset unknown; the block's start is noted");
   trackUsageLimit(s, null, now, { armed: true });
   ok(!s.usageResetAt && !usageReady(s, now) && usageWire(s).resetsAt === null, "armed, no receipt at 100 % → unknown reset, not ready");
-  trackUsageLimit(s, window, now, { armed: true });
+  trackUsageLimit(s, q(full("five_hour", now / 1000 + 60), full("seven_day", now / 1000 + 9000)), now, { armed: true });
   const first = now + 60000 + USAGE_GRACE_MS;
-  ok(USAGE_GRACE_MS === 90000 && s.usageResetAt === now + 60000 && usageDueAt(s) === first, "known reset → due at reset + 90 s grace");
-  ok(!usageReady(s, now + 60000) && !usageReady(s, first - 1) && usageReady(s, first), "…not ready at the reset itself, ready after the grace");
+  ok(USAGE_GRACE_MS === 90000 && s.usageResetAt === now + 60000 && usageDueAt(s, "e1") === first, "known reset (the session head's own window) → due at reset + 90 s grace");
+  ok(!usageReady(s, now + 60000, "e1") && !usageReady(s, first - 1, "e1") && usageReady(s, first, "e1"), "…not ready at the reset itself, ready after the grace");
   ok(usageWire(s, now).resetsAt === new Date(now + 60000).toISOString() && usageWire(s, now).sendAt === new Date(first).toISOString() && !usageWire(s, now).retry, "…the wire carries the reset and the send time as ISO");
-  markUsageTry(s, first + 5);
+  // An attempt that failed before the paste: counted, the SAME entry once more.
+  markUsageTry(s, "e1", false, first + 5);
   const second = first + 5 + USAGE_RETRY_MS;
-  ok(USAGE_RETRY_MS === 900000 && usageDueAt(s) === second && !usageReady(s, second - 1) && usageReady(s, second), "back on the limit, no later reset → ONE more attempt 15 min after the first");
+  ok(USAGE_RETRY_MS === 900000 && usageDueAt(s, "e1") === second && !usageReady(s, second - 1, "e1") && usageReady(s, second, "e1"), "an attempt that failed before the paste → ONE more attempt 15 min later, for the same entry");
+  ok(usageDueAt(s, "e2") === null && !usageReady(s, second, "e2"), "…never for the next entry (the first one gone from the head of the queue)");
+  s.outbox = [{ id: "e1", state: "queued" }];
   ok(usageWire(s, first + 10).retry === true && usageWire(s, first + 10).sendAt === new Date(second).toISOString(), "…the wire says it is the retry");
-  trackUsageLimit(s, q({ usedPct: 100, resetsAt: (now + 60000) / 1000 }), first + 10, { armed: true });
-  ok(usageDueAt(s) === second, "the same reset read again changes nothing");
-  markUsageTry(s, second);
-  ok(usageDueAt(s) === null && !usageReady(s, second + 99 * 3600000) && usageWire(s).gaveUp === true && usageWire(s).sendAt === null, "two attempts → no third, ever, for this reset (gaveUp on the wire)");
-  trackUsageLimit(s, q({ usedPct: 100, resetsAt: (second + 600000) / 1000 }), second + 1000, { armed: true });
-  ok(usageDueAt(s) === second + 600000 + USAGE_GRACE_MS && !usageWire(s, second + 1000).retry, "a LATER reset → attempts start again (reset + grace)");
+  trackUsageLimit(s, q(full("five_hour", (now + 60000) / 1000)), first + 10, { armed: true });
+  ok(usageDueAt(s, "e1") === second, "the same reset read again changes nothing");
+  markUsageTry(s, "e1", false, second);
+  ok(usageDueAt(s, "e1") === null && !usageReady(s, second + 99 * 3600000, "e1") && usageWire(s).gaveUp === true && usageWire(s).sendAt === null && /both attempts failed/.test(usageWire(s).stopReason),
+    "two attempts → no third, ever, for this reset (gaveUp + stopReason on the wire)");
+  // A paste that landed and claude back on the same limit: nothing more, not the next entry either.
+  trackUsageLimit(s, q(full("five_hour", (second + 600000) / 1000)), second + 1000, { armed: true });
+  const third = second + 600000 + USAGE_GRACE_MS;
+  ok(usageDueAt(s, "e1") === third && !usageWire(s, second + 1000).retry, "a LATER reset → attempts start again (reset + grace)");
+  markUsageTry(s, "e1", true, third);
+  s.outbox = [{ id: "e2", state: "queued" }];
+  ok(usageDueAt(s, "e2") === null && usageDueAt(s, "e1") === null && usageWire(s).gaveUp === true && /met the limit again/.test(usageWire(s).stopReason),
+    "the first attempt's paste landed and claude is back on the limit → no retry, the NEXT entry is not sent (gaveUp, the reason on the wire)");
+  trackUsageLimit(s, q(full("five_hour", (third + 600000) / 1000)), third + 1000, { armed: true });
+  const fourth = third + 600000 + USAGE_GRACE_MS;
+  ok(usageDueAt(s, "e2") === fourth, "…a later reset after that → the next entry goes then");
   s.usageHold = { reason: "a dialog is on screen", since: 0 };
-  ok(!usageWire(s, second + 600000 + USAGE_GRACE_MS + 1000).holdReason, "a hold just after the due time is not said yet");
-  ok(usageWire(s, second + 600000 + USAGE_GRACE_MS + 5 * 60000 + 1).holdReason === "a dialog is on screen", "…held more than 5 min past due → holdReason on the wire");
+  ok(!usageWire(s, fourth + 1000).holdReason, "a hold just after the due time is not said yet");
+  ok(usageWire(s, fourth + 5 * 60000 + 1).holdReason === "a dialog is on screen", "…held more than 5 min past due → holdReason on the wire");
   const w = { ...s, state: "working" }; trackUsageLimit(w, null, now, { armed: false });
   ok(w.usageResetAt === s.usageResetAt && w.usageArmed && w.usageHold, "a turn in flight (the attempt's own) keeps what is known");
   const known = s.usageResetAt;
   trackUsageLimit(s, window, now, { armed: false });
   ok(usageWire(s).resetsAt === null && usageDueAt(s) === null && !usageReady(s, known + 99 * 3600000) && !s.usageHold, "the block's head changes to one the receipt does not describe → unknown on the wire, never sent");
   trackUsageLimit(s, null, now, { armed: true });
-  ok(s.usageResetAt === known && usageDueAt(s) === known + USAGE_GRACE_MS, "…the window head back in the same block (the receipt has dropped the passed window) → the reset learned before still counts");
+  ok(s.usageResetAt === known && usageDueAt(s, "e2") === known + USAGE_GRACE_MS, "…the window head back in the same block (the receipt has dropped the passed window) → the reset learned before still counts");
   s.state = "idle"; s.usageResetAt = 1; s.usageTry = { for: 1, n: 1, at: 1 }; trackUsageLimit(s, null, now);
-  ok(s.usageResetAt === undefined && s.usageTry === undefined && usageWire(s) === undefined, "a turn that ends normally → everything forgotten, nothing on the wire");
+  ok(s.usageResetAt === undefined && s.usageTry === undefined && s.usageSince === undefined && usageWire(s) === undefined, "a turn that ends normally → everything forgotten, nothing on the wire");
 
-  console.log("\n0b. which usage-limit heads arm the timed send (state-detector usageWindowHead)");
-  for (const [line, armed] of [
-    ["∴ Goal paused · usage limit reached · send a message to retry", true],
-    ["● Session limit reached · resets 5pm", true],
-    ["● Weekly limit reached", true],
-    ["● Opus limit reached", true],
-    ["● You're out of usage credits. Switch to another model to continue.", false],
-    ["● Credit balance too low · Add funds: https://console.anthropic.com/settings/billing", false],
-    ["● You've hit your team's shared budget. Ask your admin to raise it.", false],
-    ["● You've hit your monthly spend limit.", false],
-    ["● Your organization is out of usage credits.", false],
-    ["● API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}", false],
-    ["∷ Goal paused · the request was rate limited · send a message to retry", false],
-    ["✻ Session limit reached · Retrying in 3s (5pm) · attempt 3/10", false],
-    ["● Usage credit limit reached", false],
-  ]) ok(usageWindowHead(line) === armed, `${armed ? "arms   " : "no arm "} ${line.slice(0, 70)}`);
+  console.log("\n0b. which full screens arm the timed send (detectState → usageWindow)");
   const usageFix = (name) => readFileSync(new URL(`./fixtures/state-detector/${name}.txt`, import.meta.url), "utf-8").split("\n");
-  ok(!detectState(usageFix("blocked-out-of-credits")).usageWindow && detectState(usageFix("blocked-out-of-credits")).blockReason === "Usage limit", "fixture out-of-credits: Usage limit, not armed");
-  const gp = detectState(usageFix("blocked-goal-paused-rate-limited"));
-  ok(gp.blockReason === "Usage limit" && !gp.usageWindow, "fixture goal-paused-rate-limited: Usage limit, not armed");
+  // Arm: the subscription-window heads claude does not retry itself.
+  for (const [name, kind] of [
+    ["blocked-session-limit", "five_hour"],            // "You've hit your session limit · resets …"
+    ["blocked-5hour-limit", "five_hour"],              // "You've hit your 5-hour limit · resets …"
+    ["blocked-goal-paused-usage-limit", "any"],        // "Goal paused · usage limit reached · …"
+  ]) {
+    const v = detectState(usageFix(name));
+    ok(v.state === "blocked" && v.blockReason === "Usage limit" && v.usageWindow === kind, `arms    ${name} → usageWindow ${kind} (${v.state} ${v.blockReason} ${v.usageWindow})`);
+    ok(usageWindowHead(usageFix(name).find((l) => /hit your|Goal paused/.test(l))) === kind, `…usageWindowHead on its line → ${kind}`);
+  }
+  // Block, never arm: a model's own limit, credits, spend caps, budgets, rate limits, retry banners.
+  for (const name of ["blocked-fable-limit", "blocked-usage-limit-bare", "blocked-out-of-credits", "blocked-org-out-of-credits", "blocked-org-credit-cap",
+    "blocked-shared-budget", "blocked-goal-paused-rate-limited", "blocked-goal-paused-wrapped-45", "blocked-retry-banner-dot-in-message", "blocked-retry-banner-truncated-head"]) {
+    const v = detectState(usageFix(name));
+    ok(v.state === "blocked" && v.blockReason === "Usage limit" && !v.usageWindow, `no arm  ${name} (blocked Usage limit, usageWindow ${v.usageWindow})`);
+  }
+  // A reply quoting the line, and the line above a later prompt: not blocked at all.
+  for (const name of ["idle-session-limit-quoted", "idle-session-limit-answered"]) {
+    const v = detectState(usageFix(name));
+    ok(v.state !== "blocked" && !v.usageWindow, `no block ${name} (${v.state})`);
+  }
+  // Heads with no evidence of claude printing them never arm (and model limits never do).
+  for (const line of ["● Session limit reached · resets 5pm", "● Weekly limit reached · resets Fri 5pm", "● Opus limit reached", "● You've hit your Opus limit · resets 1am (UTC). /model to switch models.", "✻ Session limit reached · Retrying in 3s (5pm) · attempt 3/10"])
+    ok(usageWindowHead(line) === null, `no arm  ${line.slice(0, 70)}`);
 }
 
 async function main() {
@@ -612,27 +642,35 @@ async function main() {
   g_doc = (await api("GET", "/api/doctor")).json?.agents?.find((x) => x.id === g_uid);
   ok(g_doc && /still held — .*draft/.test(g_doc.finding?.message) && g_doc.finding?.level !== "green", "…doctor has the held-after-reset note");
   ok(/usage limit has reset but the queued message is still held/.test(serverLog), "…and server.log the warnOnce");
-  // The window screen again, and every turn lands back on the limit (LIMITED):
-  // the first attempt, ONE retry RETRY_MS later carrying the next entry, then none.
+  // claude's session-limit screen ("You've hit your session limit · resets …"), and
+  // every turn lands back on it (LIMITED): the first attempt's paste lands, claude is
+  // back on the same limit → no retry, and the NEXT entry is not sent either.
   tmuxS(["send-keys", "-t", paneOf(g_uid), "LIMITED", "Enter"]);
-  ok(await until(() => typed().includes("u-first"), 10000), "the screen clear → the head entry is delivered");
-  const g_t1 = Date.now();
+  ok(await until(() => typed().includes("u-first"), 10000), "the session-limit screen, the reset passed → the head entry is delivered");
   await sleep(1500);
   ok(typed().filter((l) => l === "u-first").length === 1 && !typed().includes("u-second"), "…exactly once, the next entry waits (claude is back on the limit)");
-  ok(await until(async () => (await listed(g_uid))?.usageLimit?.retry === true, 3000), "…the wire says the next send is the retry");
-  ok(await until(() => typed().includes("u-second"), 10000) && Date.now() - g_t1 >= 3000, `one more attempt ~RETRY_MS later carries the next entry (${Date.now() - g_t1} ms)`);
+  ok(await until(async () => (await listed(g_uid))?.usageLimit?.gaveUp === true, 3000), "…the wire says Hadron gave up on this reset");
+  ok(/met the limit again/.test((await listed(g_uid)).usageLimit?.stopReason || ""), `…and why (${(await listed(g_uid)).usageLimit?.stopReason})`);
   const g_u3 = rid();
   a = await msg(g_uid, { text: "u-third", requestId: g_u3, when: "auto" });
-  await sleep(7000);
-  ok(a.status === 202 && !typed().includes("u-third"), `two attempts made, still on the limit → no third (${a.status})`);
-  ok((await listed(g_uid)).usageLimit?.gaveUp === true, "…the wire says Hadron gave up on this reset");
+  await sleep(6000);
+  ok(a.status === 202 && !typed().includes("u-second") && !typed().includes("u-third"), `past the retry interval: neither the next entry nor a later one is sent (${a.status})`);
+  // Only the five_hour window says when a session limit resets: a used-up weekly window is no reset for it.
+  writeReceipt({ used_percentage: 60, resets_at: Math.floor(Date.now() / 1000) + 3 }, { used_percentage: 100, resets_at: Math.floor(Date.now() / 1000) + 3 });
+  await sleep(6000);
+  ok(!typed().includes("u-second") && (await listed(g_uid)).usageLimit?.gaveUp === true, "a receipt whose only used-up window is the weekly one → nothing sent on the session-limit screen");
   const g_later = Math.floor(Date.now() / 1000) + 3;
   writeReceipt({ used_percentage: 100, resets_at: g_later });
-  ok(await until(() => typed().includes("u-third"), 10000), "a LATER reset → attempts start again, delivered");
+  ok(await until(() => typed().includes("u-second"), 10000), "a LATER five_hour reset → attempts start again: the head entry is delivered");
+  await sleep(1500);
+  ok(!typed().includes("u-third"), "…and only it — claude back on the limit, the next one waits");
   // claude still retrying on its own ("✻ … · Retrying in"): not the window head — never armed.
   tmuxS(["send-keys", "-t", paneOf(g_uid), "UNLIMITED", "Enter"]);
   await until(async () => ["idle", "done"].includes((await listed(g_uid))?.state), 8000);
   ok((await listed(g_uid)).usageLimit === undefined, "a turn that ends normally → the usage picture is gone");
+  ok(await until(() => typed().includes("u-third"), 10000), "…and the entry still queued goes out at the prompt as usual");
+  await until(async () => ["idle", "done"].includes((await listed(g_uid))?.state) && !(await outbox(g_uid)).some((e) => e.state === "queued"), 8000);
+  await sleep(3500); // past the settle window of that hand-off
   tmuxS(["send-keys", "-t", paneOf(g_uid), "USAGERETRY", "Enter"]);
   ok(await until(async () => (await listed(g_uid))?.blockReason === "Usage limit", 8000), "the retry-banner screen reads blocked · Usage limit");
   await sleep(3500);

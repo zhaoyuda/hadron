@@ -1,0 +1,12 @@
+❯ what did the error say earlier?
+
+● It said:
+
+  ● You've hit your session limit · resets 4:50pm (UTC)
+
+  so I waited for the reset and carried on.
+─────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5  |  ctx [██████░░░░] 61% (200k)  |  $1.8498  |  5h [██████████] 100% (0h12m)
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents

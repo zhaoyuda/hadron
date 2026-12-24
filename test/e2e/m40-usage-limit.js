@@ -6,13 +6,13 @@
  * The agent is M38's codex agent (a conversation to draw); the sessions poll is
  * rewritten in the page (page.route) to say what the server says for a claude
  * agent blocked on its usage limit: state blocked, blockReason "Usage limit",
- * usageLimit {resetsAt, sendAt, retry?, gaveUp?, holdReason?}, handoffTo, two
+ * usageLimit {resetsAt, sendAt, retry?, gaveUp? + stopReason, holdReason?}, handoffTo, two
  * queued outbox entries. What this proves:
  *   - the HEAD queued row reads "Send when the limit resets · HH:MM" (local time
  *     of resetsAt; "Fri HH:MM" when the reset is not today), "Send now" still
  *     offered; the row after it says it follows the first; retry → "Still on the
- *     limit · trying once more at …", gaveUp → "… after two tries — send it
- *     yourself", holdReason → "Limit reset · waiting for claude's prompt — <why>";
+ *     limit · trying once more at …", gaveUp → "Not sent after the limit reset —
+ *     <stopReason>; send it yourself", holdReason → "Limit reset · waiting for claude's prompt — <why>";
  *     resetsAt null → "Waiting for the usage limit — reset time unknown"
  *   - the live line offers one "Continue in …" button per handoffTo entry, a
  *     click POSTs /handoff {to}, every button is disabled while the request is
@@ -24,22 +24,22 @@
  * Run: node test/e2e/m40-usage-limit.js
  */
 import { chromium } from "playwright";
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from "fs";
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "fs";
 import { join, dirname } from "path";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
 import { bootWorkspace, reporter } from "./harness.js";
 
-const r = reporter("M39 Usage limit");
+const r = reporter("M40 Usage limit");
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FX = join(HERE, "..", "unit", "fixtures", "codex", "rollout-chat.jsonl");
 const SID = "00000000-0000-7000-8000-00000000c0de";
-const CODEX = mkdtempSync(join(tmpdir(), "hadron-m39-codex-"));
+const CODEX = mkdtempSync(join(tmpdir(), "hadron-m40-codex-"));
 process.env.CODEX_HOME = CODEX;
 const now = () => new Date().toISOString();
 
 const env = await bootWorkspace({
-  name: "m39",
+  name: "m40",
   landing: "chat",
   seed(ws) {
     const day = join(CODEX, "sessions", "2026", "12", "06");
@@ -123,8 +123,8 @@ try {
   usage = { resetsAt: resetsAt.toISOString(), sendAt: new Date(+resetsAt + 15 * 60000).toISOString(), retry: true };
   r.ok(await until(async () => (await row.textContent()).includes(`Still on the limit · trying once more at ${when(new Date(+resetsAt + 15 * 60000))}`)),
     `retry → the row says the one more attempt (${await row.textContent()})`);
-  usage = { resetsAt: resetsAt.toISOString(), sendAt: null, gaveUp: true };
-  r.ok(await until(async () => (await row.textContent()).includes("Still on the usage limit after two tries — send it yourself")), `gaveUp → the row says so (${await row.textContent()})`);
+  usage = { resetsAt: resetsAt.toISOString(), sendAt: null, gaveUp: true, stopReason: "the message sent after the reset met the limit again — nothing more is sent for this reset" };
+  r.ok(await until(async () => (await row.textContent()).includes("Not sent after the limit reset — the message sent after the reset met the limit again — nothing more is sent for this reset; send it yourself")), `gaveUp → the row says so, with the server's reason (${await row.textContent()})`);
   usage = { resetsAt: resetsAt.toISOString(), sendAt: usage.sendAt, holdReason: "a dialog is on screen" };
   r.ok(await until(async () => (await row.textContent()).includes("Limit reset · waiting for claude's prompt — a dialog is on screen")), `holdReason → the row says why it waits (${await row.textContent()})`);
 
@@ -140,5 +140,6 @@ try {
 } finally {
   try { await browser?.close(); } catch {}
   await env.stop();
+  rmSync(CODEX, { recursive: true, force: true });
 }
 if (!r.finish()) process.exitCode = 1;

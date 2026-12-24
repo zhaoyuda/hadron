@@ -73,6 +73,11 @@ try {
   ok(Q.pickClaudeRateLimits({ rate_limits: { five_hour: { used_percentage: "lots" } } }) === null && Q.pickClaudeRateLimits(null) === null && Q.pickClaudeRateLimits("x") === null, "malformed payloads → null");
   ok(Q.pickClaudeRateLimits({ rate_limits: { five_hour: { used_percentage: 140, resets_at: String(nowS) } } }).five_hour.used_percentage === 100 && Q.epochSeconds((nowS + 5) * 1000) === nowS + 5 && Q.epochSeconds("2026-01-01T00:00:00Z") === 1767225600, "percent clamped to 0..100; resets_at accepts epoch s, epoch ms, ISO");
 
+  {
+    const p995 = Q.pickClaudeRateLimits({ rate_limits: { five_hour: { used_percentage: 99.5, resets_at: nowS + 60 }, seven_day: { used_percentage: 100, resets_at: nowS + 600 } } });
+    ok(p995.five_hour.used_percentage === 100 && p995.five_hour.at_limit === undefined && p995.seven_day.at_limit === true,
+      `99.5 % shows as 100 but is not at the limit; claude's own 100 is (at_limit) (${JSON.stringify(p995)})`);
+  }
   console.log("\n[writeReceipt / readClaudeQuota]");
   const receipt = join(CFG, "hadron-quota.json");
   const rl1 = { five_hour: { used_percentage: 28, resets_at: nowS + 7200 }, seven_day: { used_percentage: 4, resets_at: nowS + 86400 } };
@@ -88,6 +93,11 @@ try {
   Q.writeReceipt(rl1);
   let rc = Q.readClaudeQuota();
   ok(rc && rc.source === "statusline" && rc.windows.length === 2 && rc.windows[0].label === "5h" && rc.windows[0].usedPct === 28 && rc.windows[1].label === "7d" && rc.windows[1].resetsAt === nowS + 86400 && Number.isFinite(Date.parse(rc.at)), `reader: two windows with labels, pct, resets_at, at (${JSON.stringify(rc)})`);
+  ok(rc.windows.every((w) => !("atLimit" in w)), "…no atLimit under 100 %");
+  writeFileSync(receipt, JSON.stringify({ at: new Date().toISOString(), rate_limits: { five_hour: { used_percentage: 100, resets_at: nowS + 7200 }, seven_day: { used_percentage: 100, resets_at: nowS + 86400, at_limit: true } } }));
+  rc = Q.readClaudeQuota();
+  ok(rc.windows[0].usedPct === 100 && !("atLimit" in rc.windows[0]) && rc.windows[1].atLimit === true, "reader: atLimit only where the receipt says at_limit (a rounded 100 alone is not)");
+  Q.writeReceipt(rl1);
   rc = Q.readClaudeQuota({ now: (nowS + 7300) * 1000 });
   ok(rc && rc.windows.length === 1 && rc.windows[0].label === "7d", "a window whose resets_at has passed is dropped (5h gone, 7d stays)");
   ok(Q.readClaudeQuota({ now: (nowS + 90000) * 1000 }) === null, "all windows expired → null (unknown, not 'still 28%')");
