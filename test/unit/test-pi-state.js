@@ -207,7 +207,12 @@ console.log("\n── event claims (verifyHookClaim, includeSelf) ──");
   const chatFx = join(here, "fixtures", "pi", "session-chat.jsonl");
   const conv = createConversation({ dialect: "pi" });
   ok(readConversation(chatFx, conv) === true && conv.complete, "the fixture reads whole");
-  const it = conv.items;
+  // A reply that stopped on its own ("stop") ends Pi's run: a turn item after
+  // it (no duration; it carries the turn's file list). The rest of the checks
+  // read the items without them.
+  ok(conv.items.map((x) => x.kind).join(",") === "user,assistant,turn,user,assistant,assistant,turn,user,assistant,turn,user,assistant,assistant,command,output,meta,compact,summary,assistant,command,output,user"
+    && conv.items.filter((x) => x.kind === "turn").every((x) => x.durationMs === null && !x.files), "a turn item after each reply stopped \"stop\" (none after toolUse / error / aborted); no file written in the fixture's turns");
+  const it = conv.items.filter((x) => x.kind !== "turn");
   const kinds = it.map((x) => x.kind).join(",");
   ok(kinds === "user,assistant,user,assistant,assistant,user,assistant,user,assistant,assistant,command,output,meta,compact,summary,assistant,command,output,user", `items in file order: ${kinds}`);
   ok(it[0].text === "Reply with the single word PONG." && it[1].blocks[0].text === "PONG", "a prompt and its reply (text blocks)");
@@ -250,7 +255,7 @@ console.log("\n── event claims (verifyHookClaim, includeSelf) ──");
     ok(t.model === conv.model && t.effort === conv.effort && t.title === conv.title, `… and the same model / effort / title (${t.model}, ${t.effort}, ${t.title})`);
   }
   const w = conversationWire(conv, { conversationId: "x" });
-  ok(w.items.length === it.length && w.model === "claude-sonnet-4-5", "the wire carries the items and the model");
+  ok(w.items.length === conv.items.length && w.model === "claude-sonnet-4-5", "the wire carries the items and the model");
   const claudeConv = createConversation();
   readConversation(chatFx, claudeConv);
   ok(claudeConv.items.length === 0, "the same file read as claude draws nothing (the dialect decides)");

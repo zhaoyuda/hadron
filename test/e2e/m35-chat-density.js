@@ -19,6 +19,13 @@
  *   - Verbose: every card, Thinking, the agent message, the prompt and the long
  *     output open, no run row, a following reader still on the tail; a card shut by hand stays shut through the next
  *     poll
+ *   - the "files changed" card at a finished turn's end (CHAT_RULES.turnFiles, open
+ *     at every density): header "Files changed · 11", rows status + path relative
+ *     to the cwd + "+N −M", the failed Edit left out, 8 rows then "and 3 more"
+ *     that expands, a row click opens a file: tab, "⎇ Changes" shown (the
+ *     workspace is a git repo) opens the Changes view, the node is the same
+ *     element after later polls and after a density switch's re-render it is
+ *     drawn again
  *   - the density persists across a reload (ui state), and a ui state written
  *     before the levels (chatExpandAll: true) reads as Verbose
  *
@@ -27,6 +34,7 @@
 import { chromium } from "playwright";
 import { writeFileSync, mkdirSync, mkdtempSync, appendFileSync, rmSync } from "fs";
 import { join } from "path";
+import { execFileSync } from "child_process";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 import { bootWorkspace, reporter, screenshotDir } from "./harness.js";
@@ -53,6 +61,7 @@ const env = await bootWorkspace({
     mkdirSync(dir, { recursive: true });
     mkdirSync(join(ws, ".hadron", "agents"), { recursive: true });
     mkdirSync(join(ws, "src"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: ws }); // the Changes link needs a repo
     writeFileSync(join(ws, "src", "app.js"), "console.log('app')\n");
     writeFileSync(join(ws, ".hadron", "agents", "alpha.json"), JSON.stringify({
       id: "alpha", name: "Alpha", group: "Workers", cwd: ws,
@@ -194,6 +203,43 @@ try {
   r.ok(await until(async () => (await chat.locator(".ci-think").count()) === 0), "Compact: Thinking is gone");
   r.ok((await chat.locator(".ci-group").count()) === 4 && (await chat.locator(".ci-group.open").count()) === 0 && (await chat.locator(".ci-tool:visible").count()) === 0, "…the runs are summary rows again, the hand-opened ones closed (a density is a fresh start)");
   r.ok((await chat.locator(".ci-md", { hasText: "先跑测试" }).isVisible()), "…replies stay");
+  r.ok((await chat.locator(".ci-turn .ci-files").count()) === 0, "…no files card yet: no finished turn has changed a file");
+
+  // ── the files changed card ──
+  const app = join(ws, "src", "app.js");
+  let turn = user("改文件") +
+    asst("f1", { type: "tool_use", id: "f-edit", name: "Edit", input: { file_path: app, old_string: "console.log('app')", new_string: "console.info('app')\nexport {}" } }) + result("f-edit", `The file ${app} has been updated successfully.`) +
+    asst("f2", { type: "tool_use", id: "f-bad", name: "Edit", input: { file_path: join(ws, "src", "nope.js"), old_string: "a", new_string: "b" } }) + result("f-bad", "File does not exist.", true);
+  for (let i = 0; i < 10; i++) turn += asst(`f3-${i}`, { type: "tool_use", id: `f-w${i}`, name: "Write", input: { file_path: join(ws, "src", `n${i}.js`), content: "a\nb" } }) + result(`f-w${i}`, `File created successfully at: ${join(ws, "src", `n${i}.js`)}`);
+  turn += asst("f4", { type: "text", text: "改好了。" }, { stop_reason: "end_turn" }) + rec({ type: "system", subtype: "turn_duration", durationMs: 4000 });
+  appendFileSync(transcript, turn);
+  const card = chat.locator(".ci-turn .ci-files");
+  r.ok(await until(async () => (await card.count()) === 1), "Compact: a finished turn that changed files ends with a files card");
+  const hd = (await card.locator(".ci-files-hd").textContent()).trim();
+  r.ok(/^Files changed · 11/.test(hd), `…header "Files changed · 11" (${hd})`);
+  const rows = card.locator(".ci-files-row");
+  const rowText = async (k) => (await rows.nth(k).textContent()).replace(/\s+/g, " ").trim();
+  r.ok((await rows.count()) === 8 && (await card.locator(".ci-files-more").textContent()) === "and 3 more", `…8 rows, then "and 3 more" (${await rows.count()})`);
+  r.ok(/^edited\s*src\/app\.js\s*\+2 −1$/.test(await rowText(0)) && /^created\s*src\/n0\.js\s*\+2 −0$/.test(await rowText(1)), `…rows: status, path relative to the cwd, +N −M (${await rowText(0)} | ${await rowText(1)})`);
+  r.ok(!/nope\.js/.test(await card.textContent()), "…the failed Edit is not listed");
+  r.ok(await until(async () => card.locator(".ci-files-changes").isVisible()), "…\"⎇ Changes\" shown: the folder is a git repo");
+  await card.evaluate((el) => { el.dataset.mark = "kept"; });
+  await card.locator(".ci-files-more").click();
+  r.ok(await until(async () => (await chat.locator(".ci-turn .ci-files-row").count()) === 11 && !(await chat.locator(".ci-turn .ci-files-more").count())), "\"and 3 more\" shows the rest");
+  await chat.locator(".ci-turn .ci-files").evaluate((el) => { el.dataset.mark = "kept"; });
+  appendFileSync(transcript, user("下一步") + asst("f5", { type: "text", text: "好。" }));
+  r.ok(await until(async () => (await chat.locator(".ci-md", { hasText: "好。" }).count()) === 1), "…a later exchange lands");
+  await wait(2500);
+  r.ok((await chat.locator('.ci-turn .ci-files[data-mark="kept"]').count()) === 1 && (await chat.locator(".ci-turn .ci-files-row").count()) === 11, "…the card is the same node after later polls, still expanded");
+  r.ok(await chat.locator(".chat-jump").isHidden() || !/new/.test(await chat.locator(".chat-jump").textContent()), "…the pill is not raised by the card");
+  await chat.locator(".ci-turn .ci-files-path", { hasText: "src/app.js" }).click();
+  r.ok(await until(async () => (await page.locator(`.wh-tab.active[data-tab="file:${app}"]`).count()) === 1), "a row click opens the file in a file: tab");
+  await page.locator(".wh-tab", { hasText: "Chat" }).first().click();
+  await chat.locator(".ci-turn .ci-files-changes").waitFor({ state: "visible", timeout: 10000 });
+  await chat.locator(".ci-turn .ci-files-changes").click();
+  r.ok(await until(async () => (await page.locator('.wh-tab.active[data-tab="changes"]').count()) === 1), "\"⎇ Changes\" opens the Changes view");
+  await page.locator(".wh-tab", { hasText: "Chat" }).first().click();
+  await chat.locator(".ci-turn .ci-files").waitFor({ state: "visible", timeout: 10000 });
 
   // ── Verbose ──
   const sc = chat.locator(".chat-scroll");
@@ -208,6 +254,7 @@ try {
   r.ok(tail0[1] > 200 && tail0[0] < 48 && (await chat.locator(".chat-jump").isHidden()), `…a following reader is on the tail right after everything grew (${tail0[0]}px from the bottom)`);
   r.ok(await chat.locator(".ci-think").evaluate((d) => d.open), "…Thinking open");
   r.ok(await chat.locator(".ci-agentmsg").nth(1).locator("details").evaluate((d) => d.open), "…the long agent message open");
+  r.ok((await chat.locator(".ci-turn .ci-files").count()) === 1 && (await chat.locator(".ci-turn .ci-files-row").count()) === 8, "…the files card drawn again (the density reset the hand-expanded rows)");
   r.ok((await chat.locator(".ci-clamped").count()) === 0 && /第 30 行/.test(await chat.locator(".ci-user:not(.ci-agentmsg)").first().textContent()), "…the long prompt whole");
   r.ok(await chat.locator("details.ci-out").evaluate((d) => d.open), "…the long output open");
   await chat.locator('[data-tool="t-read"] .ci-tool-hd').click();

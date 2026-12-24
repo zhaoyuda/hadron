@@ -20,7 +20,8 @@
  *              grouped by message.id across records; stopReason/model/usage
  *   summary    the compaction summary claude writes as a user record
  *   compact    system/compact_boundary (trigger, preTokens)
- *   turn       system/turn_duration (durationMs) — "Working · Ns" ends here
+ *   turn       system/turn_duration (durationMs) — "Working · Ns" ends here;
+ *              `files` = what the turn changed (turnFiles below), absent when nothing
  *   system     other system records (away_summary, informational): text, level
  *   queue      queue-operation records (claude's own queue: op + text)
  *   notice     a <task-notification> claude fed itself (a background command or
@@ -41,6 +42,8 @@
  */
 import { openSync, readSync, closeSync, statSync } from "fs";
 import { createHash } from "crypto";
+import "../client/tool-lines.js"; // one line counter for the chat and the per-turn file list
+const toolLines = globalThis.hadronToolLines;
 
 export const CHUNK_BYTES = 4 * 1024 * 1024;   // bytes ingested per read call
 export const MAX_LINE = 32 * 1024 * 1024;     // a record longer than this is skipped
@@ -51,6 +54,7 @@ export const INPUT_TEXT_MAX = 20_000;         // chars per string in a tool inpu
 export const RESULT_TEXT_MAX = 20_000;        // chars per tool result
 export const SEEN_MAX = 5000;                 // record uuids remembered for dedupe
 export const PAGE_DEFAULT = 200, PAGE_MAX = 1000;
+export const TURN_FILES_MAX = 50;             // files listed per turn (`truncated` past it)
 // A cold read of a file longer than TAIL_BYTES starts TAIL_BYTES from its end
 // (the first whole record there): the chat opens on the latest exchange at
 // once instead of parsing hundreds of MB first (prod 2026-11-15: a 243 MB
@@ -373,6 +377,86 @@ function ingestAssistant(conv, rec) {
   if (fresh) { conv.byMsgId.set(msgId, item); push(conv, item); } else touch(conv, item);
 }
 
+// ── Files a turn changed ───────────────────────────────────────────────────
+// A turn runs from the previous turn end to its own `turn` item. A turn that
+// was cut short (claude's "[Request interrupted by user…" line, an assistant
+// message stopped "aborted" — Pi, codex — or "error" — Pi) writes no turn item
+// and ends there too, so its writes never land on the next turn's card. A
+// queued prompt mid-turn does not cut it. codex records a failed turn's error
+// before its turn item: that error is inside the turn.
+// Counted: file-writing tool calls with a result that is not an error —
+// Edit / MultiEdit / NotebookEdit / Write (claude), Edit / Write / Delete
+// (codex's FileChange), edit / write (Pi). Subagent (sidechain) writes are not
+// in the conversation, so not listed; `subagents` counts the Agent / Task calls
+// of the turn so the card can say so. When the walk reaches the first item held
+// and history before it is unread (tail-first), cut (headCut) or evicted, the
+// list is `partial`; backfillConversation recomputes those.
+const FILE_TOOLS = new Set(["Edit", "MultiEdit", "NotebookEdit", "Write", "Delete"]);
+const PI_FILE_TOOLS = new Set(["edit", "write"]);
+function turnBoundary(it) {
+  if (it.kind === "turn") return true;
+  if (it.kind === "assistant" && (it.stopReason === "aborted" || it.stopReason === "error")) return true;
+  return it.kind === "user" && typeof it.text === "string" && it.text.startsWith("[Request interrupted by user");
+}
+function fileOp(b, dialect) {
+  if (!b.result || b.result.isError) return null;
+  const pi = dialect === "pi" && PI_FILE_TOOLS.has(b.name);
+  if (!pi && !FILE_TOOLS.has(b.name)) return null;
+  const i = b.input || {};
+  const raw = pi ? i.path : typeof i.file_path === "string" ? i.file_path : i.notebook_path;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let path = raw.slice(0, 4096), status = null, from = null;
+  if (b.name === "Delete") status = "deleted";
+  else if (b.name === "Write" && dialect === "codex") status = "created";
+  else if (b.name === "Write" && dialect !== "pi") {
+    const t = b.result.text || "";
+    status = /^File created successfully/.test(t) ? "created" : /has been updated|updated successfully/i.test(t) ? "edited" : null;
+  } else if (b.name === "Edit" && typeof i.move_path === "string" && i.move_path) { status = "moved"; from = path; path = i.move_path.slice(0, 4096); }
+  else if (b.name !== "write") status = "edited";
+  const d = toolLines.toolLineDelta(b.name, i) || { add: 0, del: 0 };
+  return { path, status, from, add: d.add, del: d.del, approx: b.inputTruncated === true };
+}
+// The turn ending at items[idx]: { files } or null.
+export function turnFiles(conv, idx) {
+  let i = idx - 1;
+  while (i >= 0 && !turnBoundary(conv.items[i])) i--;
+  const partial = i < 0 && (conv.headEnd > 0 || conv.headCut || conv.evicted > 0);
+  const byPath = new Map();
+  let subagents = 0;
+  for (let k = i + 1; k < idx; k++) {
+    const it = conv.items[k];
+    if (it.kind !== "assistant") continue;
+    for (const b of it.blocks) {
+      if (b.type !== "tool_use") continue;
+      if (b.name === "Agent" || b.name === "Task") { subagents++; continue; }
+      const op = fileOp(b, conv.dialect);
+      if (!op) continue;
+      let e = byPath.get(op.path);
+      if (!e) { e = { path: op.path, ops: [], add: 0, del: 0, approx: false, from: null }; byPath.set(op.path, e); }
+      e.ops.push(op.status); e.add += op.add; e.del += op.del; e.approx ||= op.approx;
+      if (op.from && !e.from) e.from = op.from;
+    }
+  }
+  if (!byPath.size) return null;
+  const all = [...byPath.values()].map((e) => {
+    const last = e.ops[e.ops.length - 1];
+    const status = last === "deleted" ? "deleted" : e.ops.includes("created") ? "created" : e.ops.includes("moved") ? "moved" : e.ops.includes("edited") ? "edited" : null;
+    return { path: e.path, status, add: e.add, del: e.del, ...(status === "moved" && e.from ? { from: e.from } : {}), ...(e.approx ? { approx: true } : {}) };
+  });
+  const files = { list: all.slice(0, TURN_FILES_MAX), total: all.length };
+  if (all.length > TURN_FILES_MAX) files.truncated = true;
+  if (partial) files.partial = true;
+  if (subagents) files.subagents = subagents;
+  return files;
+}
+// Set (or drop) a turn item's `files`; true when it changed.
+function setTurnFiles(conv, turn, idx) {
+  const files = turnFiles(conv, idx);
+  const before = JSON.stringify(turn.files || null);
+  if (files) turn.files = files; else delete turn.files;
+  return JSON.stringify(files) !== before;
+}
+
 // Pure: one parsed record into the conversation.
 export function ingestRecord(conv, rec) {
   if (!rec || typeof rec !== "object" || rec.isSidechain) return;
@@ -419,7 +503,8 @@ export function ingestRecord(conv, rec) {
         // claude 2.1.3xx writes a local slash command (/rc, /model …) and what it
         // printed as system records — the same envelopes a user record carried.
       } else if (sub === "turn_duration") {
-        push(conv, { id, kind: "turn", at, durationMs: Number.isFinite(rec.durationMs) ? rec.durationMs : null });
+        const turn = push(conv, { id, kind: "turn", at, durationMs: Number.isFinite(rec.durationMs) ? rec.durationMs : null });
+        setTurnFiles(conv, turn, conv.items.length - 1);
       } else {
         push(conv, { id, kind: "system", at, subtype: sub.slice(0, 40) || null, level: str(rec.level).slice(0, 20) || null, ...clipText(str(rec.content), TEXT_MAX) });
       }
@@ -485,11 +570,15 @@ export function piRecords(conv, rec) {
       // Pi's own thinking level is the effort shown ("off" = none); a reply
       // that recorded none leaves the last one standing.
       piLevel(conv, m.thinkingLevel);
-      return [{
+      const out = [{
         ...base, type: "assistant", ...(failed ? { isApiErrorMessage: true } : {}),
         message: { id: id || undefined, model: conv.piSet.has("model") ? undefined : m.model, content, stop_reason: m.stopReason,
           usage: { input_tokens: u.input, cache_creation_input_tokens: u.cacheWrite, cache_read_input_tokens: u.cacheRead, output_tokens: u.output } },
       }];
+      // Pi records no turn end: a reply that stopped on its own ("stop", "length")
+      // ends the run — a turn item (no duration) carries the turn's file list.
+      if (m.stopReason === "stop" || m.stopReason === "length") out.push({ uuid: id ? `${id}:turn` : undefined, timestamp: rec.timestamp, type: "system", subtype: "turn_duration", durationMs: null });
+      return out;
     }
     case "toolResult":
       return [{ ...base, type: "user", message: { content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: m.content, is_error: m.isError === true }] } }];
@@ -563,7 +652,7 @@ export function codexRecords(conv, rec) {
     }
     case "turn_aborted": { // Esc mid-turn: the turn ends without a task_complete
       const turn = str(p.turn_id), key = turn ? `cx:abort:${turn}` : cxKey("abort", ts, str(p.reason));
-      return [{ uuid: key, timestamp: ts, type: "assistant", message: { id: key, content: [{ type: "text", text: "Aborted" }] } }];
+      return [{ uuid: key, timestamp: ts, type: "assistant", message: { id: key, content: [{ type: "text", text: "Aborted" }], stop_reason: "aborted" } }];
     }
     case "user_message": // 0.137-0.144 (they wrote no item_completed — the two never meet in one rollout)
       return typeof p.message === "string" && p.message ? [{ uuid: cxKey("u", ts, p.message), timestamp: ts, type: "user", plain: true, message: { content: p.message } }] : [];
@@ -862,6 +951,16 @@ export function backfillConversation(file, conv, { chunkBytes = CHUNK_BYTES, max
     conv.headEnd = headEnd;
     if (full) cutHead(conv);
     else if (!headEnd) finishHead(conv);
+    // Only the first turn of the picture can reach back past its first item.
+    // The first turn held before this chunk is computed again now that its
+    // start may be read (its rev moves when the list changed); the chunk's own
+    // first turn is computed again by the next chunk.
+    for (let k = add.length; k < conv.items.length; k++) {
+      const it = conv.items[k];
+      if (!turnBoundary(it)) continue;
+      if (it.kind === "turn" && setTurnFiles(conv, it, k)) touch(conv, it);
+      break;
+    }
     return add.length;
   } catch { return -1; }
 }

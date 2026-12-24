@@ -511,7 +511,17 @@ npm test
 #                            drawn once (the chunk's seen map starts from the tail's + every earlier chunk's, SEEN_MAX newest), a call repeated after the
 #                            cut keeps the result read before it (results stashed in every chunk); settings only the
 #                            head set (permission mode, model, effort, title) are kept, the tail's win; the conversation cache is dropped after 2 h
-#                            unpolled (was 10 min))
+#                            unpolled (was 10 min); files changed per turn: the `turn` item carries `files` {list [{path,
+#                            status edited|created|deleted|moved|null, add, del, from?, approx?}], total, truncated?, partial?,
+#                            subagents?} — the successful file-writing calls (claude Edit/MultiEdit/Write/NotebookEdit, codex
+#                            FileChange Edit/Write/Delete, Pi edit/write) since the turn's start (the previous turn, an aborted /
+#                            errored reply, a "[Request interrupted by user" line), merged per path in first-seen order, +/− from
+#                            client/tool-lines.js (the chat's one line counter, imported by the server), failed calls left out,
+#                            sidechain writes not listed (Agent/Task calls counted as `subagents`), capped at TURN_FILES_MAX (50) with
+#                            truncated; a turn whose start lies beyond the read part (unread head, headCut, evicted) is `partial`, and
+#                            a backfill recomputes the first held turn (rev moves when its list changed) — tail-first + backfill =
+#                            the forward read turn for turn; Pi gets a turn item (durationMs null) after a reply stopped stop|length,
+#                            codex's turn_aborted is an aborted reply (no card))
 #   + test-outbox.js        (the composer's outbox — server/outbox.js at the REAL tmux boundary (private socket + a
 #                            process named claude logging what it is typed): POST /api/sessions/:id/message with a
 #                            `requestId` (+ when "now"|"auto", deviceId; enter/force fixed → 400) is an outbox entry on
@@ -1147,7 +1157,11 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            id never drawn; a prompt over 12 lines / 1500 chars clamped with "Show all · N lines, X chars" / "Show less";
 #                            command output of ≤ 2 lines and ≤ 300 chars inline, longer a collapsed line. Compact hides Thinking; Verbose
 #                            opens every card, Thinking, agent message, prompt and output with no run rows; a hand choice (m.open / m.shut)
-#                            holds through every poll and a density switch resets them all)
+#                            holds through every poll and a density switch resets them all; the "files changed" card at a finished
+#                            turn's end (CHAT_RULES.turnFiles, open at every density; the server's turn `files`): "Files changed · 11",
+#                            rows status + path relative to the cwd + "+N −M", a failed Edit not listed, 8 rows then "and 3 more"
+#                            that expands, a row click opens a file: tab, "⎇ Changes" (only when GET …/changes says the cwd is a git
+#                            repo) opens the Changes view, the card is the same node across later polls and raises no pill)
 #   + test/e2e/m36-freeze-log.js (freeze log — client/perf.js: a 100-ms heartbeat, a gap ≥ 200 ms between beats is a freeze
 #                            (ms from the long-animation-frame entry when the browser timed one, else the gap — an upper
 #                            bound, so a 200-ms block is never missed), carrying the perfMark labels set inside it (an
@@ -1172,7 +1186,8 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            Verbose: the Edit card's diff coloured + / −, Write, Delete "file deleted", a failed command ✗ + exit 2;
 #                            the bar shows "gpt-6.1-sol" / "High", pickers off with "switch … in its terminal", the menu has no
 #                            rows, the composer says "Message codex"; a codex agent whose rollout is not there yet says "waiting
-#                            for codex's first turn")
+#                            for codex's first turn"); the turn that changed files ends with a files card (README.md edited +1 −1,
+#                            NOTES.md created, old.txt deleted and not a link, no "⎇ Changes" outside a git repo))
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`
