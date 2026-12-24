@@ -381,6 +381,8 @@ for (const file of files) {
   const bang = (L) => { const p = composerAt(L); return L.map((l, i) => (i === p ? l.replace("❯", "!") : l)); };
   const noLower = (L) => { const p = composerAt(L); const j = L.findIndex((l, i) => i > p && isRule(l)); return L.filter((_, i) => i !== j); };
   const withImage = (L) => { const p = composerAt(L); return [...L.slice(0, p - 1), "  [Image #1] (↑ to select)", ...L.slice(p - 1)]; };
+  const trimmed = (L) => { const a = [...L]; while (a.length && !a[a.length - 1].trim()) a.pop(); return a; };
+  const fetchDlg = ["❯ fetch the page", "● Fetch(https://example.com)", R, " Fetch", "", " Do you want to allow Claude to fetch this content?", " ❯ 1. Yes", "   2. Yes, and don't ask again for example.com", "   3. No, and tell Claude what to do differently (esc)", "", R, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"];
   const perm = fx("blocked-permission-with-shell").map((l) => l.replace("· 1 shell", "· 2 shells · 1 local agent"));
   const cases = [
     // [lines, want state, want substatus type (null = none), label]
@@ -427,7 +429,44 @@ for (const file of files) {
     [noLower(fx("working-local-agents-with-shell")), "working", "agents", "R8 working-local-agents-with-shell without the lower rule"],
     [withImage(fx("working-background-agents-with-prompt")), "working", "agents", "R8 an image attachment row between the wait and the box"],
     [["● done", "", R, "! ls", R, "  ! for bash mode"], null, null, "R8 a ! bash-mode prompt holding a command is at the prompt"],
+    // re-check of 2083f8a #1: a dialog with claude's chrome (a rule, the statusline,
+    // the mode line) drawn under its last option / hint is still the live dialog
+    [[...trimmed(fx("blocked-dialog-ask-rule")), R, "  ⏸ plan mode on (shift+tab to cycle)"], "blocked", null, "R9 ask-rule dialog over a rule + the plan mode line"],
+    [[...trimmed(fx("blocked-selection-4options")), R, "  ⏸ plan mode on (shift+tab to cycle)"], "blocked", null, "R9 4-option selection over a rule + the plan mode line"],
+    [fetchDlg, "blocked", null, "R9 a Fetch dialog over a blank row, a rule and the mode line"],
+    [[...fetchDlg.slice(0, -1), "  Opus 4.8  |  ctx [███░░░░░░░] 35% (200k)", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], "blocked", null, "R9 the Fetch dialog over a rule, the statusline and the mode line"],
+    // #2: a draft over the mode line and the task HUD, no lower rule
+    [[R, "❯ fix tests", "  ⏵⏵ bypass permissions on (shift+tab to cycle)", "  ↑/↓ to select · Enter to view"], null, null, "R9 a draft over the mode line and the task HUD row, no lower rule"],
+    // #5: claude's todo rows only in the shapes claude draws them (column 0, or the
+    // ⎿-led block at indent 5); an [Image #N] row only directly above the box
+    [["● The log from yesterday ended with", "  2 local agents still running", "  ✔ Tests passed", "    Both agents exited.", "", R, "❯ ", R], null, null, "R9 reply text quoting a banner over an indented ✔ row is no banner"],
+    [["● Summary:", "  2 local agents still running", "  ☐ write tests", "", R, "❯ ", R], null, null, "R9 an indented ☐ reply bullet right above the box ends the run"],
+    [["● Here is the screenshot:", "  2 local agents still running", "  [Image #1]", "", " Tip: press ctrl+b to run in the background", "", R, "❯ ", R], null, null, "R9 an [Image #1] reply row away from the box is no attachment row"],
+    [["  2 local agents still running", "  ⎿  ◻ write the parser", "     ✔ read the spec", "", R, "❯ ", R], "working", "agents", "R9 the ⎿-led todo block between a banner and the box"],
+    [["  2 local agents still running", "     ✔ read the spec", "", R, "❯ ", R], null, null, "R9 indent-5 todo rows with no ⎿ row above them end the run"],
+    // #7: the ! composer only at the box's own column; the no-lower-rule footer
+    // starts at a footer-shaped row, never on a draft's continuation row
+    [["● old", R, "  ! ls", R, "● reply", "  2 local agents still running", "", R, "❯ ", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], "working", "agents", "R9 an old indented `! ls` between two rules is not the composer"],
+    [["● old", R, "! ls", R, "✢ Spelunking… (32s · ↓ 1k tokens)", "", R, "❯ ", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], "working", "thinking", "R9 an old `! ls` box above a live box with no lower rule is not the composer"],
+    [["● hi", "", R, "❯ fix the bug", "  · 1 local agent is enough"], null, null, "R9 a draft continuation with a \"· 1 local agent\" phrase, no lower rule"],
+    [["● hi", "", R, "❯ fix the bug", "  more of the draft", "  Opus 4.8  |  ctx [███░░░░░░░] 35% (200k)  · 2 local agents"], "working", "agents", "R9 no lower rule: the statusline under a draft is still read"],
   ];
+  // the draft × footer matrix and every dialog fixture with chrome appended
+  // (re-check of 2083f8a #1 #2): drafts read at the prompt, dialogs blocked
+  {
+    const drafts = [["❯ fix tests"], ["❯ fix the parser so that it handles", "  wrapped rows too"], ["❯ steps:", "  1. fix tests", "  2. add docs"]];
+    const footers = [[], ["  ⏵⏵ bypass permissions on (shift+tab to cycle)"], ["  ⏸ plan mode on (shift+tab to cycle)"], ["  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents"], ["  ⏵⏵ accept edits on (shift+tab to cycle)"],
+      ["  Opus 4.8  |  ctx [███░░░░░░░] 35% (200k)", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], ["  ⏵⏵ bypass permissions on (shift+tab to cycle)", "  ↑/↓ to select · Enter to view"]];
+    for (const d of drafts) for (const [fi, f] of footers.entries()) for (const lower of [true, false]) {
+      cases.push([["● done", "", R, ...d, ...(lower ? [R] : []), ...f], null, null, `R9 matrix: draft "${d[0]}"${d.length > 1 ? ` +${d.length - 1}` : ""} over footer ${fi} ${lower ? "with" : "without"} the lower rule`]);
+    }
+    for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options"]) {
+      for (const [fi, f] of footers.entries()) for (const rule of [true, false]) {
+        if (!fi && !rule) continue;
+        cases.push([[...trimmed(fx(n)), ...(rule ? [R] : []), ...f], "blocked", null, `R9 matrix: ${n} + ${rule ? "a rule + " : ""}footer ${fi}`]);
+      }
+    }
+  }
   for (const [lines, want, sub, label] of cases) {
     for (const pad of [0, 30]) {
       const r = detectState([...lines, ...Array(pad).fill("")]);

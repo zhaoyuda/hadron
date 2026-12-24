@@ -446,9 +446,18 @@ async function main() {
   ok(hs2.status === 409 && /middle of a turn/.test(hs2.json?.error || ""), `a handoff is refused with 409 (${hs2.status})`);
   await sleep(1500);
   ok(!typed().includes("/model afterstale") && (await outbox(id)).find((e) => e.id === idss)?.state === "queued", "…the refused handoff ends nothing: the entry is still held");
-  const beforeEsc = typed().length;
+  // ■ after a stale settle: a frozen screen gets no Escape (a second look 1.1 s
+  // later shows the same row); a ticking one does
+  let beforeEsc = typed().length;
   it = await api("POST", `/api/sessions/${id}/interrupt`);
-  ok(it.status === 200 && it.json.ok === true, `■ is offered after a stale settle: /interrupt → 200 (${it.status} ${it.json?.error || ""})`);
+  ok(it.status === 409, `the frozen screen after a stale settle: /interrupt → 409 (${it.status} ${it.json?.error || ""})`);
+  await sleep(500);
+  ok(!typed().slice(beforeEsc).some((l) => l.includes("\x1b")), "…no Escape typed");
+  tmuxS(["send-keys", "-t", paneOf(id), "WORK", "Enter"]);
+  await sleep(400);
+  beforeEsc = typed().length;
+  it = await api("POST", `/api/sessions/${id}/interrupt`);
+  ok(it.status === 200 && it.json.ok === true, `the spinner ticks again: /interrupt → 200 (${it.status} ${it.json?.error || ""})`);
   tmuxS(["send-keys", "-t", paneOf(id), "Enter"]);
   ok(await until(() => typed().slice(beforeEsc).some((l) => l.includes("\x1b")), 3000), "…the pane got the Escape");
   tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);

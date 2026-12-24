@@ -617,12 +617,44 @@ export function contextFromPane(rawLines) {
 }
 const clampPct = (n) => Math.max(0, Math.min(100, n));
 
+// The rows claude may draw under a live dialog: its statusline, the mode line
+// ("⏵⏵ bypass permissions on (shift+tab to cycle)"), the task HUD's hint row.
+const DIALOG_CHROME_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|\s\|\s|^\s*↑\/↓ to select · Enter to view/;
+// Is the parsed dialog the last thing on the pane? Its hint row or an option is
+// the bottom row, or the bottom rows are claude's chrome under it: up to 4 rows
+// under a solid rule (the statusline is the operator's own text), or
+// chrome-shaped rows with no rule. A ❯ row in that chrome is a composer, and a
+// numbered list whose "1." row sits right under a rule is a draft in the input
+// box, never a dialog.
 function dialogAtBottom(rawLines, dialog) {
-  let last = "";
-  for (let i = rawLines.length - 1; i >= 0; i--) if (rawLines[i].trim()) { last = rawLines[i].trim(); break; }
-  if (dialog.hints.some((h) => h.trim() === last)) return true;
-  const opt = last.replace(/^❯\s*/, "").match(/^(\d+)\.\s+(.*)$/);
-  return !!opt && dialog.options.some((o) => o.n === Number(opt[1]));
+  const isDialogRow = (t) => {
+    if (dialog.hints.some((h) => h.trim() === t)) return true;
+    const opt = t.replace(/^❯\s*/, "").match(/^(\d+)\.\s+(.*)$/);
+    return !!opt && dialog.options.some((o) => o.n === Number(opt[1]));
+  };
+  let i = rawLines.length - 1;
+  const up = () => { while (i >= 0 && !rawLines[i].trim()) i--; return i >= 0 ? rawLines[i].trim() : null; };
+  let t = up();
+  if (t === null) return false;
+  if (isDialogRow(t)) return true;
+  let rows = 0, rule = false;
+  const chrome = [];
+  while (t !== null && !rule && !isDialogRow(t)) {
+    if (isRuleRow(t)) rule = true;
+    else if (/^❯/.test(t) || ++rows > 4) return false;
+    else chrome.push(t);
+    i--; t = up();
+  }
+  if (!rule && !chrome.every((c) => DIALOG_CHROME_RE.test(c))) return false;
+  if (t === null || !isDialogRow(t)) return false;
+  if (dialog.numbered) {
+    for (let k = i; k >= Math.max(0, i - 40); k--) {
+      if (!/^(?:❯\s+)?1\.\s/.test(rawLines[k].trim())) continue;
+      if (k > 0 && isRuleRow(rawLines[k - 1].trim())) return false;
+      break;
+    }
+  }
+  return true;
 }
 
 export function detectState(rawLines, opts = {}) {
@@ -760,11 +792,16 @@ export function detectState(rawLines, opts = {}) {
   // nothing else going on → idle with the count as substatus; no prompt →
   // working.
   const live = liveRowsAboveBox(rawLines, box.top);
+  let lastAsked = -1; // the operator's last prompt above the composer
+  for (let i = promptIdx - 1; i >= 0 && hasPrompt; i--) if (/^❯/.test(rawLines[i].trim()) && !/^❯\s+\d+\./.test(rawLines[i].trim())) { lastAsked = i; break; }
+  // a stale verdict carries that prompt row (`asked`, runtime-only): a
+  // different one under a stale-settled done is a new turn (StateDetector)
+  const asked = lastAsked >= 0 ? rawLines[lastAsked].trim() : null;
   if (live.wait >= 0) {
     // With the prompt visible the wait is stale like a thinking spinner:
     // nextState's content-change gate decides, so a static leftover never
     // flips idle→working (and the stale settle leaves `agents` alone).
-    return { state: "working", promptVisible: hasPrompt, stale: hasPrompt, evidence: rawLines[live.wait], substatus: { type: "agents" } };
+    return { state: "working", promptVisible: hasPrompt, stale: hasPrompt, evidence: rawLines[live.wait], asked, substatus: { type: "agents" } };
   }
   let shellSub = null;
   const chromeFrom = Math.max(box.chromeFrom, end - 15);
@@ -792,7 +829,7 @@ export function detectState(rawLines, opts = {}) {
     }
   }
 
-  if (staleWorking) return staleWorking;
+  if (staleWorking) return { ...staleWorking, asked };
 
   // ── Step 6: Other blocks ──
   // 6c. Prompt editor (vi editing /tmp/claude-prompt-*.md)
@@ -805,8 +842,6 @@ export function detectState(rawLines, opts = {}) {
   // or a retry banner whose head is a real error rather than the generic "API
   // error". Only below the operator's last prompt: one above a later "❯ try
   // again" was answered already.
-  let lastAsked = -1; // the operator's last prompt above the composer
-  for (let i = promptIdx - 1; i >= 0 && hasPrompt; i--) if (/^❯/.test(rawLines[i].trim()) && !/^❯\s+\d+\./.test(rawLines[i].trim())) { lastAsked = i; break; }
   const apiErr = findApiError(lastAsked >= 0 ? liveFrom(lastAsked) : tail);
   if (apiErr !== null) {
     return { state: "blocked", blockReason: apiErrorReason(apiErr), substatus: null };
@@ -830,6 +865,14 @@ export function detectState(rawLines, opts = {}) {
 // or any "<spinner> <description>… (" row — an older spinner left above a live
 // one is transcript, and the live one is the evidence whose movement nextState
 // watches.
+// A stale verdict's spinner label: its evidence row without the spinner glyph
+// and the "(…)" timer ("✢ Spelunking… (32s · …)" → "Spelunking…"); null for a
+// wait row (the agents verdict's row names a count, not a turn).
+function staleLabel(snap) {
+  if (!snap?.evidence || snap.substatus?.type === "agents") return null;
+  return snap.evidence.trim().replace(/^\S+\s+/, "").replace(/\s*\(.*$/, "").trim() || null;
+}
+
 function staleIndicator(above, hasPrompt) {
   for (let i = above.length - 1; i >= 0; i--) {
     const line = above[i];
@@ -872,7 +915,8 @@ const COMPOSER_ROW = (t) => PROMPT_ROW(t) || t === "!" || /^!\s/.test(t);
 
 // The input box: { promptIdx, top, chromeFrom }.
 //   promptIdx  — the composer's ❯ row: the LOWEST ❯ row (not a numbered
-//                selection), or "!" row (bash mode), within the last 60 drawn
+//                selection), or "!" row at column 0 (bash mode; never above
+//                a ❯ row under a rule whose lower rule is not drawn), within the last 60 drawn
 //                rows with a rule row within
 //                2 rows above it and a rule row below it (within 30 rows — a
 //                multi-line draft); a ❯ row under the box (the footer's task
@@ -884,22 +928,31 @@ const COMPOSER_ROW = (t) => PROMPT_ROW(t) || t === "!" || /^!\s/.test(t);
 //                within 2 rows above it); with no prompt, the bottom-most rule
 //                in the last 15 drawn rows, else `end`.
 //   chromeFrom — the first footer row: the one under the lower rule; with a
-//                prompt, an upper rule and no rule under it, the row under the
-//                prompt (a draft's continuation rows and the footer cannot be
-//                told apart there; the footer forms decide); with a prompt and
+//                prompt, an upper rule and no rule under it, the first
+//                footer-shaped row under the prompt (statusline / mode line /
+//                task row — a draft's continuation rows are not footer), else
+//                `end`; with a prompt and
 //                no rule at all, `end` (a draft's continuation rows are not
 //                footer); with no prompt, the row under the bottom-most rule,
 //                else the start of the 15-row tail.
+// A row of claude's footer (statusline, mode line): what a box with no lower
+// rule reads as chrome — a draft's continuation row is not one.
+const FOOTER_ROW_RE = /\bctx \[|\s\|\s|⏵⏵|⏸|shift\+tab|bypass permissions|(?:auto|plan) mode on|accept edits on/;
 function findBox(rawLines, end) {
+  let openBox = false; // a ❯ row under a rule with no rule below it: the live box, lower rule not drawn
   for (let i = end - 1; i >= Math.max(0, end - 60); i--) {
     const t = rawLines[i].trim();
     if (!COMPOSER_ROW(t)) continue;
+    const bang = !PROMPT_ROW(t);
+    // a "!" row is the composer only at column 0 and only below any open box
+    if (bang && (openBox || !rawLines[i].startsWith("!"))) continue;
     let top = -1;
     for (let j = i - 1; j >= Math.max(0, i - 2); j--) if (isRuleRow(rawLines[j].trim())) { top = j; break; }
     if (top < 0) continue;
     for (let j = i + 1; j < Math.min(end, i + 31); j++) {
       if (isRuleRow(rawLines[j].trim())) return { promptIdx: i, top, chromeFrom: j + 1 };
     }
+    if (!bang) openBox = true;
   }
   let promptIdx = -1;
   for (let i = end - 1; i >= 0; i--) if (PROMPT_ROW(rawLines[i].trim())) { promptIdx = i; break; }
@@ -909,7 +962,9 @@ function findBox(rawLines, end) {
     if (lastRule > promptIdx) return { promptIdx, top: lastRule, chromeFrom: lastRule + 1 };
     let top = promptIdx;
     for (let j = promptIdx - 1; j >= Math.max(0, promptIdx - 2); j--) if (isRuleRow(rawLines[j].trim())) { top = j; break; }
-    return { promptIdx, top, chromeFrom: top < promptIdx ? promptIdx + 1 : end };
+    let chromeFrom = end;
+    if (top < promptIdx) for (let j = promptIdx + 1; j < end; j++) if (FOOTER_ROW_RE.test(rawLines[j]) || TASK_ROW_RE.test(rawLines[j])) { chromeFrom = j; break; }
+    return { promptIdx, top, chromeFrom };
   }
   if (lastRule >= 0) return { promptIdx, top: lastRule, chromeFrom: lastRule + 1 };
   return { promptIdx, top: end, chromeFrom: Math.max(0, end - 15) };
@@ -919,30 +974,51 @@ function findBox(rawLines, end) {
 // { wait, banners } — the index of the lowest "Waiting for N … to finish" row
 // (-1 = none) and the indices of the "N shells / local agents still running"
 // rows. Read upwards from the box's top over at most 24 rows; blank rows, the
-// session survey pair, Tip rows, an "[Image #N]" attachment row, the todo list (☐ / ☒ / ◻ / ✔ rows, a "⎿ "
-// first row, wrapped continuation rows) and the queued-message notice pair
+// session survey pair, Tip rows, an "[Image #N]" attachment row directly above
+// the box, the todo list (shapes below) and the queued-message notice pair
 // ("● Next task queued: …" / "⎿ waiting for the current turn to finish") are
 // skipped, the first other row ends the run.
 const SURVEY_Q_RE = /^[●⏺]\s+How is Claude doing this session\?(?: \(optional\))?$/;
 const SURVEY_A_RE = /^\s{0,4}1: Bad\s+2: Fine\s+3: Good\s+0: Dismiss$/;
 const TIP_ROW_RE = /^\s{0,4}(?:⎿\s+)?Tip: /;
 const IMAGE_ROW_RE = /^\s{0,4}(?:\[Image #\d{1,3}\]\s*){1,9}(?:\([^()]*\))?$/; // pasted images over the box
-const TODO_ROW_RE = /^\s{0,6}(?:⎿\s+)?[☐☒◻◼✔✓□■]\s/;
-const TODO_MORE_RE = /^\s{2,}\S/; // a todo row wrapped onto the next row
+// claude's todo list, in the two shapes it draws: rows at column 0
+// ("☐ task", text at column 2), or a block led by "  ⎿  ◼ task" whose
+// following rows sit at indent 5 ("     ◻ task", text at column 7). A long task
+// wraps onto rows indented to its text column.
+const TODO_GLYPH = "[☐☒◻◼✔✓□■]";
+const TODO_COL0_RE = new RegExp(`^${TODO_GLYPH}\\s`);
+const TODO_LEAD_RE = new RegExp(`^ {2}⎿ {2}${TODO_GLYPH}\\s`);
+const TODO_SUB_RE = new RegExp(`^ {5}${TODO_GLYPH}\\s`);
 const QUEUED_Q_RE = /^[●⏺]\s+Next task queued: /;
 const QUEUED_A_RE = /^\s{0,4}⎿\s+waiting for the current turn to finish$/;
+const indentOf = (l) => l.length - l.trimStart().length;
 function liveRowsAboveBox(rawLines, top) {
   const out = { wait: -1, banners: [] };
-  let wrapped = 0; // indented rows read since the last todo row: kept only under one
+  // read bottom-up, so a row that only claude's todo list explains waits for
+  // the row above to confirm it: `wrap` = continuation rows at that indent,
+  // confirmed only by the todo row directly above them; `lead` = indent-5 todo
+  // rows, confirmed only by the "⎿" row that opens their block
+  let need = null;
+  let seen = false; // any row read yet: an [Image #N] row counts only directly above the box
   for (let i = top - 1; i >= Math.max(0, top - 24); i--) {
     const line = rawLines[i].trimEnd();
-    if (TODO_ROW_RE.test(line)) { wrapped = 0; continue; }
-    if (wrapped) { if (TODO_MORE_RE.test(line)) { wrapped++; continue; } break; }
-    if (!line.trim() || SURVEY_Q_RE.test(line) || SURVEY_A_RE.test(line) || TIP_ROW_RE.test(line) || IMAGE_ROW_RE.test(line)) continue;
+    if (TODO_COL0_RE.test(line)) { if (need && !(need.wrap === 2)) break; need = null; seen = true; continue; }
+    if (TODO_LEAD_RE.test(line)) { if (need && need.wrap === 2) break; need = null; seen = true; continue; }
+    if (TODO_SUB_RE.test(line)) { if (need && need.wrap === 2) break; need = { lead: true }; seen = true; continue; }
+    if (need) {
+      const ind = line.trim() ? indentOf(line) : -1;
+      if (ind === (need.lead ? 7 : need.wrap)) continue;
+      break;
+    }
+    if (!line.trim()) continue;
+    if (!seen && IMAGE_ROW_RE.test(line)) continue;
+    seen = true;
+    if (SURVEY_Q_RE.test(line) || SURVEY_A_RE.test(line) || TIP_ROW_RE.test(line)) continue;
     if (QUEUED_A_RE.test(line) && i > 0 && QUEUED_Q_RE.test(rawLines[i - 1].trim() ? rawLines[i - 1].trimEnd() : "")) { i--; continue; }
     if (BACKGROUND_AGENTS_RE.test(line)) { if (out.wait < 0) out.wait = i; continue; }
     if (SHELL_RUNNING_RE.test(line) || LOCAL_AGENT_RE.test(line)) { out.banners.push(i); continue; }
-    if (TODO_MORE_RE.test(line)) { wrapped = 1; continue; }
+    if (indentOf(line) === 2 || indentOf(line) === 7) { need = { wrap: indentOf(line) }; continue; }
     break;
   }
   return out;
@@ -1249,6 +1325,12 @@ export class StateDetector {
     this.settledFromStale = false;
     this.settledEvidence = null;
     this.lastStaleEvidence = null;
+    // what the settle saw: the operator's last prompt row and the spinner's
+    // label ("Spelunking…") — another one later is a new turn — and the
+    // clean prompt reads in a row since (two end the rule)
+    this.settledAsked = null;
+    this.settledLabel = null;
+    this.cleanReads = 0;
 
     // Hysteresis counters (see nextState): consecutive blocked snaps before
     // latching "blocked", and consecutive shell-foreground reads before "done".
@@ -1597,18 +1679,25 @@ export class StateDetector {
     this.staleEvidence = m.staleEvidence ?? null;
     this.staleStreak = m.staleStreak || 0;
     this.lastStaleEvidence = snap?.state === "working" && snap.stale ? snap.evidence ?? null : null;
-    // The one-raise rule lasts while the settled row is on screen: a clean
-    // prompt read under a stale-settled done (the row gone, nothing working)
-    // ends the stale turn, and the next turn is an ordinary one — it acks and
-    // raises — even when it starts with no input through Hadron.
-    if (this.settledFromStale && this.session.state === "done" && snap && snap.state === null && snap.promptVisible) this.settledFromStale = false;
+    // The one-raise rule ends on evidence of a new turn, after which the turn
+    // is an ordinary one — it acks and raises — even when it starts with no
+    // input through Hadron: two clean prompt reads in a row of the agent under
+    // the stale-settled done (the row gone, nothing working — one frame drawn
+    // mid-redraw is no end), or a stale read naming another prompt row or
+    // another spinner label than the settle saw.
+    const isAgentFg = typeof agent === "boolean" ? agent : AGENT_PROCESS_RE.test(cmd);
+    const clean = isAgentFg && snap && !snap.altScreen && snap.state === null && snap.promptVisible;
+    this.cleanReads = clean ? this.cleanReads + 1 : 0;
+    if (this.settledFromStale) {
+      if (this.session.state === "done" && this.cleanReads >= 2) this.settledFromStale = false;
+      else if (snap?.state === "working" && snap.stale && ((snap.asked ?? null) !== this.settledAsked || (this.settledLabel != null && staleLabel(snap) !== this.settledLabel))) this.settledFromStale = false;
+    }
 
     // The boot rule in _setState is used up by the first CONCLUSIVE read of
     // the agent, an unchanged idle prompt included: a pane read at its prompt
     // (or in the state it already has) since boot has been recognised, and a
     // monitor rebuilt later must raise its first done / blocked as an entry.
     // An inconclusive, unknown, alternate-screen or stale read is no recognition.
-    const isAgentFg = typeof agent === "boolean" ? agent : AGENT_PROCESS_RE.test(cmd);
     if (isAgentFg && snap && !snap.altScreen && !snap.stale) {
       const cur = this.session.state || "idle";
       if ((snap.state === null && (cur === "idle" || cur === "done")) || ((snap.state === "working" || snap.state === "blocked") && snap.state === cur)) bootVerdicts.add(this.session.id);
@@ -1616,7 +1705,11 @@ export class StateDetector {
 
     if (decision) {
       if (decision.state) {
-        if (decision.settledFromStale) this.settledEvidence = snap.evidence ?? null;
+        if (decision.settledFromStale) {
+          this.settledEvidence = snap.evidence ?? null;
+          this.settledAsked = snap.asked ?? null;
+          this.settledLabel = staleLabel(snap);
+        }
         this._setState(decision.state, decision.blockReason, decision.substatus, { settledFromStale: !!decision.settledFromStale });
       } else if (decision.blockReason && this.session.state === "blocked"
         && !(this.session._manualOverrideUntil && Date.now() < this.session._manualOverrideUntil)) {
@@ -1704,11 +1797,13 @@ export class StateDetector {
     // no input from the operator in between (wake({input}) ends the rule), that
     // is the same turn: the return to working acks nothing (the raise is still
     // the operator's to read) and its done raises nothing — a second stale
-    // settle included. A block raises as usual and ends the rule, and so does a
-    // clean prompt read while the settled done stands (_applySnap).
+    // settle included — while that raise is unread. A block raises as usual and
+    // ends the rule, and so does evidence of a new turn (_applySnap).
     const firstVerdict = !bootVerdicts.has(this.session.id);
     bootVerdicts.add(this.session.id);
-    const sameTurn = this.settledFromStale;
+    // the rule holds only while the settle's raise is unread: once the
+    // operator has read it, another done is news again
+    const sameTurn = this.settledFromStale && needsAttention(this.session);
     if (state === "working" && sameTurn) {
       // the frozen turn drew again: keep the rule for its done
     } else if (state === "done" && sameTurn) {

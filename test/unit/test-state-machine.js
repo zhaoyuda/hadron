@@ -332,11 +332,65 @@ console.log("\n[stale settle over real captures (review 2026-12-24)]");
     det.feed(strongTool);
     ok(s.state === "working" && s.ackRev === (ackFirst ? 1 : 0), `…claude draws a tool again → working, ackRev untouched (${s.ackRev})`);
     for (let i = 0; i < 10; i++) det.feed(promptOnly);
-    ok(s.state === "done" && s.attentionRev === 1, `…the turn ends → done with no second raise (rev ${s.attentionRev})`);
+    // unread: the same turn, no second raise; read (re-check of 2083f8a #3): the
+    // done is news again and raises
+    const r1 = ackFirst ? 2 : 1;
+    ok(s.state === "done" && s.attentionRev === r1, `…the turn ends → done, ${ackFirst ? "raised again — the first raise was read" : "no second raise"} (rev ${s.attentionRev})`);
     det.feed(strongTool);
-    ok(s.state === "working" && s.ackRev === 1, `…the next turn is an ordinary one: working acks the raise (ackRev ${s.ackRev})`);
+    ok(s.state === "working" && s.ackRev === r1, `…the next turn is an ordinary one: working acks the raise (ackRev ${s.ackRev})`);
     for (let i = 0; i < 10; i++) det.feed(promptOnly);
-    ok(s.attentionRev === 2, `…and its done raises (rev ${s.attentionRev})`);
+    ok(s.attentionRev === r1 + 1, `…and its done raises (rev ${s.attentionRev})`);
+  }
+  // Re-check of 2083f8a #3: the operator read the settle's raise, the turn
+  // ticked and froze again — that second settle raises (the read raise is no
+  // reason to hold it), and the turn's real end under it raises nothing more.
+  {
+    const s = { id: "sm-r9-acked", state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) det.feed(at(77));
+    s.ackRev = 1; // the operator read it
+    det.feed(at(78)); det.feed(at(79));
+    ok(s.state === "working", `acked stale done, the spinner ticks again → working (${s.state})`);
+    for (let i = 0; i < 8; i++) det.feed(at(80));
+    ok(s.state === "done" && s.attentionRev === 2 && s.ackRev === 1, `…freezes again → done, raised: the first raise was read (rev ${s.attentionRev}, ackRev ${s.ackRev})`);
+    det.feed(strongTool);
+    ok(s.state === "working" && s.ackRev === 1, `…claude draws a tool → working, the new raise unread (ackRev ${s.ackRev})`);
+    for (let i = 0; i < 10; i++) det.feed(promptOnly);
+    ok(s.state === "done" && s.attentionRev === 2 && s.ackRev === 1, `…the turn ends → done, no third raise, still unread (rev ${s.attentionRev}, ackRev ${s.ackRev})`);
+  }
+  // …and evidence of a new turn ends the rule while the raise is unread: a
+  // spinner with another label, or another prompt row of the operator's above it
+  for (const [label, frame] of [
+    ["another spinner label", (n) => at(n).map((l) => l.replace("Spelunking", "Pondering"))],
+    ["a new prompt row", (n) => ["❯ run the tests", "", ...at(n)]],
+  ]) {
+    const s = { id: `sm-r9-${label.replace(/\s/g, "-")}`, state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) det.feed(at(77));
+    det.feed(frame(1)); det.feed(frame(2));
+    ok(s.state === "working" && s.ackRev === 1, `${label} under the unread stale done → working, acks: a new turn (ackRev ${s.ackRev})`);
+    for (let i = 0; i < 10; i++) det.feed(promptOnly);
+    ok(s.state === "done" && s.attentionRev === 2, `…its done raises (rev ${s.attentionRev})`);
+  }
+  // Re-check of 2083f8a #6: one clean prompt frame (claude redrawing) does not
+  // end the rule — the turn ticks on and ends with one raise in total
+  {
+    const s = { id: "sm-r9-oneframe", state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) det.feed(at(77));
+    det.feed(promptOnly);
+    det.feed(at(78)); det.feed(at(79));
+    ok(s.state === "working" && s.ackRev === 0, `stale done, one clean frame, the spinner ticks → working, the raise unread (ackRev ${s.ackRev})`);
+    for (let i = 0; i < 10; i++) det.feed(promptOnly);
+    ok(s.state === "done" && s.attentionRev === 1, `…the turn ends → done, one raise in total (rev ${s.attentionRev})`);
+    // two clean reads with a shell in the foreground are no end either
+    const s2 = { id: "sm-r9-shellfg", state: "working", attentionRev: 0, ackRev: 0 };
+    const d2 = detector(s2.id, s2, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) d2.feed(at(77));
+    d2.feed(promptOnly, "zsh"); d2.feed(promptOnly, "zsh");
+    ok(d2.settledFromStale === true, `…clean reads with a shell in the foreground keep the rule (${d2.settledFromStale})`);
+    d2.feed(promptOnly); d2.feed(promptOnly);
+    ok(d2.settledFromStale === false, `…two clean reads of the agent end it (${d2.settledFromStale})`);
   }
   // Re-review #3: once the settled row has left the screen (clean prompt polls),
   // the stale turn is over — a turn started outside Hadron (no wake) is a new

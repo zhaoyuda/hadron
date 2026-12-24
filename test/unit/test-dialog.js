@@ -131,6 +131,30 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   ok(parseDialog(["● done", "", "──── refactor-auth ────", "❯ fix the parser", "  add tests", R, "  Enter to confirm · Esc to cancel"]) === null, "a draft between two rules (labelled top) over a hint-like row → no dialog");
   const trust = parseDialog(fixture("blocked-dialog-trust-folder"));
   ok(trust && trust.numbered === false && trust.options.length >= 2, `the folder-trust list still reads (${trust?.options.length} options)`);
+  // Re-check 2083f8a #2: a one-line draft over the mode line and the task HUD's
+  // "↑/↓ to select" row, no lower rule — the mode line ends the sibling run
+  // (it names shift+tab), so the HUD row is never this list's hint.
+  ok(parseDialog([R, "❯ fix tests", "  ⏵⏵ bypass permissions on (shift+tab to cycle)", "  ↑/↓ to select · Enter to view"]) === null, "a draft over the mode line and the task HUD, no lower rule → no dialog");
+  // the draft × footer matrix: no draft shape over any of claude's footers is a dialog
+  const drafts = [["❯ fix tests"], ["❯ fix the parser so that it handles", "  wrapped rows too"], ["❯ steps:", "  1. fix tests", "  2. add docs"]];
+  const footers = [[], ["  ⏵⏵ bypass permissions on (shift+tab to cycle)"], ["  ⏸ plan mode on (shift+tab to cycle)"], ["  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents"], ["  ⏵⏵ accept edits on (shift+tab to cycle)"],
+    ["  Opus 4.8  |  ctx [███░░░░░░░] 35% (200k)", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"], ["  ⏵⏵ bypass permissions on (shift+tab to cycle)", "  ↑/↓ to select · Enter to view"]];
+  let bad = [];
+  for (const [di, d] of drafts.entries()) for (const [fi, f] of footers.entries()) for (const lower of [true, false]) {
+    if (parseDialog(["● done", "", R, ...d, ...(lower ? [R] : []), ...f]) !== null) bad.push(`draft ${di} footer ${fi} ${lower ? "with" : "without"} the lower rule`);
+  }
+  ok(bad.length === 0, `draft × footer matrix (${drafts.length * footers.length * 2} screens): no dialog${bad.length ? ` — ${bad.join("; ")}` : ""}`);
+  // every real dialog fixture still parses with claude's chrome appended under it
+  bad = [];
+  for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options"]) {
+    const base = fixture(n); while (base.length && !base[base.length - 1].trim()) base.pop();
+    const want = parseDialog(base);
+    for (const f of footers.slice(1)) for (const rule of [true, false]) {
+      const d = parseDialog([...base, ...(rule ? [R] : []), ...f]);
+      if (!d || d.options.length !== want.options.length || d.kind !== want.kind) bad.push(`${n} + footer ${footers.indexOf(f)} ${rule ? "with" : "without"} a rule`);
+    }
+  }
+  ok(bad.length === 0, `every dialog fixture × appended footer (with and without a rule) parses as before${bad.length ? ` — ${bad.join("; ")}` : ""}`);
 }
 
 // ── the real boundary ──

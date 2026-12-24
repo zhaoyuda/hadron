@@ -120,13 +120,21 @@ npm test
 #                            where claude draws them (synthetic idle-reply-* screens, CJK and 40-col: a reply quoting them is at
 #                            the prompt with no substatus) — the input box is the LOWEST ❯ row with a ──── rule within 2 rows
 #                            above it (a labelled top border included) and one below — claude's "!" bash-mode composer row
-#                            counts as the ❯ row there; footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
-#                            done") only below its lower rule, and with the lower rule missing below the prompt row when a
-#                            rule sits above it (with no rule at all a draft's continuation row is not footer); a mode line
-#                            "(shift+tab to cycle)" under a multi-line draft is footer, never a dialog; the "Waiting for N
+#                            counts as the ❯ row there only at column 0 and below any ❯ box whose lower rule is not drawn; footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
+#                            done") only below its lower rule, and with the lower rule missing from the first footer-shaped row
+#                            (statusline / mode line / task row) under the prompt row when a rule sits above it (a draft's
+#                            continuation row is never footer); a mode line "(shift+tab to cycle)" under a draft is footer,
+#                            never a dialog, and neither is the task HUD's "↑/↓ to select" row under it (draft × footer
+#                            matrix: 1-line / wrapped / "1. …" drafts over every footer, with and without the lower rule, read
+#                            at the prompt); a real dialog with claude's chrome under its last option or hint (a rule + up to
+#                            4 rows, or mode / statusline rows alone) is still blocked (every dialog fixture × [footer] and
+#                            [rule, footer]); the "Waiting for N
 #                            background agents" row and the "N shells / local agents still running" banner only as whole,
 #                            anchored rows directly above the box top (only blanks, the survey pair, Tip lines, an "[Image
-#                            #N]" attachment row, the todo list with its wrapped rows and the queued-message notice pair
+#                            #N]" attachment row directly above the box, claude's todo list in its own shapes — column-0 rows,
+#                            or a "  ⎿  ◻" row opening indent-5 rows — with wrapped rows at the task's text column confirmed by
+#                            the todo row above them (an indented "  ✔" / "  ☐" reply bullet, an unconfirmed indented prose
+#                            row end the run) and the queued-message notice pair
 #                            between; a row read trimmed — a CR or trailing blanks keep its count) — a reply quoting them, a
 #                            draft row, "still running yesterday." are not; the lowest spinner row is a stale verdict's
 #                            evidence; strong indicators and a live wait are read
@@ -135,7 +143,8 @@ npm test
 #                            blocked), thinking / compacting / propagating only on a row starting
 #                            with claude's spinner glyph [·✢✳✶✻✽*] at column 0 (compacting/propagating also bare there) —
 #                            "  - 下一步：…" or "  ⎿  Building…" is reply text; every stale working verdict carries `evidence`
-#                            (the row it was read from); every reader (state-detector, dialog, cursor-state, codex-state, pi)
+#                            (the row it was read from) and `asked` (the operator's last ❯ prompt row above the box, null when
+#                            none); every reader (state-detector, dialog, cursor-state, codex-state, pi)
 #                            clips each row to MAX_ROW 1000 chars (server/pane-rows.js — a capture-pane row is at most the pane
 #                            width) and a 5000-char hostile row (digits after "◯ ", spaces after "✻ ", tabs, a rule) costs each
 #                            reader under 50 ms on screens with it above, below and alone; [hostile 60-row panes]: 60 rows of
@@ -153,9 +162,12 @@ npm test
 #                            debounce counts separately): a ticking spinner stays working, so does a ticking spinner over 24
 #                            trailing blank rows (the detector's content hash covers the last 20 DRAWN rows); the reducer
 #                            cases drive real captures; a stale settle is ONE raise in total — the working that follows does
-#                            not ack it and the real done after it does not raise again, in both orders (test-pane-resolution);
-#                            the mark is dropped once the screen reads a clean prompt with the evidence gone (a later turn's
-#                            done raises again), and a second stale settle in the same turn raises nothing; a changed pane
+#                            not ack it and the real done after it does not raise again while that raise is unread
+#                            (test-pane-resolution) — once the operator read it, the next done (a second stale settle included)
+#                            raises; the mark is dropped on evidence of a new turn: two clean prompt reads in a row with the
+#                            agent in the foreground (one redraw frame, or a shell's prompt, is no end), or a stale read with
+#                            another `asked` row or another spinner label than the settle saw (a later turn's working acks,
+#                            its done raises); a second stale settle in the same unread turn raises nothing; a changed pane
 #                            content restarts the streak (the check bites: the settle lands only threshold polls after it);
 #                            while that done is on screen with its evidence (staleSettledOnScreen, runtime-only) the handoff
 #                            and idleOnly outbox entries refuse/hold; a "Waiting for N background agents" verdict (substatus
@@ -600,7 +612,9 @@ npm test
 #                            only after re-checking working + no shell + no dialog on a fresh capture under the lock (409 else);
 #                            2g (HADRON_STALE_SETTLE_POLLS=8): a done read from a frozen spinner holds an idleOnly entry (202,
 #                            nothing typed) and refuses a handoff (409 "middle of a turn", the entry still held); /interrupt
-#                            there is offered and sends the Escape when the fresh capture still reads a turn; once the pane
+#                            there is offered but on the frozen screen is 409 with no Escape (a stale read sends only when a
+#                            second capture 1.1 s later shows its row moved, a strong indicator at once), and once the
+#                            spinner ticks again it sends the Escape (200); once the pane
 #                            reads a clean prompt the entry is delivered and /interrupt is 409 again;
 #                            no tmux buffers / temp files / token left behind)
 #   + test-dialog.js        (permission cards — server/dialog.js parseDialog over the pane: the dialog claude shows
@@ -638,7 +652,9 @@ npm test
 #                            in tests — a dialog claude never took the answer for is answerable again); an unnumbered
 #                            ❯ list without claude's hint row is not a dialog (quoted output), nor are ❯ rows between two box
 #                            rules (a multi-line draft in the composer), and claude's mode line "(shift+tab to cycle)" is
-#                            never a hint row; a "Needs input" screen the
+#                            never a hint row — it ends an unnumbered sibling run, so a draft over the mode line and the
+#                            task HUD's "↑/↓ to select" row is no select card (draft × footer matrix; every dialog fixture
+#                            with claude's footer appended, with and without a rule, parses as before); a "Needs input" screen the
 #                            parser cannot read counts on session.dialogMisses, warnOnce + a yellow doctor note
 #                            (silent-failure rule; the answer route's own re-read never counts — a dialog that went
 #                            away before the click is not a parser miss); 400 on shape (text one line ≤ 500 chars —

@@ -109,16 +109,21 @@ function findOptions(lines) {
     if (!m) continue;
     const col = lines[i].indexOf(m[2]);
     const rows = [{ i, label: m[2].trim(), selected: true }];
-    for (let j = i - 1; j >= 0; j--) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !isHint(l)) rows.unshift({ i: j, label: l.trim(), selected: false }); else break; }
-    for (let j = i + 1; j < lines.length; j++) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !isHint(l)) rows.push({ i: j, label: l.trim(), selected: false }); else break; }
+    // a sibling run stops at any hint-shaped row — claude's mode line included
+    // (it names shift+tab), so the composer's footer never joins as an option
+    for (let j = i - 1; j >= 0; j--) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.unshift({ i: j, label: l.trim(), selected: false }); else break; }
+    for (let j = i + 1; j < lines.length; j++) { const l = lines[j]; if (l.trim() && l.length - l.trimStart().length === col && !UNNUMBERED_RE.test(l) && !HINT_RE.test(l)) rows.push({ i: j, label: l.trim(), selected: false }); else break; }
     if (rows.length < 2) return null;
     // a ❯ row with its continuation rows between two rules is claude's input
     // box holding a multi-line draft
     if (isBoxRule(lines[rows[0].i - 1]) && isBoxRule(lines[rows[rows.length - 1].i + 1])) return null;
     // a quoted "❯ something" with aligned neighbours is not a dialog: the real
-    // list has claude's hint row ("Enter to confirm · Esc to cancel") under it
+    // list has claude's hint row ("Enter to confirm · Esc to cancel") under it;
+    // the first hint-shaped row decides — the composer's mode line is no hint,
+    // and a row past it (the task HUD's "↑/↓ to select") is the footer's
     const end = rows[rows.length - 1].i;
-    if (!lines.slice(end + 1, end + 5).some((l) => isHint(l))) return null;
+    const below = lines.slice(end + 1, end + 5).find((l) => HINT_RE.test(l));
+    if (!below || !isHint(below)) return null;
     return { start: rows[0].i, end, options: rows.map((r, idx) => ({ n: idx + 1, label: r.label, selected: r.selected })), numbered: false };
   }
   return null;

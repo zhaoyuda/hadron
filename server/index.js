@@ -2171,8 +2171,24 @@ app.post("/api/sessions/:id/interrupt", async (req, res) => {
       try { lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
       catch (e) { return { status: 503, body: { error: `the pane could not be read (${e.message}) — nothing sent` } }; }
       if (parseDialog(lines)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
-      // After a stale settle only a screen that still reads a turn gets the Escape.
-      if (s.state !== "working" && detectState(lines).state !== "working") return { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
+      // After a stale settle only a screen that reads a running turn gets the
+      // Escape: a strong indicator (a tool, a retry), or a stale one whose row
+      // moved in a second look 1.1 s later (a live spinner redraws its timer, a
+      // leftover never does). An unreadable second look sends nothing.
+      if (s.state !== "working") {
+        const none = { status: 409, body: { error: `nothing to stop — the agent is ${s.state || "unknown"}`, state: s.state || null } };
+        const first = detectState(lines);
+        if (first.state !== "working") return none;
+        if (first.stale) {
+          await new Promise((r) => setTimeout(r, 1100));
+          let again;
+          try { again = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"); }
+          catch { return none; }
+          if (parseDialog(again)) return { status: 409, body: { error: "claude is asking something — answer or cancel the dialog instead", state: "blocked" } };
+          const second = detectState(again);
+          if (second.state !== "working" || (second.stale && second.evidence === first.evidence)) return none;
+        }
+      }
       await tmuxAsync(["send-keys", "-t", tmuxName, "Escape"]);
       return null;
     });
