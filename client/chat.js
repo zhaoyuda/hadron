@@ -1022,11 +1022,12 @@ function chatToolHtml(m, b, it, sess) {
 // ▷ Run is offered only for a command every character of which is visible:
 // printable ASCII, single spaces between words, and CJK letters / punctuation
 // (Han, Hiragana, Katakana, Hangul without its blank fillers, CJK symbols
-// U+3001-U+303E without the combining tone marks, fullwidth forms). No run of
-// two spaces (a tail pushed off-screen), no leading space, no tab.
+// U+3001-U+303E without the combining tone marks, fullwidth forms), no
+// combining mark and no conjoining vowel / trailing jamo. No run of two spaces
+// (a tail pushed off-screen), no leading space, no tab.
 // CHAT_RUN_CHAR is server/shell-run.js RUN_CHAR character for character (the
 // server checks the text again; test-shell-run.js fails when the two differ).
-const CHAT_RUN_CHAR = "(?![\\u115f\\u1160\\u3164\\uffa0])[\\x21-\\x7e\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u3001-\\u3029\\u3030-\\u303e\\uff01-\\uff5e]";
+const CHAT_RUN_CHAR = "(?!\\p{M})(?![\\u115f\\u1160-\\u11ff\\u3164\\uffa0\\ud7b0-\\ud7ff])[\\x21-\\x7e\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u3001-\\u3029\\u3030-\\u303e\\uff01-\\uff5e]";
 const CHAT_RUN_OK = new RegExp(`^!(?:${CHAT_RUN_CHAR})*(?: (?:${CHAT_RUN_CHAR})+)*$`, "u");
 const CHAT_RUN_LINE = new RegExp(`^(?:(?:${CHAT_RUN_CHAR})+(?: (?:${CHAT_RUN_CHAR})+)*)?$`, "u");
 const CHAT_RUN_MAX = 300; // a `!cmd` line for claude's bash mode
@@ -1035,21 +1036,32 @@ const CHAT_SHELL_LANGS = new Set(["bash", "sh", "zsh", "shell", "console"]);
 function chatRunnable(text) {
   return text.length <= CHAT_RUN_MAX && text.length > 1 && CHAT_RUN_OK.test(text);
 }
-// What ▷ Run may do with a block: `shell` = the text typed into a shell tab,
-// `bang` = the `!cmd` line for claude's session (single line only), or null.
-// A single `!cmd` line (unlabelled or shell-language) runs as cmd; a
-// shell-language block runs whole when every line passes the rule (≤ 20 lines,
-// ≤ 2000 chars; a console block whose lines all start "$ " loses the prompt).
+// What ▷ Run may do with a block: `shell` = the text typed into a run tab,
+// `bang` = the `!cmd` line for claude's session (single line only); either may
+// be null, both null → no Run. A single `!cmd` line (unlabelled or
+// shell-language) runs as cmd; a shell-language block runs whole when every
+// line passes the rule (≤ 20 lines, ≤ 2000 chars). A console prompt: when
+// every line starts "$ " the prompts are dropped, when only some do the
+// others are output — nothing is offered. A `!` anywhere is history expansion
+// in a shell: no shell Run (the server refuses it too); claude's bash mode has
+// no history expansion, so the ▾ path keeps it.
 function chatRunPlan(lang, raw) {
   const l = (lang || "").toLowerCase();
-  if ((!l || CHAT_SHELL_LANGS.has(l)) && chatRunnable(raw)) return { shell: raw.slice(1), bang: raw };
+  if ((!l || CHAT_SHELL_LANGS.has(l)) && chatRunnable(raw)) {
+    const cmd = raw.slice(1);
+    return { shell: cmd.includes("!") || cmd.startsWith("$ ") ? null : cmd, bang: raw };
+  }
   if (!CHAT_SHELL_LANGS.has(l) || !raw) return null;
   let lines = raw.split("\n");
-  if (l === "console" && lines.every((x) => !x || x.startsWith("$ "))) lines = lines.map((x) => x.slice(2));
+  const prompted = lines.filter((x) => x.startsWith("$ ")).length, filled = lines.filter((x) => x).length;
+  if (prompted && prompted < filled) return null;
+  if (prompted) lines = lines.map((x) => x.slice(2));
   const text = lines.join("\n").trim();
   if (!text || text.length > CHAT_SHELL_RUN_MAX || lines.length > CHAT_SHELL_RUN_LINES || !text.split("\n").every((x) => CHAT_RUN_LINE.test(x))) return null;
   const single = !text.includes("\n");
-  return { shell: text, bang: single && chatRunnable(`!${text}`) ? `!${text}` : null };
+  const bang = single && chatRunnable(`!${text}`) ? `!${text}` : null;
+  const shell = text.includes("!") || text.split("\n").some((x) => x.startsWith("$ ")) ? null : text;
+  return shell || bang ? { shell, bang } : null;
 }
 const chatSessOf = (sid) => (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sid);
 // The `!` path is claude's bash mode: claude backends only.
@@ -1084,7 +1096,7 @@ function chatDecorateCode(root) {
     const raw = (code || pre).textContent.trim();
     const plan = chatRunPlan(lang, raw);
     if (plan) wrap.classList.add("ci-code-runnable");
-    hd.innerHTML = `<span class="ci-code-lang">${esc(lang || "text")}</span><span class="ci-code-acts">${plan ? `<span class="ci-code-run" title="${esc(`Run in a shell tab: ${plan.shell}`)}">▷ Run</span>${plan.bang ? `<span class="ci-code-more" title="More ways to run it">▾</span>` : ""}` : ""}<span class="ci-code-copy" title="Copy code">Copy</span></span>`;
+    hd.innerHTML = `<span class="ci-code-lang">${esc(lang || "text")}</span><span class="ci-code-acts">${plan && plan.shell ? `<span class="ci-code-run" title="${esc(`Run in a shell tab: ${plan.shell}`)}">▷ Run</span>` : ""}${plan && plan.bang ? `<span class="ci-code-more" title="${plan.shell ? "More ways to run it" : "Run it in claude's session"}">▾</span>` : ""}<span class="ci-code-copy" title="Copy code">Copy</span></span>`;
     if (plan) chatWireRun(wrap, hd, plan);
     hd.querySelector(".ci-code-copy").addEventListener("click", async (e) => {
       const text = (code || pre).textContent;
@@ -1101,13 +1113,17 @@ function chatDecorateCode(root) {
 function chatWireRun(wrap, hd, plan) {
   const runBtn = hd.querySelector(".ci-code-run"), more = hd.querySelector(".ci-code-more");
   const compOf = () => chatComposerOf.get(wrap.closest(".chat"));
-  const note = (text) => {
+  const note = (text, ok = false) => {
     let n = wrap.querySelector(".ci-code-err");
     if (!text) { if (n) n.remove(); return; }
     if (!n) { n = document.createElement("div"); n.className = "ci-code-err"; hd.after(n); }
+    n.classList.toggle("ci-code-ok", ok);
     n.textContent = text;
   };
-  runBtn.addEventListener("click", async () => {
+  // One line runs at once and the note under the block names the tab and the
+  // cwd it ran in. Several lines first ask the server (dryRun) which tab and
+  // cwd they would go to and show them, with the whole text, in a confirm row.
+  const runNow = async (shell) => {
     const comp = compOf();
     if (!comp || runBtn.dataset.busy || typeof runInShellTab !== "function") return;
     note(null);
@@ -1115,11 +1131,28 @@ function chatWireRun(wrap, hd, plan) {
     runBtn.classList.add("ci-code-running");
     runBtn.textContent = "◌ Run";
     let r;
-    try { r = await runInShellTab(comp.sessionId, plan.shell); } catch { r = { error: "could not open the shell tab" }; }
+    try { r = await runInShellTab(comp.sessionId, plan.shell, shell ? { shell } : {}); } catch { r = { error: "could not open the shell tab" }; }
     delete runBtn.dataset.busy;
     runBtn.classList.remove("ci-code-running");
     runBtn.textContent = "▷ Run";
     if (r && r.error) note(`Not run — ${r.error}`);
+    else if (r) {
+      note(`Ran in ${r.shell} · ${r.cwd || "the agent's folder"}`, true);
+      runBtn.title = `Ran in ${r.shell} · ${r.cwd || "the agent's folder"} — click to run again`;
+    }
+  };
+  if (runBtn) runBtn.addEventListener("click", async () => {
+    if (!plan.shell.includes("\n")) return runNow();
+    const comp = compOf();
+    if (!comp || runBtn.dataset.busy || typeof runInShellTab !== "function") return;
+    note(null);
+    let d;
+    try { d = await runInShellTab(comp.sessionId, plan.shell, { dryRun: true }); } catch { d = { error: "the server did not answer" }; }
+    if (d.error) { note(`Not run — ${d.error}`); return; }
+    chatConfirmRow(wrap, {
+      label: `Run in ${d.shell}${d.created ? " (a new tab)" : ""} in`, cwd: d.cwd || "the agent's folder", text: plan.shell,
+      go: (row) => { row.remove(); runNow(d.created ? undefined : d.shell); },
+    });
   });
   if (!more) return;
   more.addEventListener("click", (e) => {
@@ -1146,34 +1179,45 @@ function chatWireRun(wrap, hd, plan) {
     });
   });
 }
-// The inline confirm under a block before a `!cmd` goes to claude's session:
-// the exact line and the cwd claude runs it in. Enter runs, Esc cancels.
-function chatBangConfirm(wrap, bang, compOf) {
+// The inline confirm row under a block: what will run (the exact line, or the
+// whole multi-line text), where, and Run / Cancel. Enter runs, Esc cancels.
+// go(row) runs it (and removes the row, or says why not).
+function chatConfirmRow(wrap, { label, cwd, text, go }) {
   wrap.querySelector(".ci-code-confirm")?.remove();
-  const comp = compOf();
-  const s = comp && chatSessOf(comp.sessionId);
   const row = document.createElement("div");
-  row.className = "ci-code-confirm";
-  row.innerHTML = `<div class="ci-cc-text">Run in claude's session: <code class="ci-cc-cmd"></code> in <code class="ci-cc-cwd"></code></div><div class="ci-cc-acts"><button class="ci-cc-run" title="Enter">Run</button><button class="ci-cc-cancel" title="Esc">Cancel</button></div>`;
-  row.querySelector(".ci-cc-cmd").textContent = bang;
-  row.querySelector(".ci-cc-cwd").textContent = (s && s.cwd) || "the agent's folder";
+  const multi = text.includes("\n");
+  row.className = `ci-code-confirm${multi ? " ci-cc-multi" : ""}`;
+  row.innerHTML = `<div class="ci-cc-text"><span class="ci-cc-label"></span> <code class="ci-cc-cwd"></code>${multi ? `<pre class="ci-cc-cmd"></pre>` : `: <code class="ci-cc-cmd"></code>`}</div><div class="ci-cc-acts"><button class="ci-cc-run" title="Enter">Run</button><button class="ci-cc-cancel" title="Esc">Cancel</button></div>`;
+  row.querySelector(".ci-cc-label").textContent = label;
+  row.querySelector(".ci-cc-cmd").textContent = text;
+  row.querySelector(".ci-cc-cwd").textContent = cwd;
   wrap.appendChild(row);
   const runB = row.querySelector(".ci-cc-run");
   const done = () => row.remove();
-  const go = () => {
-    const c = compOf(), now = c && chatSessOf(c.sessionId);
-    const st = chatBangState(now);
-    if (!c || st.hidden || st.disabled) { row.querySelector(".ci-cc-text").textContent = st.disabled ? `Not sent — ${st.disabled}` : "Not sent — this agent is not running claude"; runB.remove(); return; }
-    c.run(bang);
-    done();
-  };
-  runB.addEventListener("click", go);
+  runB.addEventListener("click", () => go(row));
   row.querySelector(".ci-cc-cancel").addEventListener("click", done);
   row.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); go(); }
+    if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); go(row); }
     else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(); }
   });
   runB.focus();
+  return row;
+}
+// Before a `!cmd` goes to claude's session: the exact line and the cwd claude
+// runs it in.
+function chatBangConfirm(wrap, bang, compOf) {
+  const comp = compOf();
+  const s = comp && chatSessOf(comp.sessionId);
+  chatConfirmRow(wrap, {
+    label: "Run in claude's session, in", cwd: (s && s.cwd) || "the agent's folder", text: bang,
+    go: (row) => {
+      const c = compOf(), now = c && chatSessOf(c.sessionId);
+      const st = chatBangState(now);
+      if (!c || st.hidden || st.disabled) { row.querySelector(".ci-cc-text").textContent = st.disabled ? `Not sent — ${st.disabled}` : "Not sent — this agent is not running claude"; row.querySelector(".ci-cc-run")?.remove(); return; }
+      c.run(bang);
+      row.remove();
+    },
+  });
 }
 
 // ── The composer: drafts, sending, the outbox ─────────────────────────────

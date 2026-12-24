@@ -233,6 +233,8 @@ npm test
 #                            mints an agent, no pty, no shell tmux session, archived record untouched;
 #                            restore → attaches again; ?shell= must be sh<N> or vim-<ts> (the client's
 #                            shapes) or the upgrade is refused with 400 — no pty, no tmux session;
+#                            a tab whose session name <id>-sh<N> is another agent's id (live or archived — agent
+#                            "pty-b sh4" vs pty-b's sh4) is refused with 409, no pty, no tmux session;
 #                            {type:"input"} on the agent's OWN WS acks its attention (persisted, ackAt stamped), on a
 #                            shell-tab WS it does not, and neither do xterm's terminal-query replies (DA / CPR /
 #                            focus / OSC) on the agent's WS — attaching is not typing;
@@ -594,16 +596,27 @@ npm test
 #                            dialog text deliberately goes in with send-keys -l, NOT the buffer-paste path of
 #                            /message: a paste into claude's dialog field is not proven and the field is one line;
 #                            -l is reliable only for short text, hence the cap); no token → 401)
-#   + test-shell-run.js     (▷ Run on a chat code block — POST /api/sessions/:id/shell-run {text, shell?} (token) at the REAL
-#                            tmux boundary (private socket): server/shell-run.js RUN_CHAR is client/chat.js CHAT_RUN_CHAR character
-#                            for character (the suite reads both); every line printable ASCII / CJK with single spaces, ≤ 20 lines,
-#                            ≤ 2000 chars, else 400 (control chars, U+2028, a tab, zero-widths, Hangul fillers); shell must be
-#                            sh<N> (vim-1, sh0 → 400; absent → the lowest sh<N> with no session); 404 unknown agent, 401 without
-#                            token; the route opens the tab (cwd = the agent's), waits for its prompt, and under withPaneLock
-#                            pastes (bracketed buffer path) + Enter only when the tab's foreground is a shell — the command runs
-#                            once in the tab, nothing reaches the agent's pane, a tab running `sleep` → 409 {busy, command} with
-#                            nothing typed; three lines arrive as ONE bracketed paste then one Enter (a fixture run as "bash"
-#                            logs the raw bytes); the log names agent + tab, never the text or the token)
+#   + test-shell-run.js     (▷ Run on a chat code block — POST /api/sessions/:id/shell-run {text, shell?, dryRun?} (token) at the
+#                            REAL tmux boundary (private socket): server/shell-run.js RUN_CHAR is client/chat.js CHAT_RUN_CHAR
+#                            character for character (the suite reads both); every line printable ASCII / CJK with single spaces,
+#                            no combining mark ((?!\p{M})), no conjoining jamo (U+1160-11FF, U+D7B0-D7FF), no `!` (history
+#                            expansion), no line starting "$ ", ≤ 20 lines, ≤ 2000 chars, else 400; shell is a hint (sh<N>, else
+#                            400); 404 unknown or archived agent (no tmux session made), 401 without token. Typed only into a RUN
+#                            TAB — an sh<N> tab this server process opened for Run (runtime-only, per agent: after a restart a new
+#                            one is opened, an operator's or another device's tab is never typed into), at most 3 per agent (all
+#                            busy → 409 {busy}); a tab name that is another agent's id (live or archived) is skipped. Ready = the
+#                            pane's foreground is a shell AND owns the terminal (ps tpgid == pane pid, async with an injectable
+#                            exec — a `bash -c 'read'` or the `read` builtin at a "$ " prompt is busy), not alternate screen / copy
+#                            mode, the cursor row is a prompt with nothing after the cursor (an operator's unsent text is never
+#                            joined), two looks 150 ms apart agree; ready tab → withPaneLock: paste (bracketed buffer path) +
+#                            Enter, the async guard re-reads the tab, then the lock is held ≤ 1 s until the command took the
+#                            terminal or the prompt came back (two concurrent Runs never share a tab; a duplicate new-session is
+#                            "exists", the next name is picked). Multi-line only into a tab whose shell turned bracketed paste on
+#                            (pipe-pane watches \e[?2004h/l — tmux 3.4 has no format for it): dash → one line runs, several are
+#                            409 {multiline} "multi-line needs a shell with bracketed paste (bash 5.1+, zsh, fish)"; three lines
+#                            arrive as ONE bracketed paste then one Enter (a fixture run as "bash" logs the raw bytes); dryRun
+#                            answers {shell, cwd, created} with nothing typed; the reply names the tab's live cwd; the log names
+#                            agent + tab, never the text or the token)
 #   + test-cursor-state.js  (cursor backend — server/cursor-state.js over real cursor-agent 2026.11.x captures
 #                            and Grok Build 2.0.13 ones (fixtures/cursor/grok-*, cursor-agent's successor: one backend, two
 #                            dialects — cursorDialect = "grok" when the launcher's realpath basename is agent-host|grok,
@@ -1219,12 +1232,16 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #   + test/e2e/m43-run-shell.js (▷ Run on a chat code block — chat.js chatRunPlan / chatWireRun + terminal.js runInShellTab over
 #                            POST /shell-run (test-shell-run.js): a seeded ```bash block → ▷ Run (tooltip "Run in a shell tab: <cmd>",
 #                            a spinner until the route answers, an inline error on failure, no "Sent") makes "Shell 1" the active
-#                            tab with the output on its screen, nothing typed into the agent's pane; a two-line block runs whole in
-#                            the same tab (one run tab per agent, remembered; a busy one → the next free sh<N>); ▾ "Run in claude's
-#                            session (!)" — claude agents, single-line blocks only — opens an inline confirm row with the exact
-#                            `!cmd` and the agent's cwd: Cancel / Esc send nothing, Run / Enter sends the `!cmd` as the idle-only
-#                            outbox entry; with a permission dialog up the item is disabled with the reason as tooltip, while
-#                            working it says "queued until the turn ends"; a cursor agent's block has ▷ Run and no ▾)
+#                            tab with the output on its screen, nothing typed into the agent's pane, and the note under the block
+#                            says "Ran in sh1 · <cwd>"; a two-line block first asks with dryRun and shows a confirm row (the shared
+#                            chatConfirmRow) with the whole text, the tab and its cwd — nothing typed until Run, then both lines in
+#                            the same tab; a console block mixing "$ " prompts with output offers no Run and no ▾ (all lines "$ " →
+#                            prompts dropped; a `!` in the text → no ▷ Run, only the ▾); ▾ "Run in claude's session (!)" —
+#                            claude agents, single-line blocks only — opens the confirm row with the exact `!cmd` and the agent's
+#                            cwd: Cancel / Esc send nothing, Run / Enter sends the `!cmd` as the idle-only outbox entry; with a
+#                            permission dialog up the item is disabled with the reason as tooltip, while working it says "queued
+#                            until the turn ends"; a cursor agent's block has ▷ Run and no ▾. Runs on the shared tmux server like
+#                            every e2e module — the harness has no private-socket option)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

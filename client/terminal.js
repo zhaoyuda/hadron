@@ -377,44 +377,41 @@ function createShellTab() {
   connectShellWs(inst, activeSessionId, shellId);
 }
 
-// ▷ Run from the chat view: type a shell-language code block into the agent's
-// "run" shell tab (POST /shell-run — the server types it only when the tab's
-// foreground is a shell at its prompt) and show that tab. One run tab per agent,
-// remembered across reloads; when the server says it is busy (a command still
-// running there) a fresh tab is tried instead. Resolves { shell } or { error }.
-async function runInShellTab(sid, text) {
+// ▷ Run from the chat view: POST /shell-run types a shell-language code block
+// into one of the agent's RUN TABS — sh<N> tabs the server opened for Run
+// itself, typed into only when the shell there is at an empty prompt (a busy
+// one makes the server use another run tab or open one, at most 3 per agent).
+// The tab Run last used is sent as a hint; the server answers the tab it
+// typed into, and that tab is shown. `dryRun` asks which tab and cwd it would
+// use and types nothing. Resolves { shell, cwd, created } or { error, multiline? }.
+async function runInShellTab(sid, text, { dryRun = false, shell: want } = {}) {
   if (!openTabsPerSession[sid]) openTabsPerSession[sid] = new Set();
   const open = openTabsPerSession[sid];
   const memKey = `hadron-run-tab-${sid}`;
-  let remembered = null;
-  try { remembered = parseInt(localStorage.getItem(memKey), 10); } catch {}
-  const tried = new Set();
-  const fresh = () => { let n = 1; while (open.has(`shell:${n}`) || tried.has(n)) n++; return n; };
-  let n = Number.isInteger(remembered) && remembered > 0 && open.has(`shell:${remembered}`) ? remembered : null;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    if (n === null) n = fresh();
-    tried.add(n);
-    let r, j = {};
-    try {
-      r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/shell-run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, shell: `sh${n}` }) });
-      j = await r.json().catch(() => ({}));
-    } catch { return { error: "the server did not answer — nothing was typed" }; }
-    if (r.status === 409 && j.busy) { n = null; continue; }
-    if (!r.ok) return { error: j.error || `HTTP ${r.status}` };
-    try { localStorage.setItem(memKey, String(n)); } catch {}
-    const shellId = `shell:${n}`;
-    open.add(shellId);
-    if (sid === activeSessionId) {
-      if (!shellInstances.has(`${sid}:${shellId}`)) {
-        const inst = makeShellInstance(sid, shellId, `sh${n}`, { connect: false });
-        switchTab(shellId);
-        connectShellWs(inst, sid, shellId);
-      } else switchTab(shellId);
-    } else if (!shellInstances.has(`${sid}:${shellId}`)) makeShellInstance(sid, shellId, `sh${n}`);
-    saveUIState();
-    return { shell: j.shell };
-  }
-  return { error: "every shell tab tried is running a command — nothing was typed" };
+  let hint = want;
+  if (!hint) { try { const m = localStorage.getItem(memKey); if (/^sh[1-9]\d{0,2}$/.test(m || "")) hint = m; } catch {} }
+  let r, j = {};
+  try {
+    r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/shell-run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, ...(hint ? { shell: hint } : {}), ...(dryRun ? { dryRun: true } : {}) }) });
+    j = await r.json().catch(() => ({}));
+  } catch { return { error: "the server did not answer — nothing was typed" }; }
+  if (!r.ok) return { error: j.error || `HTTP ${r.status}`, ...(j.multiline ? { multiline: true } : {}) };
+  if (dryRun) return { shell: j.shell, cwd: j.cwd, created: j.created };
+  const m = /^sh(\d+)$/.exec(j.shell || "");
+  if (!m) return { error: "the server named no tab" };
+  try { localStorage.setItem(memKey, j.shell); } catch {}
+  const n = Number(m[1]);
+  const shellId = `shell:${n}`;
+  open.add(shellId);
+  if (sid === activeSessionId) {
+    if (!shellInstances.has(`${sid}:${shellId}`)) {
+      const inst = makeShellInstance(sid, shellId, `sh${n}`, { connect: false });
+      switchTab(shellId);
+      connectShellWs(inst, sid, shellId);
+    } else switchTab(shellId);
+  } else if (!shellInstances.has(`${sid}:${shellId}`)) makeShellInstance(sid, shellId, `sh${n}`);
+  saveUIState();
+  return { shell: j.shell, cwd: j.cwd, created: j.created };
 }
 
 // One shell tab: xterm + container + its WebSocket. Shared by createShellTab

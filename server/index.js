@@ -5,7 +5,7 @@ import { WebSocketServer } from "ws";
 import { spawn } from "node-pty";
 import { fileURLToPath } from "url";
 import { dirname, join, basename, relative } from "path";
-import { execSync, execFileSync, spawn as cpSpawn } from "child_process";
+import { execSync, execFileSync, execFile as execFileCb, spawn as cpSpawn } from "child_process";
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch as fsWatch, chmodSync, unlinkSync, mkdtempSync, mkdirSync, rmSync, renameSync, realpathSync } from "fs";
 import { connect as netConnect } from "net";
 import { networkInterfaces, hostname, tmpdir, homedir } from "os";
@@ -34,7 +34,7 @@ import { startHeartbeat } from "./heartbeat.js";
 import { readQuota } from "./quota.js";
 import { CursorRuntimeTracker, cursorIsUp, cursorStore, cursorTranscriptFor } from "./cursor-resume.js";
 import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, exchangesFromGrokExport, grokExport } from "./handoff.js";
-import { shellRunError, RUN_SHELL_NAME_RE } from "./shell-run.js";
+import { shellRunError, RUN_SHELL_NAME_RE, terminalOwner, promptRowOk, splitAtCell, pasteModeOf, PASTE_WATCH_PERL } from "./shell-run.js";
 import { validateCheckpoint, safeCheckpoint, verifyHookClaim, applyHookClaim } from "./checkpoint.js";
 import { createConversation, readConversation, backfillBefore, conversationWire, conversationIdFor, validateDraftPatch, safeDraft, draftEmpty, PAGE_MAX, PAGE_DEFAULT, MAX_LINE } from "./conversation.js";
 import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX } from "./outbox.js";
@@ -649,6 +649,11 @@ const SHELL_NAME_RE = /^(sh\d+|vim-\d+)$/;
 // tmux-name suffix → agent id: the full suffix if that is a known agent (live
 // or archived on disk — an archived "foo-vim-3" whose session outlived the
 // archive must adopt as itself, not as foo), else with the suffix stripped.
+// True when `id` is an agent of its own — live, or archived with its record on
+// disk — so hadron-<ws>-<id> is that agent's session, never another's tab.
+function agentIdTaken(id) {
+  return sessions.has(id) || (isValidId(id) && !!loadAgent(id));
+}
 function agentIdFromSuffix(suffix) {
   return sessions.has(suffix) || (isValidId(suffix) && loadAgent(suffix)) ? suffix : suffix.replace(SUB_SESSION_SUFFIX_RE, "");
 }
@@ -2769,7 +2774,7 @@ async function deliverToPane(tmuxName, text, enter = true, guard = null, beforeE
   try {
     writeFileSync(file, text);
     await tmuxAsync(["load-buffer", "-b", buf, file]);
-    const shell = guard ? guard() : null;
+    const shell = guard ? await guard() : null;
     if (shell) throw Object.assign(new Error(`pane is a ${shell} prompt`), { shell });
     await tmuxAsync(["paste-buffer", "-p", "-d", "-b", buf, "-t", tmuxName]);
   } catch (e) {
@@ -3451,70 +3456,220 @@ app.delete("/api/sessions/:id/shells/:shellName", (req, res) => {
 });
 
 // ▷ Run from the chat view (server/shell-run.js): type a shell-language code
-// block into one of the agent's shell tabs (sh<N>, created in the agent's cwd
-// when missing) and press Enter — never into the agent's own pane. Typed only
-// when the tab's foreground process is a shell; anything else there (a `sleep`,
-// vim, a REPL) → 409 busy, and the client opens a fresh tab. The text goes
-// through the same buffer + bracketed paste as /message, so a multi-line block
-// is one paste. Logs name the agent and the tab, never the text.
+// block into a RUN TAB of the agent and press Enter — never into the agent's own
+// pane, never into a tab the operator (or another device) opened. A run tab is
+// an sh<N> session this route created itself, remembered here per agent
+// (runtime only: after a restart a leftover sh<N> is an ordinary tab and Run
+// opens a new one), at most RUN_TABS_MAX per agent. It is typed into only when
+// its shell is at its prompt, reading:
+//   - the foreground command is a shell, no alternate screen, no copy mode;
+//   - the pane's own shell owns the terminal (ps tpgid == pane_pid — a nested
+//     `bash -c 'read …'`, `su`, a script reading stdin all fail it);
+//   - the cursor row is a prompt with nothing typed after it (promptRowOk),
+//     the same over two reads 150 ms apart;
+//   - the shell has not switched bracketed paste off since its last prompt.
+// Several lines go only to a shell that turned bracketed paste on (its \e[?2004h
+// is watched by a pipe-pane filter set up when the tab is created): without it
+// every newline runs the line so far and line 2 could answer line 1's prompt —
+// 409 { multiline } then. After Enter the pane lock is held (≤ 1 s) until the
+// command took the terminal or the prompt came back, so a second Run is never
+// typeahead behind the first. No ready run tab → a new one, or 409 busy at the
+// cap. `dryRun` answers which tab and cwd it would use and types nothing.
+// Logs name the agent and the tab, never the text.
+const RUN_TABS_MAX = 3;
+const runTabs = new Map(); // agent id → Map<shell, { stateFile, prompts: Set, creating? }>
+let runTabDir = null;
+function runTabFiles() {
+  if (!runTabDir) {
+    runTabDir = mkdtempSync(join(tmpdir(), "hadron-run-")); // 0700
+    writeFileSync(join(runTabDir, "watch.pl"), `${PASTE_WATCH_PERL}\n`, { mode: 0o600 });
+    process.on("exit", () => { try { rmSync(runTabDir, { recursive: true, force: true }); } catch {} });
+  }
+  return runTabDir;
+}
+function dropRunTab(id, shell) {
+  const tabs = runTabs.get(id);
+  const t = tabs && tabs.get(shell);
+  if (!t) return;
+  tabs.delete(shell);
+  if (!tabs.size) runTabs.delete(id);
+  try { rmSync(t.stateFile, { force: true }); } catch {}
+}
+const execPs = (cmd, args) => new Promise((ok, fail) => execFileCb(cmd, args, { timeout: 2000, encoding: "utf-8" }, (e, out) => (e ? fail(e) : ok(out))));
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// One look at the tab: { ok, row, x, line, cwd } or { busy: reason } or
+// { multiline: true } (ready for one line, not for several).
+async function runTabLook(tmuxName, tab) {
+  let f;
+  try {
+    f = (await tmuxAsync(["display-message", "-t", tmuxName, "-p", "#{pane_pid}\t#{pane_current_command}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_in_mode}\t#{history_size}\t#{pane_current_path}"], { timeout: 2000 })).replace(/\n$/, "").split("\t");
+  } catch { return { busy: "the tab could not be read" }; }
+  const [pid, cmd, cx, cy, alt, mode, hist, cwd] = f;
+  if (!isShellCmd(cmd)) return { busy: `running ${cmd || "(unknown)"}` };
+  if (alt === "1") return { busy: "a full-screen program is up" };
+  if (mode === "1") return { busy: "in copy mode" };
+  const own = await terminalOwner(pid, execPs);
+  if (!own.owns) {
+    let prog = "";
+    if (own.tpgid > 0) { try { prog = (await execPs("ps", ["-o", "comm=", "-p", String(own.tpgid)])).trim(); } catch {} }
+    return { busy: `${basename(prog) || "a program"} is reading the terminal` };
+  }
+  let row = "";
+  try { row = (await tmuxAsync(["capture-pane", "-p", "-t", tmuxName, "-S", cy, "-E", cy], { timeout: 2000 })).replace(/\n$/, ""); }
+  catch { return { busy: "the tab could not be read" }; }
+  const x = Number(cx);
+  const prompt = promptRowOk(row, x, tab.prompts);
+  let paste = "unknown";
+  try { paste = pasteModeOf(readFileSync(tab.stateFile, "utf-8")); } catch {}
+  return { prompt, row, x, line: Number(hist) + Number(cy), cwd, paste };
+}
+async function runTabReady(tmuxName, tab, multiline) {
+  const a = await runTabLook(tmuxName, tab);
+  if (a.busy) return a;
+  if (!a.prompt) return { busy: "not at an empty prompt" };
+  await sleepMs(150);
+  const b = await runTabLook(tmuxName, tab);
+  if (b.busy) return b;
+  if (!b.prompt || b.row !== a.row || b.x !== a.x || b.line !== a.line) return { busy: "not at an empty prompt" };
+  if (b.paste === "off") return { busy: "the shell is not at its line editor" };
+  if (multiline && b.paste !== "on") return { multiline: true, cwd: b.cwd };
+  return { ok: true, ...b };
+}
+// After Enter: hold until the command owns the terminal or a prompt is back on
+// a later line (bounded).
+async function runTabSettle(tmuxName, tab, line) {
+  for (const t0 = Date.now(); Date.now() - t0 < 1000; await sleepMs(50)) {
+    const l = await runTabLook(tmuxName, tab);
+    if (l.busy || (l.prompt && l.line !== line)) return;
+  }
+}
+
 app.post("/api/sessions/:id/shell-run", async (req, res) => {
   const { id } = req.params;
   if (!isValidId(id)) return res.status(400).json({ error: "invalid id" });
   const s = sessions.get(id);
   if (!s) return res.status(404).json({ error: "session not found" });
-  const { text } = req.body || {};
-  let { shell } = req.body || {};
+  const { text, shell: hint, dryRun } = req.body || {};
   const bad = shellRunError(text);
   if (bad) return res.status(400).json({ error: bad });
-  if (shell === undefined) {
-    // No tab named: the lowest sh<N> with no tmux session — a new tab.
-    const names = new Set(((await tmuxSafeAsync(["ls", "-F", "#{session_name}"])) || "").split("\n"));
-    let n = 1;
-    while (names.has(`${TMUX_PREFIX}-${id}-sh${n}`)) n++;
-    shell = `sh${n}`;
-  }
-  if (typeof shell !== "string" || !RUN_SHELL_NAME_RE.test(shell)) return res.status(400).json({ error: "shell must be a shell tab name (sh1, sh2, …)" });
-  const tmuxName = `${TMUX_PREFIX}-${id}-${shell}`;
-  let created;
-  try { created = await ensureTmuxSessionByName(tmuxName, resolveAgentCwd(s)); }
-  catch (e) { return res.status(503).json({ error: isTmuxTimeout(e) ? "tmux is busy — try again" : "the shell tab could not be opened" }); }
-  const fgOf = async () => {
-    try { return (await tmuxAsync(["display-message", "-t", tmuxName, "-p", "#{pane_current_command}"], { timeout: 2000 })).trim(); }
-    catch { return ""; }
+  if (hint !== undefined && (typeof hint !== "string" || !RUN_SHELL_NAME_RE.test(hint))) return res.status(400).json({ error: "shell must be a shell tab name (sh1, sh2, …)" });
+  const multiline = text.includes("\n");
+  const nameOf = (sh) => `${TMUX_PREFIX}-${id}-${sh}`;
+  const deliver = async (sh, tab, ready) => {
+    const tmuxName = nameOf(sh);
+    // Re-read right before the paste (gate 1 again): a command started in the
+    // tab between the check and the buffer landing gets nothing typed into it.
+    const guard = async () => {
+      const l = await runTabLook(tmuxName, tab);
+      return l.busy ? l.busy : !l.prompt ? "not at an empty prompt" : null;
+    };
+    try { await deliverToPane(tmuxName, text, true, guard); }
+    catch (e) { if (e.shell) return { busy: e.shell }; throw e; }
+    await runTabSettle(tmuxName, tab, ready.line);
+    return { ok: true, cwd: ready.cwd };
   };
-  if (created) {
-    // A fresh shell: wait (bounded) for its prompt so the paste meets a line
-    // editor that is reading, not the rc files still running.
-    for (let t0 = Date.now(); Date.now() - t0 < 3000;) {
-      let out = "";
-      try { out = await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 }); } catch {}
-      if (out.trim()) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-  }
+  const answer = (sh, created, r) => {
+    console.log(`[shell-run] ${id}: ${dryRun ? "dry run →" : `typed ${text.split("\n").length} line(s) into`} ${sh}${created ? " (new run tab)" : ""}`);
+    res.json({ ok: true, shell: sh, created, cwd: r.cwd || resolveAgentCwd(s), ...(dryRun ? { dryRun: true } : {}) });
+  };
+  const multilineRefusal = (sh) => {
+    console.log(`[shell-run] ${id}: ${sh} has no bracketed paste — several lines refused`);
+    res.status(409).json({ error: "multi-line needs a shell with bracketed paste (bash 5.1+, zsh, fish) — run the lines one at a time", multiline: true, shell: sh });
+  };
   try {
-    const result = await withPaneLock(tmuxName, async () => {
-      const fg = await fgOf();
-      if (!isShellCmd(fg)) return { busy: fg || "(unknown)" };
-      // Re-read right before the paste: a command started from the tab between
-      // the check and the buffer landing gets nothing typed into it.
-      let latest = fg;
-      const guard = () => {
-        latest = (tmuxSafe(["display-message", "-t", tmuxName, "-p", "#{pane_current_command}"]) || "").trim();
-        return isShellCmd(latest) ? null : latest || "(unknown)";
-      };
-      try { await deliverToPane(tmuxName, text, true, guard); }
-      catch (e) { if (e.shell) return { busy: e.shell }; throw e; }
-      return { ok: true };
-    });
-    if (result.busy) {
-      console.log(`[shell-run] ${id}: ${shell} is busy (${result.busy}) — nothing typed`);
-      return res.status(409).json({ error: `${shell} is running ${result.busy}`, busy: true, shell, command: result.busy });
+    // Forget run tabs whose session is gone (closed, or exited).
+    let tabs = runTabs.get(id);
+    if (tabs) {
+      const live = new Set(((await tmuxSafeAsync(["ls", "-F", "#{session_name}"])) || "").split("\n"));
+      for (const [sh, t] of [...tabs]) if (!t.creating && !live.has(nameOf(sh))) dropRunTab(id, sh);
+      tabs = runTabs.get(id);
     }
-    console.log(`[shell-run] ${id}: typed ${text.split("\n").length} line(s) into ${shell}${created ? " (new tab)" : ""}`);
-    res.json({ ok: true, shell, created });
+    const order = tabs ? [...tabs.keys()].filter((sh) => !tabs.get(sh).creating && !agentIdTaken(`${id}-${sh}`)) : [];
+    if (hint && order.includes(hint)) order.splice(order.indexOf(hint), 1), order.unshift(hint);
+    const why = [];
+    for (const sh of order) {
+      const tab = tabs.get(sh);
+      const r = await withPaneLock(nameOf(sh), async () => {
+        const ready = await runTabReady(nameOf(sh), tab, multiline);
+        if (!ready.ok || dryRun) return ready;
+        return deliver(sh, tab, ready);
+      });
+      if (r.multiline) return multilineRefusal(sh);
+      if (r.ok) return answer(sh, false, r);
+      why.push(`${sh} ${r.busy}`);
+    }
+    const count = runTabs.get(id)?.size || 0;
+    if (count >= RUN_TABS_MAX) {
+      console.log(`[shell-run] ${id}: all ${count} run tabs are busy — nothing typed`);
+      return res.status(409).json({ error: `all ${count} run tabs are busy (${why.join("; ") || "opening"})`, busy: true });
+    }
+    // A new run tab: the lowest sh<N> with no tmux session that is no agent's
+    // own id. Reserved before the first await, so two Runs at once get two tabs.
+    const taken = new Set(((await tmuxSafeAsync(["ls", "-F", "#{session_name}"])) || "").split("\n"));
+    const pick = () => {
+      const mine = runTabs.get(id);
+      for (let n = 1; n < 1000; n++) {
+        const sh = `sh${n}`;
+        if (!taken.has(nameOf(sh)) && !(mine && mine.has(sh)) && !agentIdTaken(`${id}-${sh}`)) return sh;
+      }
+      return null;
+    };
+    if (dryRun) {
+      const sh = pick();
+      if (!sh) return res.status(409).json({ error: "no free shell tab name", busy: true });
+      return answer(sh, true, { cwd: resolveAgentCwd(s) });
+    }
+    if ((runTabs.get(id)?.size || 0) >= RUN_TABS_MAX) return res.status(409).json({ error: `all ${RUN_TABS_MAX} run tabs are busy`, busy: true });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const sh = pick();
+      if (!sh) return res.status(409).json({ error: "no free shell tab name", busy: true });
+      const tmuxName = nameOf(sh);
+      const dir = runTabFiles();
+      const tab = { stateFile: join(dir, `${id}-${sh}-${randomBytes(4).toString("hex")}`), prompts: new Set(), creating: true };
+      if (!runTabs.has(id)) runTabs.set(id, new Map());
+      runTabs.get(id).set(sh, tab);
+      const r = await withPaneLock(tmuxName, async () => {
+        const cwd = resolveAgentCwd(s) || WORKSPACE;
+        try { await createTmuxSessionAsync(tmuxName, cwd); }
+        catch (e) {
+          // Someone else's session by that name appeared meanwhile: it is not a
+          // run tab (never ours) — pick another name.
+          if (/duplicate session/i.test(String(e.message))) return { duplicate: true };
+          return { error: e };
+        }
+        writeFileSync(tab.stateFile, "", { mode: 0o600 });
+        await tmuxSafeAsync(["pipe-pane", "-O", "-t", tmuxName, shellQuoteArgv(["exec", "perl", join(dir, "watch.pl"), tab.stateFile])]);
+        await applyAgentEnvAsync(tmuxName, cwd);
+        await tmuxSafeAsync(["set-window-option", "-t", tmuxName, "window-size", "smallest"]);
+        tab.creating = false;
+        // Wait (bounded) for the fresh shell's prompt; once its line editor
+        // switched bracketed paste on, the row it drew is its prompt.
+        let ready = { busy: "the shell did not reach its prompt" };
+        for (const t0 = Date.now(); Date.now() - t0 < 5000; await sleepMs(100)) {
+          const l = await runTabLook(tmuxName, tab);
+          if (!l.busy && l.paste === "on" && l.row.trim() && !l.prompt) {
+            const [before, after] = splitAtCell(l.row, l.x);
+            if (!after.trim() && before.trim()) tab.prompts.add(before.trimEnd());
+          }
+          ready = await runTabReady(tmuxName, tab, multiline);
+          if (ready.ok && (!multiline || ready.paste === "on")) break;
+          // a shell that has not switched paste on yet may still do so
+          if (ready.multiline && Date.now() - t0 > 1500) break;
+        }
+        if (!ready.ok) return ready;
+        return deliver(sh, tab, ready);
+      });
+      if (r.duplicate) { dropRunTab(id, sh); taken.add(tmuxName); continue; }
+      if (r.error) { dropRunTab(id, sh); return res.status(503).json({ error: isTmuxTimeout(r.error) ? "tmux is busy — try again" : "the shell tab could not be opened" }); }
+      if (r.multiline) return multilineRefusal(sh);
+      if (r.ok) return answer(sh, true, r);
+      console.log(`[shell-run] ${id}: new run tab ${sh} not ready (${r.busy}) — nothing typed`);
+      return res.status(409).json({ error: `${sh}: ${r.busy}`, busy: true, shell: sh });
+    }
+    return res.status(503).json({ error: "the shell tab could not be opened" });
   } catch (e) {
-    console.warn(`[shell-run] ${id}: typing into ${shell} failed (${e.pasted ? "after the paste" : "before the paste"})`);
+    console.warn(`[shell-run] ${id}: typing failed (${e.pasted ? "after the paste" : "before the paste"})`);
     res.status(500).json({ error: e.pasted ? "the command was pasted but Enter may not have landed — the shell tab shows where it is" : "the command could not be typed", ...(e.pasted ? { pasted: true } : {}) });
   }
 });
@@ -4457,6 +4612,16 @@ server.on("upgrade", (request, socket, head) => {
     const sid = url.searchParams.get("session") || "planner";
     console.warn(`[ws] refusing terminal upgrade for ${isValidId(sid) ? sid : "<invalid id>"}: invalid shell name`);
     socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  // A well-formed tab name can still name another agent's OWN session: agent
+  // "foo sh1" has the id foo-sh1, its session is hadron-<ws>-foo-sh1 — exactly
+  // foo's tab sh1. Refused while that id is a live agent or a record on disk.
+  if (shellParam && agentIdTaken(`${url.searchParams.get("session") || "planner"}-${shellParam}`)) {
+    const sid = url.searchParams.get("session") || "planner";
+    console.warn(`[ws] refusing terminal upgrade for ${isValidId(sid) ? sid : "<invalid id>"}: tab ${shellParam} is another agent's session`);
+    socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
     socket.destroy();
     return;
   }
