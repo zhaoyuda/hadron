@@ -91,7 +91,7 @@ function readDialog(lines, end, kind) {
 }
 
 export function detectCodexState(rawLines, opts = {}) {
-  const lines = clipRows(rawLines).map((l) => l.replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.trimEnd());
   const title = codexTitle(opts.title);
   const end = lastDrawn(lines);
   if (end < 0) return { state: "unknown" };
@@ -122,7 +122,7 @@ export function detectCodexState(rawLines, opts = {}) {
 
   const first = lines[hi + 1].match(PROMPT_RE)[1] ?? "";
   const rest = lines.slice(hi + 2, lo).map((r) => r.replace(/^ {2}/, ""));
-  let text = [first, ...rest].join("\n").replace(/\s+$/, "");
+  let text = [first, ...rest].join("\n").trimEnd();
   if (CODEX_PLACEHOLDERS.includes(text.trim())) text = "";
   let footer = null;
   if (lines[lo + 1] && /\S/.test(lines[lo + 1])) {

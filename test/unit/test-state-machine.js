@@ -192,6 +192,136 @@ console.log("\n[a stale indicator at the prompt holds working only while it move
   ok(T(m, { cmd: "node", snap: a })?.state === undefined, "the stale row back counts as moving once");
 }
 
+console.log("\n[stale settle over real captures (review 2026-12-24)]");
+{
+  const { readFileSync } = await import("fs");
+  const SD = await import("../../server/state-detector.js");
+  const { detectState } = SD;
+  // contentHashOf: the hash _pollOnce compares between polls (the last 20 DRAWN rows)
+  const contentHashOf = SD.contentHashOf ?? ((rows) => { let h = 0; const s = rows.slice(-20).join("\n"); for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0; return h; });
+  const fx = (n) => readFileSync(new URL(`./fixtures/state-detector/${n}.txt`, import.meta.url), "utf-8").split("\n");
+  const spin = fx("idle-stale-thinking-above-prompt"); // "✢ Spelunking… (32s · 1.8k tokens)" above the box
+  const at = (s) => spin.map((l) => l.replace("(32s", `(${s}s`));
+  const blank = (rows, n) => [...rows, ...Array(n).fill("")];
+  const promptOnly = spin.filter((l) => !l.startsWith("✢"));
+  const strongTool = ["● Bash(npm test)", "  ⎿  Running… (3s)", "", "─".repeat(40), "❯ ", "─".repeat(40)];
+  function detector(id, session, opts = {}) {
+    const det = new StateDetector(id, session, { poll: false, ...opts });
+    det.stateEnteredAt = 0;
+    let last = null;
+    det.feed = (rows, cmd = "claude") => {
+      const h = contentHashOf(rows);
+      const changed = last !== null && last !== h;
+      last = h;
+      det.stateEnteredAt = 0;
+      det._applySnap(cmd, detectState(rows), changed);
+    };
+    return det;
+  }
+
+  // Codex #5: a ticking spinner above the box with 24 blank rows under the drawn
+  // content — the hash covers drawn rows, so idle moves to working.
+  {
+    const s = { id: "sm-tick-blank", state: "idle", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s);
+    for (let i = 0; i < 4; i++) det.feed(blank(at(40 + i), 24));
+    ok(s.state === "working", `idle + a ticking spinner over 24 blank rows → working (${s.state})`);
+  }
+  // …and the reducer itself counts a moving spinner row as movement while idle.
+  {
+    const m = machine("idle");
+    let d = null;
+    for (let i = 0; i < 3 && !d?.state; i++) d = T(m, { cmd: "node", snap: { ...sThinkStale, evidence: `✻ Pondering… (${i}s)` } });
+    ok(d?.state === "working", "idle, content hash unchanged, the stale row's evidence moving → working");
+  }
+
+  // Codex #12: both transitions over real captures — idle → working while it
+  // ticks, working → done once the same row stops moving (staleSettleThreshold
+  // passed through StateDetector).
+  {
+    const s = { id: "sm-both", state: "idle", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 10 });
+    det.feed(at(1));
+    det.feed(at(2));
+    ok(s.state === "working", `a ticking capture moves idle → working (${s.state})`);
+    for (let i = 3; i < 40; i++) det.feed(at(i));
+    ok(s.state === "working", "…and holds it for 40 ticking polls");
+    let doneAt = -1;
+    for (let i = 0; i < 40 && doneAt < 0; i++) { det.feed(at(39)); if (s.state === "done") doneAt = i + 1; }
+    ok(doneAt === 10, `the same capture, unmoving, settles to done at staleSettleThreshold 10 (at ${doneAt})`);
+    ok(s.attentionRev === 1, `…raised once (rev ${s.attentionRev})`);
+    ok(det.staleSettledOnScreen === true, "…the settled-from-stale done is flagged while its row is on screen");
+    det.feed(promptOnly);
+    ok(det.staleSettledOnScreen === false, "…and no longer once the row is gone");
+  }
+  // The default is 120 polls (two minutes of an unmoving spinner).
+  {
+    const m = machine("working");
+    const snap = { ...sThinkStale, evidence: "✻ Pondering… (2m 3s)" };
+    let doneAt = -1;
+    for (let i = 0; i <= 125 && doneAt < 0; i++) { const d = T(m, { cmd: "node", snap }); if (d?.state === "done") doneAt = i; }
+    ok(doneAt === 120, `staleSettleThreshold defaults to 120 polls (done at ${doneAt})`);
+    const det = new StateDetector("sm-default", { id: "sm-default", state: "idle" }, { poll: false });
+    ok(det.staleSettleThreshold === (Number(process.env.HADRON_STALE_SETTLE_POLLS) || 120), `StateDetector carries it (${det.staleSettleThreshold})`);
+  }
+
+  // Codex #1: an old spinner above a live "Waiting for N background agents" wait
+  // never settles the wait.
+  {
+    const rows = ["✻ Thinking… (9s)", ...fx("working-background-agents-spinner-prompt")];
+    const s = { id: "sm-wait-under-spin", state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 10 });
+    for (let i = 0; i < 60; i++) det.feed(rows);
+    ok(s.state === "working" && s.substatus?.type === "agents", `old spinner over a live wait, 60 frozen polls → working [agents] (${s.state} [${s.substatus?.type}])`);
+  }
+
+  // Codex #6: the stale streak and the prompt debounce are separate counters, and
+  // a shell / non-agent / content-change tick interrupts the streak.
+  {
+    const m = machine("working");
+    const snap = { ...sThinkStale, evidence: "✻ Pondering… (5s)" };
+    for (let i = 0; i < 12; i++) T(m, { cmd: "node", snap });
+    ok(T(m, { cmd: "node", snap: sPrompt }) === null, "12 frozen stale polls then ONE plain prompt poll → no done (the prompt debounce starts at 1)");
+    let d = null;
+    for (let i = 0; i < 7; i++) d = T(m, { cmd: "node", snap: sPrompt });
+    ok(d?.state === "done", "…the 8th prompt poll settles it");
+  }
+  for (const [label, tick] of [["a changing python foreground", { cmd: "python", snap: sInconclusive, contentChanged: true }], ["a shell foreground", { cmd: "zsh", snap: sPrompt }], ["a content change", { cmd: "node", snap: { ...sThinkStale, evidence: "✻ Pondering… (5s)" }, contentChanged: true }]]) {
+    const m = machine("working", { staleSettleThreshold: 30 });
+    const snap = { ...sThinkStale, evidence: "✻ Pondering… (5s)" };
+    for (let i = 0; i < 30; i++) T(m, { cmd: "node", snap });
+    T(m, tick);
+    ok(T(m, { cmd: "node", snap })?.state !== "done", `29 unmoving polls, ${label}, the row again → no done (streak restarted)`);
+  }
+
+  // Opus O1: a freeze settles to done; claude drawing again and ending the turn
+  // is the SAME turn — one raise in total, and the return to working never acks
+  // the operator's unread raise. Both orders of the operator's ack.
+  for (const ackFirst of [false, true]) {
+    const s = { id: `sm-o1-${ackFirst}`, state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) det.feed(at(77));
+    ok(s.state === "done" && s.attentionRev === 1, `${ackFirst ? "acked" : "unread"}: a frozen spinner settles to done, raised (rev ${s.attentionRev})`);
+    if (ackFirst) { s.ackRev = 1; }
+    det.feed(strongTool);
+    ok(s.state === "working" && s.ackRev === (ackFirst ? 1 : 0), `…claude draws a tool again → working, ackRev untouched (${s.ackRev})`);
+    for (let i = 0; i < 10; i++) det.feed(promptOnly);
+    ok(s.state === "done" && s.attentionRev === 1, `…the turn ends → done with no second raise (rev ${s.attentionRev})`);
+    det.feed(strongTool);
+    ok(s.state === "working" && s.ackRev === 1, `…the next turn is an ordinary one: working acks the raise (ackRev ${s.ackRev})`);
+    for (let i = 0; i < 10; i++) det.feed(promptOnly);
+    ok(s.attentionRev === 2, `…and its done raises (rev ${s.attentionRev})`);
+  }
+  {
+    const s = { id: "sm-o1-blocked", state: "working", attentionRev: 0, ackRev: 0 };
+    const det = detector(s.id, s, { staleSettleThreshold: 5 });
+    for (let i = 0; i < 6; i++) det.feed(at(77));
+    const dlg = fx("blocked-dialog-bash-v2");
+    det.feed(dlg); det.feed(dlg);
+    ok(s.state === "blocked" && s.attentionRev === 2, `a dialog after a stale-settled done raises as usual (${s.state} rev ${s.attentionRev})`);
+  }
+}
+
 console.log("\n[reply text quoting claude's status rows (synthetic screens)]");
 {
   const { readFileSync } = await import("fs");

@@ -116,8 +116,13 @@ function findOptions(lines) {
  */
 export function parseDialog(rawLines) {
   if (!Array.isArray(rawLines) || !rawLines.length) return null;
-  const lines = clipRows(rawLines).map((l) => l.replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.trimEnd());
   while (lines.length && !lines[lines.length - 1]) lines.pop();
+  // The rows as captured (unclipped): the dialog's identity (key, render) is
+  // its whole text — two dialogs that differ only past a row's MAX_ROW clip,
+  // the 240-char line clip or the body's line cap are different dialogs, and
+  // the answer route must never type into the other one.
+  const full = rawLines.slice(0, lines.length).map((l) => String(l ?? "").trimEnd());
   const opt = findOptions(lines);
   if (!opt) return null;
 
@@ -142,6 +147,7 @@ export function parseDialog(rawLines) {
   let body = lines.slice(top, opt.start);
   const firstRule = body.findIndex((l) => SOLID_RULE_RE.test(l));
   if (firstRule >= 0) body = body.slice(firstRule + 1);
+  const bodyFrom = firstRule >= 0 ? top + firstRule + 1 : top;
   body = body.filter((l) => !TIP_RE.test(l));
   while (body.length && !body[0].trim()) body.shift();
   while (body.length && !body[body.length - 1].trim()) body.pop();
@@ -200,10 +206,12 @@ export function parseDialog(rawLines) {
   // size cap: drop sections from the top until the wire form fits
   while (JSON.stringify(dialog).length > DIALOG_MAX_BYTES && dialog.sections.length > 1) { dialog.sections.shift(); dialog.truncated = true; }
   if (JSON.stringify(dialog).length > DIALOG_MAX_BYTES && dialog.sections.length) { const s = dialog.sections[0]; s.text = `${s.text.slice(0, 2000)}…`; dialog.truncated = true; }
-  dialog.key = hash([bodyText, ...opt.options.map((o) => `${o.n}:${o.label}:${o.detail || ""}`), hintText].join("\n"));
+  // the selection marker is no part of it (it moves): ❯ becomes the blank it covers
+  const identity = full.slice(bodyFrom, opt.end + 1).filter((l) => !TIP_RE.test(l)).map((l) => l.replace(/^(\s*)❯(?=\s)/, "$1 "));
+  dialog.key = hash([bodyText, ...opt.options.map((o) => `${o.n}:${o.label}:${o.detail || ""}`), hintText, ...identity].join("\n"));
   // `render` is the whole screen: the same dialog drawn again (a retried tool,
   // the ❯ moved) keeps its key and changes its render — the detector uses it
   // to tell "still the showing that was answered" from "shown again"
-  dialog.render = hash(lines.join("\n"));
+  dialog.render = hash(full.join("\n"));
   return dialog;
 }

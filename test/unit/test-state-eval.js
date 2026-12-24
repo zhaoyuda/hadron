@@ -88,6 +88,8 @@ const EXPECTED = {
   // is not the report — the rendered report is `⏺ Agent "<name>" finished · <dur>`
   "working-agents-narration-finished":        { state: "working", promptVisible: true, substatus: { type: "agents" } },
   "working-local-agents":                  { state: "working", substatus: { type: "agents" } },
+  // the box's top border carries the session's name ("──── refactor-auth ────")
+  "working-local-agents-labelled-box":     { state: "working", substatus: { type: "agents" } },
   "working-task-progress":                 { state: "working", substatus: { type: "agents" } },
 
   // ── Long-running tool (Running…) ──
@@ -361,6 +363,47 @@ for (const file of files) {
   }
 }
 
+// The live rows win over stale ones, the composer is found by its structure and
+// claude's banner / wait rows only count as the complete shapes claude draws,
+// directly above the input box (review 2026-12-24: Codex #1 #3 #4 #7 #8, Opus O2 O5).
+{
+  console.log("\n[live rows, composer by structure]");
+  const R = "─".repeat(60);
+  const fx = (n) => readFileSync(join(FIXTURES_DIR, `${n}.txt`), "utf-8").split("\n");
+  const survey = ["● How is Claude doing this session? (optional)", "  1: Bad    2: Fine   3: Good   0: Dismiss"];
+  const localAgents = fx("working-local-agents");
+  const bi = localAgents.findIndex((l) => /local agents still running/.test(l));
+  const bash = fx("blocked-dialog-bash-v2").map((l) => l.split("rm -f zz.txt").join("echo · 2 local agents"));
+  const perm = fx("blocked-permission-with-shell").map((l) => l.replace("· 1 shell", "· 2 shells · 1 local agent"));
+  const cases = [
+    // [lines, want state, want substatus type (null = none), label]
+    [["✻ Thinking… (9s)", ...fx("working-background-agents-spinner-prompt")], "working", "agents", "#1 an old thinking row above a live \"Waiting for N background agents\" wait"],
+    [["✻ Thinking… (9s)", "● started two reviewers", "", R, "❯ ", R, "  Opus 4.8  |  ctx [███░░░░░░░] 35% (200k)  · 2 local agents"], "working", "agents", "#1 an old thinking row above a live local-agent footer"],
+    [["❯ run", "  2 local agents still running", "────────", "bypass permissions"], "working", "agents", "#3 a historical ❯ row is not the composer (banner above the box)"],
+    [["● hi", "", R, "❯ ", R, "  ⏵⏵ bypass permissions on", "❯ ◯ review 2/3 agents done · 3m 12s"], "working", "agents", "#3 a selected task row under a real box is footer, not the prompt"],
+    [bash, "blocked", null, "#4 a dialog at the bottom whose command reads \"echo · 2 local agents\""],
+    [["● Status:", "  2 local agents still running yesterday.", "", R, "❯ ", R, "  ⏵⏵ bypass permissions on"], null, null, "#7 reply text \"… still running yesterday.\" above the box is no banner"],
+    [["● My test uses Waiting for 2 background agents to finish.", "", R, "❯ ", R, "  ⏵⏵ bypass permissions on"], null, null, "#7 a wait line quoted mid-sentence is no wait"],
+    [["  Waiting for 2 background agents to finish.", "", R, "❯ ", R, "  ⏵⏵ bypass permissions on"], null, null, "#7 a wait line ending in a full stop is prose"],
+    [["● hi", "", "❯ fix the bug", "  · 1 local agent is enough"], null, null, "#7 a draft's continuation row is not footer (no rules)"],
+    [[...localAgents.slice(0, bi + 1), "", ...survey, "", ...localAgents.slice(bi + 1)], "working", "agents", "#8 the survey between the banner and the box"],
+    [["● Tip below", "  1 shell still running", " Tip: press ctrl+b to run in the background", "", R, "❯ ", R, "  ⏵⏵ bypass permissions on"], null, "shell", "#8 a Tip row between the banner and the box"],
+    [["● hi", "", R, "❯ ", R, "◯ refactor-auth-module 2/3", "  agents done · 3m 12s"], "working", "agents", "narrow pane: the task row's count wrapped onto the next row"],
+    [["● done", "", "  2 local agents still running"], "working", "agents", "narrow pane: a banner with no rules drawn"],
+    [["● done", "", "  2 local agents still running · ↓ to manage", "", R, "❯ ", R], "working", "agents", "a banner with a \"· …\" suffix"],
+    [["● done", "", "✻ Waiting for 2 background agents to finish (esc to interrupt)", "", R, "❯ ", R], "working", "agents", "a wait line with a parenthesised suffix"],
+    [perm, "blocked", null, "O5 a permission question over a footer with \"· 2 shells · 1 local agent\""],
+  ];
+  for (const [lines, want, sub, label] of cases) {
+    for (const pad of [0, 30]) {
+      const r = detectState([...lines, ...Array(pad).fill("")]);
+      const gotSub = r.substatus?.type ?? null;
+      if ((r.state ?? null) === want && gotSub === sub) { console.log(`  ✓ ${label}${pad ? " + 30 blank rows" : ""} → ${r.state ?? "at prompt"}${gotSub ? ` [${gotSub}]` : ""}`); passed++; }
+      else { console.log(`  ✗ FAIL: ${label}${pad ? " + 30 blank rows" : ""} → ${r.state} [${gotSub}] (want ${want} [${sub}])`); failed++; }
+    }
+  }
+}
+
 // apiErrorReason on heads the fixtures do not carry: the retry banner's status codes
 // and rate-limit metadata heads, and the generic / unknown fallbacks. The classifier
 // never decides `blocked` (detection is API_ERROR_LINE_RE / RETRY_ERROR_LINE_RE); it
@@ -500,6 +543,52 @@ console.log("\n[adversarial 5000-char rows]");
     }
   }
   if (!bad) { console.log(`  ✓ every reader under 50 ms on every row (worst ${worst.toFixed(1)} ms: ${at})`); passed++; } else failed += bad;
+}
+
+// Whole hostile panes: 60 rows of one malformed row under 1000 chars, in three
+// layouts (no box / a bare ❯ / a ruled box). Every reader stays under 20 ms per
+// pane — a backtracking regex on one capture would stall the 1-s poll for every
+// agent (review 2026-12-24: Codex #2 #11, Opus O3).
+console.log("\n[hostile 60-row panes]");
+{
+  const { detectCursorState } = await import("../../server/cursor-state.js");
+  const { detectCodexState } = await import("../../server/codex-state.js");
+  const { detectPiState } = await import("../../server/pi.js");
+  const { parseDialog } = await import("../../server/dialog.js");
+  const sp = (n) => " ".repeat(n);
+  const t0 = performance.now();
+  detectState(["✻ a… (1s" + sp(950) + "x", "❯"]);
+  const codexMs = performance.now() - t0;
+  if (codexMs < 20) { console.log(`  ✓ Codex's repro ["✻ a… (1s"+950 spaces+"x", "❯"] reads in ${codexMs.toFixed(1)} ms`); passed++; }
+  else { console.log(`  ✗ FAIL: Codex's repro reads in ${codexMs.toFixed(0)} ms (limit 20)`); failed++; }
+  const shapes = {
+    thinkOpen: "✻ a… (1s" + sp(950) + "x", spacesX: sp(900) + "x", glyphSp: "✻" + sp(990) + "x", glyphSp2: "✻ " + sp(990) + "…",
+    retryHead: "✻ abcd" + sp(980) + "…x", retryHead2: "✻ abcd" + "…".repeat(5) + sp(900) + "· Retryin", boxRow: "│" + sp(990) + "x",
+    ruleX: "─".repeat(990) + "x", ruleSpRule: "──" + sp(990) + "─x", noClose: "✻ Thinking… (" + "1s ".repeat(320),
+    ellipses: "✻ a" + "… (1s".repeat(190), ctrlc: "→ " + sp(980) + "ctrl+c to stopx", piRule: "─" + sp(990) + "x",
+    piRule2: "── ⠦ Working " + " ─".repeat(480) + "x", bulletSp: "●" + sp(990) + "x", waitSp: "  Waiting for 2 background agents" + sp(950) + "x",
+    shellsSp: "  2 shells" + sp(980) + "x", apiSp: "● API Error" + sp(980) + "x", numSp: "  1." + sp(990) + "x", selSp: "❯ 1." + sp(990) + "x",
+    promptSp: "❯" + sp(990) + "x", dots: "· ".repeat(490) + "x", digits: "1".repeat(990) + "x", tabs: "\t".repeat(990) + "x",
+    optRow: "  (○)" + sp(990) + "x", keyRow: "  a" + sp(990) + "x", piFooter: "  ~/x" + sp(990) + "x",
+  };
+  const readers = {
+    detectState, contextFromPane, apiErrorReason: (p) => p.forEach(apiErrorReason), parseDialog,
+    detectCodexState: (p) => detectCodexState(p, { title: "x" }), detectCursorState: (p) => detectCursorState(p, {}), detectPiState: (p) => detectPiState(p, {}),
+  };
+  const R = "─".repeat(50);
+  const worst = {};
+  for (const [sn, row] of Object.entries(shapes)) {
+    const panes = [Array(60).fill(row), [...Array(58).fill(row), "❯", R], [...Array(57).fill(row), R, "❯", R]];
+    for (const [rn, fn] of Object.entries(readers)) for (const p of panes) {
+      let ms = Infinity;
+      for (let k = 0; k < 3 && ms > 20; k++) { const t = performance.now(); fn(p); ms = Math.min(ms, performance.now() - t); }
+      if (!worst[rn] || ms > worst[rn][0]) worst[rn] = [ms, sn];
+    }
+  }
+  for (const [rn, [ms, sn]] of Object.entries(worst)) {
+    if (ms < 20) { console.log(`  ✓ ${rn}: worst ${ms.toFixed(1)} ms (${sn})`); passed++; }
+    else { console.log(`  ✗ FAIL: ${rn}: ${ms.toFixed(0)} ms on ${sn} (limit 20)`); failed++; }
+  }
 }
 
 console.log(`\n  ${passed} passed, ${failed} failed, ${skipped} skipped\n`);

@@ -171,6 +171,15 @@ console.log("\n[a ! command (bash mode) is a command item + its output]");
   ok(conv.items[5].text === "a\nb" && conv.items[6].text === "only err" && conv.items[7].text === "x", "a newline between the tags, stderr alone, stdout alone");
   ingestRecord(conv, user("see <bash-input>x</bash-input>", 10));
   ok(conv.items[8].kind === "user", "a prompt that merely quotes the tags stays a prompt");
+  // the envelopes are parsed in linear time: a prompt of 20k spaces between or
+  // after the tags reads at once (review 2026-12-24, Opus O4)
+  const sp = " ".repeat(20_000);
+  const hostile = [`<bash-stdout>${sp}x`, `<bash-stdout></bash-stdout>${sp}x`, `${sp}x`, `<bash-input>${sp}x`, `<local-command-stdout>${sp}x`, `<bash-stdout>a</bash-stdout>${sp}<bash-stderr>b</bash-stderr>${sp}`];
+  let worst = 0;
+  for (const [k, t] of hostile.entries()) { const t0 = performance.now(); ingestRecord(conv, user(t, 20 + k)); worst = Math.max(worst, performance.now() - t0); }
+  ok(worst < 20, `a 20k-space envelope reads in ${worst.toFixed(1)} ms (limit 20)`);
+  ok(conv.items.at(-1).kind === "output" && conv.items.at(-1).text === "a\nb", "…and the well-formed one with spaces around the tags is still stdout + stderr");
+  ok(conv.items.at(-2).kind !== "output", "…an unclosed envelope is no output");
 }
 
 console.log("\n[clipping + odd shapes]");

@@ -107,6 +107,21 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   const tb2 = parseDialog(padded2);
   ok(tb2 && tb2.truncated === true && tb2.options.length === 4, `a body over ${DIALOG_MAX_BODY_LINES} lines is clipped and flagged truncated`);
   ok(JSON.stringify(tb2).length < 9000, `…and the wire form stays small (${JSON.stringify(tb2).length} bytes)`);
+  // Identity is the whole dialog: two screens that differ only past a row's clip
+  // (MAX_ROW) or past the body's line clip / line cap are different dialogs —
+  // the answer route must never type into the other one (review 2026-12-24, Codex #10).
+  const long = "e\u0301".repeat(500);
+  const withOpt = (tail) => big.map((l) => l.replace(/^(\s*)3\. .*/, `$13. ${long}${tail}`));
+  const a = parseDialog(withOpt("A")), b = parseDialog(withOpt("B"));
+  ok(a && b && a.key !== b.key && a.render !== b.render, `options that differ only after 1000 chars → different key and render (${a?.key} / ${b?.key})`);
+  const withCmd = (tail) => big.map((l) => (l.trim() === "rm -f zz.txt" ? `  rm -f ${"x".repeat(300)}${tail}` : l));
+  ok(parseDialog(withCmd("A")).key !== parseDialog(withCmd("B")).key, "a body row that differs only past the 240-char line clip → different key");
+  const cut = (tail) => [...big.slice(0, i + 1), ` ${tail}`, ...Array.from({ length: DIALOG_MAX_BODY_LINES + 20 }, (_, k) => ` filler line ${k}`), ...big.slice(i + 1)];
+  ok(parseDialog(cut("first")).key !== parseDialog(cut("other")).key, "a body that differs only in lines the line cap dropped → different key");
+  const moved = big.map((l) => l.replace(/^(\s*)❯ 1\./, "$1  1.").replace(/^(\s*)  2\./, "$1❯ 2."));
+  ok(parseDialog(moved).key === parseDialog(big).key, "the ❯ moved keeps the key");
+  const movedLong = withOpt("A").map((l) => l.replace(/^(\s*)❯ 1\./, "$1  1.").replace(/^(\s*)  3\./, "$1❯ 3."));
+  ok(parseDialog(movedLong).key === a.key && parseDialog(movedLong).render !== a.render, "…on a dialog with a clipped option too (render moves)");
 }
 
 // ── the real boundary ──

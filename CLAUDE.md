@@ -118,24 +118,38 @@ npm test
 #                            operator's previous ❯ prompt can be the API error — an error above a later prompt, or a reply
 #                            quoting "Do you want to proceed?", is superseded and reads null; claude's status rows count only
 #                            where claude draws them (synthetic idle-reply-* screens, CJK and 40-col: a reply quoting them is at
-#                            the prompt with no substatus) — footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
-#                            done") only below the input box's lower rule, "N shells / local agents still running" only as the
-#                            run of such rows right above the box, thinking / compacting / propagating only on a row starting
+#                            the prompt with no substatus) — the input box is the LOWEST ❯ row with a ──── rule within 2 rows
+#                            above it (a labelled top border included) and one below; footer forms ("· N local agents" /
+#                            "· N shells", "◯ … N/M agents done") only below its lower rule; the "Waiting for N background
+#                            agents" row and the "N shells / local agents still running" banner only as whole, anchored rows
+#                            directly above the box top (only blanks, the survey pair and Tip lines between) — a reply quoting
+#                            them, a draft row, "still running yesterday." are not; strong indicators and a live wait are read
+#                            before stale evidence (an old ✻ Thinking above a live wait is working, not stale); a dialog verified
+#                            at the bottom wins over every status row (a permission dialog over "· 2 shells · 1 local agent" is
+#                            blocked), thinking / compacting / propagating only on a row starting
 #                            with claude's spinner glyph [·✢✳✶✻✽*] at column 0 (compacting/propagating also bare there) —
 #                            "  - 下一步：…" or "  ⎿  Building…" is reply text; every stale working verdict carries `evidence`
 #                            (the row it was read from); every reader (state-detector, dialog, cursor-state, codex-state, pi)
 #                            clips each row to MAX_ROW 1000 chars (server/pane-rows.js — a capture-pane row is at most the pane
 #                            width) and a 5000-char hostile row (digits after "◯ ", spaces after "✻ ", tabs, a rule) costs each
-#                            reader under 50 ms on screens with it above, below and alone)
+#                            reader under 50 ms on screens with it above, below and alone; [hostile 60-row panes]: 60 rows of
+#                            1000-char hostile shapes cost each reader ≤ 20 ms — no backtracking regex, trailing blanks by
+#                            trimEnd, leading by trimStart)
 #   + test-state-machine.js (nextState reducer — temporal transitions; idle/done refresh a shell substatus
 #                            in place, a turn ending with a shell still running settles to done; a block whose reason
 #                            changes (Usage limit → Model unavailable) refreshes blockReason after 2 snaps in a row —
 #                            { blockReason } decision, no new entry: attention not re-raised, state clock kept; a shell / non-agent /
 #                            alt-screen tick in between restarts the count, a manual override in force keeps the reason;
 #                            a stale working verdict at the prompt holds working only while it moves — its `evidence` row (a
-#                            spinner's timer) or the pane content changes; staleSettleThreshold (30) polls with neither
-#                            moving settle to done (staleEvidence on the machine, kept by the detector): a ticking spinner
-#                            over 120 unchanged polls stays working; a "Waiting for N background agents" verdict (substatus
+#                            spinner's timer) or the pane content changes; staleSettleThreshold (120, HADRON_STALE_SETTLE_POLLS,
+#                            passed through StateDetector) polls with neither moving settle to done marked settledFromStale
+#                            (staleStreak, its own counter, reset by any shell / non-agent / alt-screen tick; the prompt
+#                            debounce counts separately): a ticking spinner stays working, so does a ticking spinner over 24
+#                            trailing blank rows (the detector's content hash covers the last 20 DRAWN rows); the reducer
+#                            cases drive real captures; a stale settle is ONE raise in total — the working that follows does
+#                            not ack it and the real done after it does not raise again, in both orders (test-pane-resolution);
+#                            while that done is on screen with its evidence (staleSettledOnScreen, runtime-only) the handoff
+#                            and idleOnly outbox entries refuse/hold; a "Waiting for N background agents" verdict (substatus
 #                            agents — claude never animates that line) is exempt and stays working until the agents' report
 #                            under it (test-state-eval), and holds idle at idle; each idle-reply-* screen
 #                            keeps an idle agent idle for 40 polls with attention untouched and ends a real turn in done
@@ -215,7 +229,9 @@ npm test
 #                            covers the boot rule: a first post-boot verdict equal to the persisted attentionState is a
 #                            re-recognition, not an entry — a read agent stays read across a restart; it holds once per server
 #                            boot per agent (module-level set by agent id): a second detector for the same agent (backend
-#                            follow, restore) raises on done like any entry;
+#                            follow, restore) raises on done like any entry; the exemption is consumed by the first CONCLUSIVE
+#                            observation (a quiet idle that matches the state included), proven with a NEW session object
+#                            carrying the same id;
 #                            record durability (prod 2026-10-01: a 0-byte <id>.json made the agent vanish from the dashboard
 #                            while its tmux session ran on for 15 h): writeAgentFile goes through <id>.json.<pid>.tmp + rename
 #                            (21 saves → no temp file, every record parses); an unreadable record at boot is moved aside to
@@ -581,8 +597,10 @@ npm test
 #                            options [{n, label, selected, detail? (the option's continuation lines), sepAbove?, text?
 #                            (opens a text field), disabled? (claude's "(disabled)" row — its digit is ignored: the card's
 #                            button is inert and the answer route 409s, prod 2026-11-27 an old claude's /model picker)}], hints, numbered, cancel (Esc hint or an "(esc)" option), amend (Tab
-#                            to amend), truncated?, key (8-hex hash of body + options + hints — the same screen is the
-#                            same key)}; the Tip line and the preamble above the first ──── are dropped, a body over 40
+#                            to amend), truncated?, key (8-hex hash of body + options + hints + the dialog's UNCLIPPED rows,
+#                            the ❯ marker blanked — the same screen is the same key, options that differ only past a row's
+#                            1000-char clip, the 240-char line clip or the 40-line cap are different keys; `render` hashes
+#                            the unclipped screen)}; the Tip line and the preamble above the first ──── are dropped, a body over 40
 #                            lines keeps its LAST lines (the question) and says truncated, non-dialog panes → null; on
 #                            the 5a/5b blocked verdicts, `session.dialog` runtime-only (refreshed every capture while
 #                            blocked, `at` kept across captures of the same screen, cleared when the state leaves blocked,

@@ -2373,7 +2373,7 @@ app.post("/api/sessions/:id/message", async (req, res) => {
     // for the prompt) goes first: the new entry queues behind it.
     const ahead = outboxHeldBehind(s, entry, s.outbox, (e) => outboxEntryStale(e, curConv));
     s.outbox.push(entry);
-    if (when !== "now" && (ahead || !outboxEntryReady(s, monitors.get(s.id)?.verdictSeen, entry) || (entry.idleOnly && outboxRecentlyHanded(s.outbox)))) {
+    if (when !== "now" && (ahead || !outboxEntryReady(s, monitors.get(s.id)?.verdictSeen, entry) || (entry.idleOnly && (outboxRecentlyHanded(s.outbox) || staleSettled(s.id))))) {
       // Not persisted = not queued: a 500 must not be followed by a delivery.
       try { await saveAgentLocked(s); } catch (e) {
         s.outbox.splice(s.outbox.indexOf(entry), 1);
@@ -2576,7 +2576,7 @@ async function deliverOutboxEntry(s, entry, { auto = false } = {}) {
     // under the lock — on every path, "Send now" included: only at claude's
     // prompt, never mid-turn and never right after a paste that may have
     // started a turn the detector has not read yet.
-    const idleHold = entry.idleOnly && (!outboxSwitchable(s) || outboxRecentlyHanded(s.outbox));
+    const idleHold = entry.idleOnly && (!outboxSwitchable(s) || outboxRecentlyHanded(s.outbox) || staleSettled(s.id));
     // Order: an entry queued ahead of this one (a picker held a moment ago
     // while this delivery waited for the lock) goes first — never overtaken.
     const idx = s.outbox.indexOf(entry);
@@ -2676,7 +2676,7 @@ function startOutboxDispatcher() {
       // A switch may go past ordinary messages held by a block it can end.
       if (next && !next.idleOnly && outboxSwitchBlock(s)) next = queued.find((e) => e.idleOnly) || next;
       if (!next || !outboxEntryReady(s, monitors.get(s.id)?.verdictSeen, next)) continue;
-      if (next.idleOnly && outboxRecentlyHanded(s.outbox)) continue;
+      if (next.idleOnly && (outboxRecentlyHanded(s.outbox) || staleSettled(s.id))) continue;
       if (s.outboxCaptureRetryAt && Date.now() < s.outboxCaptureRetryAt) continue; // capture failing: backed off
       if (s.outboxHoldRetryAt && Date.now() < s.outboxHoldRetryAt) continue;       // cursor screen held it: backed off
       next.state = "sending";
@@ -2826,6 +2826,13 @@ function annotationAgent(req, res) {
 
 // The dispatch is ONE literal trigger line — comment content never crosses tmux
 // send-keys (it lives in the sidecars; the agent pulls it via `hadron annotations ls`).
+// A done the detector settled from a stale spinner that is still on screen
+// (StateDetector.staleSettledOnScreen): the turn may still be running, so a
+// handoff and an idle-only outbox entry (a /model pick) wait as for `working`.
+function staleSettled(id) {
+  return !!monitors.get(id)?.staleSettledOnScreen;
+}
+
 async function dispatchReviewTrigger(id) {
   // /hadron-review is a claude skill, and an Enter typed blind into cursor-agent
   // could answer its approval box: the comments stay saved, nothing is typed.
@@ -3184,7 +3191,7 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   const from = backendOf(s);
   if (!from) return res.status(409).json({ error: "only a claude, cursor or codex agent can hand off" });
   if (from === to) return res.status(400).json({ error: `this agent already runs ${to}` });
-  if (s.state === "working") return res.status(409).json({ error: "the agent is in the middle of a turn — let it finish or stop it first" });
+  if (s.state === "working" || staleSettled(id)) return res.status(409).json({ error: "the agent is in the middle of a turn — let it finish or stop it first" });
   const launcher = handoffLauncher(to, launchCommand);
   if (launcher.error) return res.status(launcher.status || 400).json({ error: launcher.error });
   if (Array.isArray(s.outbox) && s.outbox.some((e) => e.state === "sending")) return res.status(409).json({ error: "a message is being delivered to this agent right now — try again in a moment" });
@@ -3205,7 +3212,7 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   // A live peer that moved to another CLI since (backend-follow) is not the
   // target any more — a handoff for cursor must never be pasted into Pi.
   if (holder && !holder.archived && sessions.has(peerId) && backendOf(holder) !== to) return res.status(409).json({ error: `${peerId} now runs ${holder.backend || "another program"}, not ${HANDOFF_PROGRAM[to]} — close it or hand off from it first` });
-  if (holder && !holder.archived && sessions.has(peerId) && holder.state === "working") return res.status(409).json({ error: `${peerId} is in the middle of a turn — let it finish first` });
+  if (holder && !holder.archived && sessions.has(peerId) && (holder.state === "working" || staleSettled(peerId))) return res.status(409).json({ error: `${peerId} is in the middle of a turn — let it finish first` });
   if (handoffLocks.has(id) || handoffLocks.has(peerId) || handoffPending.has(peerId)) return res.status(409).json({ error: "a handoff for this agent is already in progress" });
   handoffLocks.add(id); handoffLocks.add(peerId);
   // The queued messages leave the source now, before anything awaits — the
@@ -4623,7 +4630,7 @@ async function handleTerminalConnection(ws) {
 
   const onInput = (data) => {
     pty.write(data);
-    monitors.get(sessionId)?.wake();   // keystrokes: end any capture backoff
+    monitors.get(sessionId)?.wake({ input: !isShell && isKeystroke(data) });   // keystrokes: end any capture backoff
     if (!isShell && isKeystroke(data)) ackByInput(sessionId); // typing into the agent's pane = you have seen it
   };
   ws.on("message", (msg) => {
