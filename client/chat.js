@@ -1042,14 +1042,15 @@ function chatRunnable(text) {
 // shell-language) runs as cmd; a shell-language block runs whole when every
 // line passes the rule (≤ 20 lines, ≤ 2000 chars). A console prompt: when
 // every line starts "$ " the prompts are dropped, when only some do the
-// others are output — nothing is offered. A `!` anywhere is history expansion
-// in a shell: no shell Run (the server refuses it too); claude's bash mode has
-// no history expansion, so the ▾ path keeps it.
+// others are output — nothing is offered. A `!` anywhere, or a line starting
+// with `^` (quick substitution), is history expansion in a shell: no shell Run
+// (the server refuses it too); claude's bash mode has no history expansion, so
+// the ▾ path keeps it.
 function chatRunPlan(lang, raw) {
   const l = (lang || "").toLowerCase();
   if ((!l || CHAT_SHELL_LANGS.has(l)) && chatRunnable(raw)) {
     const cmd = raw.slice(1);
-    return { shell: cmd.includes("!") || cmd.startsWith("$ ") ? null : cmd, bang: raw };
+    return { shell: cmd.includes("!") || cmd.startsWith("$ ") || cmd.startsWith("^") ? null : cmd, bang: raw };
   }
   if (!CHAT_SHELL_LANGS.has(l) || !raw) return null;
   let lines = raw.split("\n");
@@ -1060,7 +1061,7 @@ function chatRunPlan(lang, raw) {
   if (!text || text.length > CHAT_SHELL_RUN_MAX || lines.length > CHAT_SHELL_RUN_LINES || !text.split("\n").every((x) => CHAT_RUN_LINE.test(x))) return null;
   const single = !text.includes("\n");
   const bang = single && chatRunnable(`!${text}`) ? `!${text}` : null;
-  const shell = text.includes("!") || text.split("\n").some((x) => x.startsWith("$ ")) ? null : text;
+  const shell = text.includes("!") || text.split("\n").some((x) => x.startsWith("$ ") || x.startsWith("^")) ? null : text;
   return shell || bang ? { shell, bang } : null;
 }
 const chatSessOf = (sid) => (typeof sessions !== "undefined" ? sessions : []).find((x) => x.id === sid);

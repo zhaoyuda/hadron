@@ -3532,18 +3532,67 @@ function sweepRunDirs() {
 }
 sweepRunDirs();
 // Boot: a run tab that outlived the previous server still has its pipe-pane
-// watcher writing into a removed directory. Every leftover sh<N> of this
-// workspace with a pipe open gets it turned off (pipe-pane with no command,
-// by pane id); the session itself is left alone — the operator may use it.
-// Hadron opens a pipe only on run tabs, and none is known at boot.
+// watcher writing into a removed directory. The pipe is turned off (pipe-pane
+// with no command, by pane id) only when it is provably a gone server's
+// watcher of a run tab of THIS workspace — prod and staging share one tmux
+// server, and a workspace "ws-x" names its sessions with "ws"'s prefix too:
+//   - the session is <prefix>-<id>-sh<N> and <id> is an agent record here;
+//   - the session has exactly one pane with a pipe;
+//   - exactly one process under the tmux server is that tab's watcher: argv
+//     `perl <tmp>/hadron-run-<pid>-XXXXXX/watch.pl <same dir>/<id>-sh<N>-<hex>
+//     <same dir>/<id>-sh<N>-<hex>.n` (the stem names the tab, so another
+//     workspace's watcher never matches);
+//   - <pid> is not a live Hadron server (ESRCH, or reused by another program).
+// Anything else (a user's logging pipe, a watcher that cannot be told apart)
+// is left alone and logged once. The session itself always stays.
+const RUN_WATCH_ARGS_RE = /^perl (.+\/hadron-run-(\d+)-[A-Za-z0-9]{6})\/watch\.pl \1\/(([A-Za-z0-9_.-]+-sh\d+)-[0-9a-f]{8}) \1\/\3\.n$/;
 function stopLeftoverRunWatchers() {
   const out = tmuxSafe(["list-panes", "-a", "-F", "#{session_name}\t#{pane_id}\t#{pane_pipe}"]) || "";
+  const pipes = new Map(); // session → panes with a pipe
+  const cand = [];
   for (const ln of out.split("\n")) {
     const [name, pane, pipe] = ln.split("\t");
-    if (pipe !== "1" || !name || !/^%\d+$/.test(pane || "") || !name.startsWith(`${TMUX_PREFIX}-`)) continue;
+    if (pipe !== "1" || !name || !/^%\d+$/.test(pane || "")) continue;
+    pipes.set(name, (pipes.get(name) || 0) + 1);
+    if (!name.startsWith(`${TMUX_PREFIX}-`)) continue;
     const rest = name.slice(TMUX_PREFIX.length + 1);
-    if (!/-sh\d+$/.test(rest) || agentIdTaken(rest)) continue;
-    if (tmuxSafe(["pipe-pane", "-t", pane]) !== null) console.log(`[shell-run] ${name}: watcher of a previous server stopped (the tab stays)`);
+    const m = /^(.+)-sh\d+$/.exec(rest);
+    if (!m || agentIdTaken(rest) || !agentIdTaken(m[1])) continue;
+    cand.push({ name, pane, rest });
+  }
+  if (!cand.length) return;
+  const leave = (name, why) => warnOnce(`shell-run-leftover:${name}`, `[shell-run] ${name}: a pipe is open on it (${why}) — left alone`);
+  const tmuxPid = (tmuxSafe(["display-message", "-p", "#{pid}"]) || "").trim();
+  const procs = new Map();
+  try {
+    for (const ln of execFileSync("ps", ["-A", "-ww", "-o", "pid=,ppid=,args="], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 }).split("\n")) {
+      const m = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(ln);
+      if (m) procs.set(m[1], { ppid: m[2], args: m[3].trim() });
+    }
+  } catch {}
+  if (!/^\d+$/.test(tmuxPid) || !procs.size) { for (const c of cand) leave(c.name, "the tmux server's processes could not be read"); return; }
+  // tmux runs the pipe command with `sh -c "exec perl …"`: perl is the tmux
+  // server's child (or its sh's, where sh does not exec)
+  const underTmux = (p) => p.ppid === tmuxPid || (procs.get(p.ppid)?.ppid === tmuxPid && /^(\S*\/)?sh -c /.test(procs.get(p.ppid).args));
+  const watchers = new Map(); // "<id>-sh<N>" → server pids in the watchers' dir names
+  for (const p of procs.values()) {
+    const m = RUN_WATCH_ARGS_RE.exec(p.args);
+    if (!m || !underTmux(p)) continue;
+    if (!watchers.has(m[4])) watchers.set(m[4], []);
+    watchers.get(m[4]).push(Number(m[2]));
+  }
+  const liveServer = (pid) => {
+    if (pid === process.pid) return true;
+    try { process.kill(pid, 0); } catch (e) { return e.code !== "ESRCH"; }
+    const a = procs.get(String(pid))?.args || "";
+    return !a || /index\.js|hadron/.test(a); // a pid reused by another program is not a server
+  };
+  for (const c of cand) {
+    if (pipes.get(c.name) !== 1) { leave(c.name, "more than one pane has a pipe"); continue; }
+    const w = watchers.get(c.rest) || [];
+    if (w.length !== 1) { leave(c.name, w.length ? "more than one watcher process names it" : "not a Hadron run-tab watcher"); continue; }
+    if (liveServer(w[0])) continue;
+    if (tmuxSafe(["pipe-pane", "-t", c.pane]) !== null) console.log(`[shell-run] ${c.name}: watcher of a previous server stopped (the tab stays)`);
   }
 }
 function dropRunTab(id, shell) {
@@ -3579,7 +3628,6 @@ const sameDir = (a, b) => {
 // — never reused within a tmux server), so a look, the paste and the Enter can
 // only ever reach the pane Run opened; before that, the exact session name.
 const runTarget = (tmuxName, tab) => (tab.ident ? tab.ident.paneId : tmuxName);
-const RUN_MARK_LOST_MS = 2000;
 async function runTabLook(tmuxName, tab) {
   const target = runTarget(tmuxName, tab);
   let f;
@@ -3608,7 +3656,9 @@ async function runTabLook(tmuxName, tab) {
   let st = watchStateOf("");
   try { st = watchStateOf(readFileSync(tab.stateFile, "utf-8")); } catch {}
   // child: the shell has a child process; fgChild: one in the shell's own
-  // process group (the terminal's foreground group — terminalOwner above).
+  // process group. fgChild matters only with job control off (`set +m`: a
+  // child stays in the shell's group and the shell still "owns" the
+  // terminal); under job control terminalOwner above already reads busy.
   let child = false, fgChild = false;
   try {
     for (const ln of (await execPs("ps", ["-A", "-o", "ppid=,pgid="])).split("\n")) {
@@ -3618,24 +3668,13 @@ async function runTabLook(tmuxName, tab) {
       if (pg === pid) fgChild = true;
     }
   } catch { return { busy: "the tab could not be read" }; }
-  // Integration: the nonce prompt marker (re)integrates a tab Hadron's rcfile
-  // started. The watcher rewrites the state file only on a change, so its
-  // mtime is when the state last moved: a tab whose last marker says
-  // "command" while its line editor is back (paste on), its shell has no
-  // foreground child and owns the terminal, unchanged for RUN_MARK_LOST_MS,
-  // has stopped printing the marker (PROMPT_COMMAND replaced). It falls back
-  // to the gate of a tab without integration (one line, no child) — never
-  // busy for good.
-  if (tab.rcFile && st.mark === "prompt" && !tab.integrated) { tab.integrated = true; tab.markLost = false; }
-  if (tab.integrated && st.mark === "command" && st.paste === "on" && !fgChild) {
-    let since = Infinity;
-    try { since = Date.now() - statSync(tab.stateFile).mtimeMs; } catch {}
-    if (since > RUN_MARK_LOST_MS && since !== Infinity) {
-      tab.integrated = false;
-      tab.markLost = true;
-      warnOnce(`shell-run-mark:${tab.agentId}:${tab.shell}`, `[shell-run] ${tab.agentId}: run tab ${tab.shell} stopped printing Hadron's prompt marker (PROMPT_COMMAND replaced?) — single lines only from now on`);
-    }
-  }
+  // Integration: the nonce prompt marker integrates a tab Hadron's rcfile
+  // started. From then on the last marker decides: C (a command started —
+  // Hadron's or the operator's, or a builtin reader such as `read -e` that
+  // draws no prompt) is busy until the next A. A tab whose bash stopped
+  // drawing the marker altogether (PROMPT_COMMAND and PS1 both replaced)
+  // reads busy for good; Run opens another tab.
+  if (tab.rcFile && st.mark === "prompt" && !tab.integrated) tab.integrated = true;
   return { prompt, row, x, line: Number(hist) + Number(cy), cwd, paste: st.paste, mark: st.mark, child, fgChild };
 }
 // cwdWant: the cwd the tab must be in (the confirmed one), or null.
@@ -3726,10 +3765,8 @@ app.post("/api/sessions/:id/shell-run", async (req, res) => {
     res.json({ ok: true, shell: sh, created, cwd: r.cwd || agentCwd, ...(dryRun ? { dryRun: true } : {}) });
   };
   const multilineRefusal = (sh) => {
-    const lost = !!runTabs.get(id)?.get(sh)?.markLost;
-    console.log(`[shell-run] ${id}: ${sh} is not a bash with Hadron's prompt marker and bracketed paste${lost ? " (its marker stopped)" : ""} — several lines refused`);
-    const why = lost ? `${sh}'s bash stopped printing Hadron's prompt marker (PROMPT_COMMAND was replaced?) — it takes single lines only; run the lines one at a time` : "multi-line runs only in a run tab whose bash Hadron started (bash 4.4 or later, bracketed paste + prompt marker) — run the lines one at a time";
-    res.status(409).json({ error: why, multiline: true, shell: sh });
+    console.log(`[shell-run] ${id}: ${sh} is not a bash with Hadron's prompt marker and bracketed paste — several lines refused`);
+    res.status(409).json({ error: "multi-line runs only in a run tab whose bash Hadron started (bash 4.4 or later, bracketed paste + prompt marker) — run the lines one at a time", multiline: true, shell: sh });
   };
   const unsentAnswer = (sh, why) => {
     console.log(`[shell-run] ${id}: pasted into ${sh}, Enter held (${why})`);
@@ -3774,7 +3811,7 @@ app.post("/api/sessions/:id/shell-run", async (req, res) => {
     const count = runTabs.get(id)?.size || 0;
     if (count >= RUN_TABS_MAX) {
       console.log(`[shell-run] ${id}: all ${count} run tabs are busy — nothing typed`);
-      return res.status(409).json({ error: `all ${count} run tabs are busy (${why.join("; ") || "opening"})`, busy: true });
+      return res.status(409).json({ error: `all ${count} run tabs are busy (${why.join("; ") || "opening"}) — close one (×) to open a new run tab`, busy: true });
     }
     // A new run tab: the lowest sh<N> with no tmux session that is no agent's
     // own id. Reserved before the first await, so two Runs at once get two tabs.

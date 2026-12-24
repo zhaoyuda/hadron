@@ -120,7 +120,8 @@ try {
   r.ok(!(await shellText()).includes("M43_FIRST_2") && posts.filter((p) => /shell-run/.test(p.url)).length === 2 && JSON.parse(posts.at(-1).body).dryRun === true, "the confirm row asked with dryRun and nothing was typed yet");
   await page.screenshot({ path: join(screenshotDir(), "m43-multiline-confirm.png") });
   await mconf.locator(".ci-cc-run").click();
-  r.ok(await until(async () => { const t = await shellText(); return t.includes("M43_FIRST_2") && t.includes("M43_SECOND_3"); }) && (await page.evaluate(() => activeTab)) === "shell:1", "a two-line block runs whole in the same tab (both outputs, still Shell 1)");
+  const mran = await until(async () => { const t = await shellText(); return t.includes("M43_FIRST_2") && t.includes("M43_SECOND_3"); }), mtab = await page.evaluate(() => activeTab);
+  r.ok(mran && mtab === "shell:1", `a two-line block runs whole in the same tab (both outputs, still Shell 1)${mran && mtab === "shell:1" ? "" : ` (tab ${mtab}; sh1 shows: ${JSON.stringify(capture(`hadron-${env.wsName}-alpha-sh1`).trim().split("\n").slice(-6))})`}`);
   r.ok(posts.filter((p) => /shell-run/.test(p.url)).length === 3 && posts.every((p) => !/\/message/.test(p.url)), `three POSTs to /shell-run (run, dryRun, run), none to /message (${posts.map((p) => p.url.split("/").pop()).join(",")})`);
   const bound = JSON.parse(posts.filter((p) => /shell-run/.test(p.url)).at(-1).body);
   r.ok(bound.shell === "sh1" && bound.cwd === WS && !bound.dryRun, `the run sends the tab and cwd the confirm row showed (${JSON.stringify({ shell: bound.shell, cwd: bound.cwd })})`);

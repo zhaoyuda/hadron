@@ -27,9 +27,12 @@ export const RUN_SHELL_NAME_RE = /^sh([1-9]\d{0,2})$/;
 // be complete: a trailing backslash or a heredoc start (`<<`, `<<-`; the
 // `<<<` here-string is complete) leaves the shell waiting for more input,
 // and whatever is typed next would join it. Such a line is refused; as part
-// of several lines it goes through the confirmed multi-line path.
+// of several lines it goes through the confirmed multi-line path. A `<<`
+// shift inside `$(( … ))` / `(( … ))` with no parentheses inside is
+// arithmetic; nested parentheses are beyond this scan and stay refused.
 export function incompleteLine(line) {
-  return /\\$/.test(line) || /(^|[^<])<<(?!<)/.test(line);
+  if (/\\$/.test(line)) return true;
+  return /(^|[^<])<<(?!<)/.test(line.replace(/\$?\(\([^()]*\)\)/g, "0"));
 }
 
 // null = typeable, else the reason it is not.
@@ -40,8 +43,9 @@ export function shellRunError(text) {
   if (lines.length > SHELL_RUN_MAX_LINES) return `over ${SHELL_RUN_MAX_LINES} lines`;
   if (!lines.every((l) => LINE_RE.test(l))) return "only visible characters with single spaces between words can be run";
   if (text.includes("!")) return "a `!` is history expansion in a shell — not run";
+  if (lines.some((l) => l.startsWith("^"))) return "a line starting with `^` is history expansion (quick substitution) in a shell — not run";
   if (lines.some((l) => l.startsWith("$ "))) return "a line starts with \"$ \" (a console prompt): its other lines are output — not run";
-  if (lines.length === 1 && incompleteLine(text)) return "not a complete command line (a trailing \\ or a << heredoc waits for more lines) — run it as a block of several lines";
+  if (lines.length === 1 && incompleteLine(text)) return "not a complete command line: it contains << (heredoc) or ends in \\ — run it as a block in an integrated tab or type it in the terminal";
   return null;
 }
 
@@ -119,11 +123,15 @@ export const PASTE_WATCH_PERL = String.raw`my ($sf, $nf) = @ARGV; my $n = ""; if
 // shell (no default-command set — the only case a run tab gets this rcfile),
 // so the rcfile does what a login bash does: /etc/profile, then the first of
 // ~/.bash_profile, ~/.bash_login, ~/.profile (Ubuntu's ~/.profile sources
-// ~/.bashrc itself, exactly as in the operator's own tabs). Then, on bash 4.4
-// and later only (PS0 is 4.4's), it marks the prompt (PROMPT_COMMAND → OSC
-// 133;A;<nonce>) and the start of every command (PS0 → OSC 133;C;<nonce>);
-// an older bash gets no markers and its tab never integrates. Both are
-// unexported, so a child bash draws neither. The nonce is readable to the
+// ~/.bashrc itself, exactly as in the operator's own tabs). History
+// expansion is turned off (`set +H`: `!` and `^old^new` run text that was not
+// shown). Then, on bash 4.4 and later only (PS0 is 4.4's), it marks the prompt
+// (OSC 133;A;<nonce>, from PROMPT_COMMAND and from PS1 both, so a block that
+// replaces one of them keeps the tab integrated) and the start of every
+// command (PS0 → OSC 133;C;<nonce>); an older bash gets no markers and its tab
+// never integrates. A builtin reader (`read -e -p "$ "`, `select`) draws
+// neither PS1 nor PROMPT_COMMAND: the last marker stays C and the tab reads
+// busy. All three are unexported, so a child bash draws none. The nonce is readable to the
 // tab's own shell (`declare -f`, `echo "$PS0"`): a block already run in the
 // tab can forge the prompt marker — the server's terminal and child checks
 // catch a forged prompt over a running program, not one over a builtin
@@ -136,12 +144,14 @@ export function bashRunRc(nonce, rcPath) {
     `command rm -f -- ${q}`,
     `[ -r /etc/profile ] && . /etc/profile`,
     `if [ -r ~/.bash_profile ]; then . ~/.bash_profile; elif [ -r ~/.bash_login ]; then . ~/.bash_login; elif [ -r ~/.profile ]; then . ~/.profile; fi`,
+    `set +H`,
     BASH_OK_FN,
     `if __hadron_bash_ok; then`,
     `__hadron_prompt() { local s=$?; printf '\\033]133;A;${nonce}\\007'; [[ $PS0 == *'133;C;${nonce}'* ]] || PS0+='\\e]133;C;${nonce}\\a'; return $s; }`,
     `PS0+='\\e]133;C;${nonce}\\a'`,
+    `PS1+='\\[\\e]133;A;${nonce}\\a\\]'`,
     `if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMPT_COMMAND+=(__hadron_prompt); else PROMPT_COMMAND="\${PROMPT_COMMAND:+$PROMPT_COMMAND$'\\n'}__hadron_prompt"; fi`,
-    `export -n PS0 PROMPT_COMMAND`,
+    `export -n PS0 PS1 PROMPT_COMMAND`,
     `fi`,
     `unset -f __hadron_bash_ok`,
     "",

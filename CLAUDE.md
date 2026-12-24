@@ -600,13 +600,15 @@ npm test
 #                            (token) at the REAL tmux boundary (private socket): server/shell-run.js RUN_CHAR is client/chat.js
 #                            CHAT_RUN_CHAR character for character (the suite reads both); every line printable ASCII / CJK with
 #                            single spaces, no combining mark ((?!\p{M})), no conjoining jamo (U+1160-11FF, U+D7B0-D7FF), no `!`
-#                            (history expansion), no line starting "$ ", ≤ 20 lines, ≤ 2000 chars, else 400; a single line is one
+#                            and no line starting `^` (history expansion), no line starting "$ ", ≤ 20 lines, ≤ 2000 chars, else 400; a single line is one
 #                            command LINE, which may hold several commands (`;`, `&&`, `$(…)`), and must be complete — a trailing
-#                            `\` or a `<<` heredoc start (`<<<` is fine) is 400 "not a complete command line"; shell is a hint
+#                            `\` or a `<<` heredoc start (`<<<` is fine; a `<<` shift inside a `$(( … ))` / `(( … ))` with no
+#                            parentheses inside it too) is 400 "not a complete command line: it contains << (heredoc) or ends in \";
+#                            shell is a hint
 #                            (sh<N>, else 400); 404 unknown or archived agent (no tmux session made), 401 without token. Typed only
 #                            into a RUN TAB — an sh<N> tab this server process opened for Run (runtime-only, per agent: after a
 #                            restart a new one is opened, an operator's or another device's tab is never typed into), at most 3 per
-#                            agent (all busy → 409 {busy}); a tab name that is another agent's id (live or archived) is skipped.
+#                            agent (all busy → 409 {busy} "… — close one (×) to open a new run tab"); a tab name that is another agent's id (live or archived) is skipped.
 #                            Identity: the tab's #{session_id} + #{pane_id} + shell pid are recorded at creation and read back with
 #                            #{pane_pipe} in the same display-message on every look — a run tab closed with × (DELETE /shells/:name
 #                            drops it), killed, or recreated under the same name (the operator's "+" takes the lowest free n; a
@@ -625,15 +627,17 @@ npm test
 #                            default-command is empty, the run tab's shell is respawned `bash --rcfile <0600 rc in the run dir>
 #                            -i`; the rc deletes itself, reads the login files as a login bash does (/etc/profile, then the first of
 #                            ~/.bash_profile, ~/.bash_login, ~/.profile — ~/.bashrc only through them, so it is read once; a PATH
-#                            entry in ~/.profile is in a Run's PATH), and on bash ≥ 4.4 (PS0; __hadron_bash_ok over BASH_VERSINFO —
+#                            entry in ~/.profile is in a Run's PATH), turns history expansion off (`set +H`, after the login files), and on bash ≥ 4.4 (PS0; __hadron_bash_ok over BASH_VERSINFO —
 #                            older bash, e.g. macOS's 3.2, sets no marker and the tab is a non-integrated one) appends to PROMPT_COMMAND (array-aware) a function
-#                            printing OSC 133;A;<nonce> and to PS0 OSC 133;C;<nonce> (32 hex digits from the server, passed to the
-#                            watcher through a nonce file it unlinks on start; neither variable exported); the watcher records A
+#                            printing OSC 133;A;<nonce>, the same marker to PS1, and to PS0 OSC 133;C;<nonce> (32 hex digits from
+#                            the server, passed to the watcher through a nonce file it unlinks on start; none of the three exported); the watcher records A
 #                            and C only with the right nonce; every other 133 marker (a terminal's own shell integration in
-#                            ~/.bashrc: bare 133;A/B/C/D) moves nothing — such a tab integrates and runs several lines. A tab whose
-#                            mark has read "running" for > 2 s while the shell has no foreground child (a block set
-#                            `PROMPT_COMMAND=`) is integrated no more: single lines through the non-integrated gate, multi-line 409
-#                            "stopped printing Hadron's prompt marker", warnOnce "shell-run-mark:<id>:<tab>" — never busy for good. Ready = the pane's foreground is a shell AND owns
+#                            ~/.bashrc: bare 133;A/B/C/D) moves nothing — such a tab integrates and runs several lines. The last
+#                            marker decides for an integrated tab: C (a command of Hadron's or the operator's, or a builtin reader
+#                            — `read -e -p "$ "`, `select` with PS3='$ ' — which draws no prompt) is busy until the next A, at any
+#                            age: the reader gets nothing, the next unbound Run opens another tab, a confirmed one naming it is 409.
+#                            A block that sets `PROMPT_COMMAND=` keeps the tab integrated (PS1 still draws A: single and multi-line
+#                            runs go on there); one that replaces PS1 as well leaves the tab busy for good and Run opens another. Ready = the pane's foreground is a shell AND owns
 #                            the terminal (ps tpgid == pane pid; otherwise "a command is running in it", or "the tab's shell is not
 #                            in the foreground of its terminal" when pane_pid is no shell), not alternate screen / copy mode, the
 #                            cursor row is a prompt with nothing after the cursor (an operator's unsent text is never joined), and
@@ -653,8 +657,13 @@ npm test
 #                            live cwd (realpath) equals the confirmed one, else 409 {changed} "changed since you confirmed —
 #                            confirm again"; a one-line run into a tab outside the agent's cwd is 409 {confirm, shell, cwd} unless
 #                            bound. At boot, run dirs /tmp/hadron-run-<pid>-XXXXXX of dead pids (strict name, our uid, kill(pid, 0)
-#                            = ESRCH only) are removed, and a leftover -sh<N> session of this workspace with pane_pipe=1 that is no
-#                            run tab of this process gets its pipe turned off (`pipe-pane -t %N`, the session stays). The reply names the tab's live cwd; the log names agent + tab, never the
+#                            = ESRCH only) are removed, and a leftover pipe is turned off (`pipe-pane -t %N`, the session stays) only
+#                            when it is provably a gone server's watcher of this workspace (stopLeftoverRunWatchers): the session is
+#                            <prefix>-<id>-sh<N> with <id> an agent record here, one pane with a pipe, exactly one process under the
+#                            tmux server with argv `perl …/hadron-run-<pid>-XXXXXX/watch.pl <dir>/<id>-sh<N>-<hex> <dir>/<id>-sh<N>-<hex>.n`
+#                            (the stem names the tab) and <pid> no live Hadron server — a second server for workspace "<ws>-x" on
+#                            the same tmux keeps its live watcher and its tab across this server's boot, an operator's `pipe-pane
+#                            'cat >/dev/null'` on a matching session is left alone (warnOnce "shell-run-leftover:<session>"). The reply names the tab's live cwd; the log names agent + tab, never the
 #                            text, the nonce or the token. Residuals — a run tab is trusted only as far as the blocks already run
 #                            in it: the nonce is readable by the tab shell's own builtins (`declare -f`, `echo "$PS0"`), so a block
 #                            that prints a forged prompt marker and sits in the builtin `read` takes the next Run as input (the

@@ -60,8 +60,14 @@ console.log("1. the rule — server and client agree");
   ok(shellRunError("cd /tmp && ls; echo $(pwd)") === null && shellRunError("cat <<< hi") === null, "a full command line (`&&`, `;`, `$(…)`) and a `<<<` here-string pass");
   for (const [bad, why] of [["echo a \\", "a trailing backslash"], ["cat <<EOF", "a heredoc start"], ["cat <<-EOF > x", "a `<<-` heredoc start"], ["cat<<'X'", "a quoted heredoc start"]]) {
     const e = shellRunError(bad);
-    ok(typeof e === "string" && /not a complete command line/.test(e), `refused as not a complete command line: ${why} (${e})`);
+    ok(typeof e === "string" && /not a complete command line: it contains << \(heredoc\) or ends in \\ — run it as a block in an integrated tab or type it in the terminal/.test(e), `refused as not a complete command line: ${why} (${e})`);
   }
+  // `<<` as arithmetic shift inside $(( … )) / (( … )) is complete; nested parens → unsure → refused
+  ok(shellRunError("echo $((1<<3))") === null && shellRunError("(( x = 1 << 2 ))") === null, "a << shift inside $(( … )) / (( … )) passes");
+  ok(typeof shellRunError("echo $(( (1)<<3 ))") === "string", "…a << inside nested parens is refused (a simple scan cannot tell)");
+  // `^old^new` is quick substitution (history expansion) at a line's start
+  ok(/history/.test(shellRunError("^a^b") || "") && /history/.test(shellRunError("echo x\n^a^b") || ""), "a line starting with ^ (quick substitution) is refused");
+  ok(shellRunError("echo a^b") === null, "…a ^ elsewhere passes");
   ok(shellRunError("cat <<EOF\nhi\nEOF") === null, "…a heredoc as several lines goes the confirmed multi-line path");
 }
 
@@ -137,6 +143,8 @@ console.log("\n1f. the run tab's bash rcfile");
   const okFor = (a, b) => execFileSync("bash", ["-c", `${BASH_OK_FN}; __hadron_bash_ok ${a} ${b} && echo yes || echo no`], { encoding: "utf-8" }).trim();
   ok(okFor(3, 2) === "no" && okFor(4, 3) === "no" && okFor(4, 4) === "yes" && okFor(5, 2) === "yes" && okFor(10, 0) === "yes", "markers only on bash ≥ 4.4 (3.2 no, 4.3 no, 4.4 / 5.2 / 10.0 yes)");
   ok(rc.includes(BASH_OK_FN) && /\nif __hadron_bash_ok; then\n[\s\S]*PS0[\s\S]*\nfi\n/.test(rc), "the marker setup sits inside the version gate");
+  ok(/\nif __hadron_bash_ok; then\n[\s\S]*PS1\+='\\\[\\e\]133;A;0123456789abcdef0123456789abcdef\\a\\\]'[\s\S]*\nfi\n/.test(rc), "PS1 carries the prompt marker too (a block that clears PROMPT_COMMAND keeps the tab integrated)");
+  ok(/\.profile; fi\nset \+H\n/.test(rc), "history expansion is off in a run tab, after the login files");
   // the rcfile run by this box's bash with a fake HOME: login files as a login
   // bash reads them, and the gate faked shut → no markers at all
   const D = mkdtempSync(join(tmpdir(), "hadron-rc-"));
@@ -208,7 +216,7 @@ function tmuxSafe(args) { try { return tmuxS(args).trim(); } catch { return null
 const sessOf = (id, sh) => `hadron-${WS_NAME}-${id}${sh ? `-${sh}` : ""}`;
 const cap = (name) => tmuxSafe(["capture-pane", "-t", name, "-p", "-S", "-200"]) || "";
 const count = (hay, needle) => hay.split(needle).length - 1;
-let server, TOKEN, serverLog = "";
+let server, server2, TOKEN, serverLog = "";
 function bootServer(extra = {}) {
   const env = {
     ...process.env, ...extra, PORT: String(PORT), HOME, SHELL: "/bin/bash", PATH: process.env.PATH,
@@ -268,7 +276,7 @@ async function main() {
     ok(noTok.status === 401, `no token → 401 (${noTok.status})`);
     ok((await run("no-such-agent", { text: "ls" })).status === 404, "unknown agent → 404");
     for (const [text, why] of [["ls\u001b[2J", "a control character"], ["ls\u2028rm -rf x", "U+2028"], ["x".repeat(SHELL_RUN_MAX_CHARS + 1), "over the length cap"],
-      [Array.from({ length: SHELL_RUN_MAX_LINES + 1 }, (_, i) => `echo ${i}`).join("\n"), "over the line cap"], ["echo X!!", "a `!`"], ["$ ls\nrm -rf build", "a line starting \"$ \""], ["cat <<EOF", "an unterminated heredoc start"], ["echo a \\", "a trailing backslash"]]) {
+      [Array.from({ length: SHELL_RUN_MAX_LINES + 1 }, (_, i) => `echo ${i}`).join("\n"), "over the line cap"], ["echo X!!", "a `!`"], ["$ ls\nrm -rf build", "a line starting \"$ \""], ["cat <<EOF", "an unterminated heredoc start"], ["echo a \\", "a trailing backslash"], ["^a^b", "a ^ quick substitution"]]) {
       const b = await run(id, { text });
       ok(b.status === 400 && typeof b.json?.error === "string", `${why} → 400 (${b.status})`);
     }
@@ -588,20 +596,66 @@ async function main() {
     ok(again.status === 200 && again.json.shell === m.json?.shell, `…and the tab is at its prompt again, not "busy" (${again.status} ${JSON.stringify(again.json)})`);
   }
 
-  console.log("\n13c. PROMPT_COMMAND replaced by a block: the tab falls back to single lines, never busy for good");
+  console.log("\n13c. PROMPT_COMMAND replaced by a block: PS1 still draws the prompt marker — the tab stays integrated");
   {
     const pid0 = await mkAgent("sr-pcmd");
     const a = await run(pid0, { text: "PROMPT_COMMAND=" });
     ok(a.status === 200 && a.json.created === true, `a block clears PROMPT_COMMAND in ${a.json?.shell} (${a.status})`);
     const name = sessOf(pid0, a.json?.shell);
     await atPrompt(name); await sleep(2600);
-    const one = await run(pid0, { text: "echo PC_FALLBACK_$((1+1))", shell: a.json?.shell });
-    ok(one.status === 200 && one.json.shell === a.json?.shell, `a later single line goes to that tab through the fallback gate (${one.status} ${JSON.stringify(one.json)})`);
-    ok(await until(() => count(cap(name), "PC_FALLBACK_2") === 1, 6000), "…and ran");
+    const one = await run(pid0, { text: "echo PC_ONE_$((1+1))", shell: a.json?.shell });
+    ok(one.status === 200 && one.json.shell === a.json?.shell, `a later single line goes to that tab (${one.status} ${JSON.stringify(one.json)})`);
+    ok(await until(() => count(cap(name), "PC_ONE_2") === 1, 6000), "…and ran");
     await atPrompt(name); await sleep(300);
     const two = await run(pid0, { text: "echo PC_A\necho PC_B", shell: a.json?.shell, cwd: a.json?.cwd });
-    ok(two.status === 409 && two.json?.multiline === true && /stopped printing Hadron's prompt marker/.test(two.json.error || ""), `several lines → 409 saying the marker stopped (${two.status} ${JSON.stringify(two.json)})`);
-    ok(/stopped printing Hadron's prompt marker/.test(serverLog), "…and the server log says so");
+    ok(two.status === 200 && two.json.shell === a.json?.shell, `several lines still go to that tab (${two.status} ${JSON.stringify(two.json)})`);
+    ok(await until(() => count(cap(name), "PC_B") >= 2, 6000), "…and ran");
+    // PS1 replaced too: no marker at all — the tab reads busy for good, the next Run opens a new tab
+    await atPrompt(name); await sleep(300);
+    const both = await run(pid0, { text: "PROMPT_COMMAND=; PS1='$ '", shell: a.json?.shell });
+    ok(both.status === 200 && both.json.shell === a.json?.shell, `a block clears PROMPT_COMMAND and PS1 (${both.status})`);
+    await atPrompt(name); await sleep(2600);
+    const next = await run(pid0, { text: "echo PC_NEXT_$((2+2))" });
+    ok(next.status === 200 && next.json.shell !== a.json?.shell && next.json.created === true, `the next Run opens a new run tab (${next.status} ${JSON.stringify(next.json)})`);
+    await sleep(400);
+    ok(!/PC_NEXT/.test(cap(name)), "…nothing typed into the tab without markers");
+    const bound = await run(pid0, { text: "echo PC_BOUND", shell: a.json?.shell, cwd: a.json?.cwd });
+    ok(bound.status === 409 && /a command is running in it/.test(bound.json?.error || ""), `a confirmed Run naming that tab → 409 busy (${bound.status} ${JSON.stringify(bound.json)})`);
+  }
+
+  console.log("\n13f. a builtin reader at a prompt-like row is never typed into (read -e, select)");
+  {
+    const rid = await mkAgent("sr-reader");
+    const a = await run(rid, { text: "echo READER_FIRST" });
+    const name = sessOf(rid, a.json?.shell);
+    await atPrompt(name); await sleep(300);
+    const r1 = await run(rid, { text: 'read -e -p "$ " X; echo GOT_[$X]', shell: a.json?.shell });
+    ok(r1.status === 200 && r1.json.shell === a.json?.shell, `read -e runs in the tab (${r1.status})`);
+    await sleep(2600);
+    const p = await run(rid, { text: "echo PROBE_READ", shell: a.json?.shell });
+    ok(p.status !== 200 || p.json.shell !== a.json?.shell, `the probe is not typed into the tab (${p.status} ${JSON.stringify(p.json)})`);
+    await sleep(500);
+    ok(!/GOT_\[echo PROBE_READ\]/.test(cap(name)) && !/PROBE_READ/.test(cap(name)), "…read got nothing");
+    const pb = await run(rid, { text: "echo PROBE_BOUND", shell: a.json?.shell, cwd: a.json?.cwd });
+    ok(pb.status === 409, `a confirmed Run naming the tab → 409 (${pb.status} ${JSON.stringify(pb.json)})`);
+    tmuxS(["send-keys", "-t", name, "C-c", ""]);
+    await atPrompt(name); await sleep(400);
+    const r2 = await run(rid, { text: "PS3='$ '; select x in a b; do echo SEL_$x; break; done", shell: a.json?.shell });
+    ok(r2.status === 200 && r2.json.shell === a.json?.shell, `select runs in the tab (${r2.status} ${JSON.stringify(r2.json)})`);
+    await sleep(2600);
+    const p2 = await run(rid, { text: "echo PROBE_SEL", shell: a.json?.shell });
+    ok(p2.status !== 200 || p2.json.shell !== a.json?.shell, `the probe is not typed into select (${p2.status} ${JSON.stringify(p2.json)})`);
+    await sleep(500);
+    ok(!/PROBE_SEL/.test(cap(name)) && !/SEL_/.test(cap(name).replace(/echo SEL_\$x/g, "")), "…select got nothing");
+    tmuxS(["send-keys", "-t", name, "C-c", ""]);
+  }
+
+  console.log("\n13g. history expansion is off in a run tab");
+  {
+    const hid = await mkAgent("sr-hist");
+    const a = await run(hid, { text: "echo FLAGS_$-" });
+    const m = await until(() => cap(sessOf(hid, a.json?.shell)).match(/FLAGS_([A-Za-z]+)/), 6000);
+    ok(a.status === 200 && m && !m[1].includes("H") && m[1].includes("i"), `$- of the run tab's shell has no H (${m && m[1]})`);
   }
 
   console.log("\n13d. a forged prompt marker over a running child is refused (integrated tabs check children too)");
@@ -645,9 +699,40 @@ async function main() {
     const mine = runDirs().filter((d) => d.startsWith(`hadron-run-${oldPid}-`));
     ok(mine.length === 1, `the run dir carries the server's pid (${runDirs().join(",")})`);
     mkdirSync(join(T, "hadron-run-notapid-abcdef"));
+    // another Hadron on the same tmux server whose workspace name extends this
+    // one ("ws-x": its sessions start with this server's prefix too) — its live
+    // watcher is never this server's to stop
+    const WSX = `${WS}-x`;
+    mkdirSync(join(WSX, ".hadron"), { recursive: true }); mkdirSync(join(WSX, "b1"));
+    writeFileSync(join(WSX, ".hadron", "config.json"), JSON.stringify({ name: "shellrun-x", groups: ["Workers"] }, null, 2));
+    const PORT2 = await new Promise((res, rej) => { const srv = createServer(); srv.on("error", rej); srv.listen(0, "127.0.0.1", () => { const { port } = srv.address(); srv.close(() => res(port)); }); });
+    const BASE2 = `http://127.0.0.1:${PORT2}`;
+    const env2 = { ...process.env, PORT: String(PORT2), HOME, SHELL: "/bin/bash", PATH: process.env.PATH, HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: "shellrun-boot", INVOCATION_ID: "", XPC_SERVICE_NAME: "", TMPDIR: T };
+    delete env2.TMUX; delete env2.TMUX_PANE;
+    server2 = spawn("node", [join(REPO, "server", "index.js"), WSX], { env: env2, stdio: ["ignore", "ignore", "ignore"] });
+    let up2 = false;
+    for (let i = 0; i < 100 && !up2; i++) { try { const h = await (await fetch(`${BASE2}/api/health`)).json(); up2 = h.pid === server2.pid; } catch {} if (!up2) await sleep(100); }
+    const TOK2 = readFileSync(join(WSX, ".hadron", "token"), "utf-8").trim();
+    const H2 = { "Content-Type": "application/json", "x-hadron-token": TOK2, Origin: BASE2 };
+    const api2 = async (method, pth, body) => { const r = await fetch(`${BASE2}${pth}`, { method, headers: H2, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }); let json = null; try { json = await r.json(); } catch {} return { status: r.status, json }; };
+    const bx = await api2("POST", "/api/sessions", { name: "b", cwd: join(WSX, "b1"), launchCommand: "shell", group: "Workers" });
+    const bid = bx.json?.id;
+    const xName = (sh) => `hadron-ws-x-${bid}-${sh}`;
+    const xr = await api2("POST", `/api/sessions/${bid}/shell-run`, { text: "echo X_FIRST" });
+    ok(up2 && bx.status === 201 && xr.status === 200 && xName(xr.json?.shell).startsWith(`${sessOf("")}`), `a second server (workspace ws-x) has a run tab on the same tmux server (${bx.status} ${xr.status} ${xName(xr.json?.shell)})`);
+    // an operator's own logging pipe on a session named like a leftover run tab
+    tmuxS(["new-session", "-d", "-s", sessOf(id, "sh7"), "-c", join(WS, "a1")]);
+    tmuxS(["pipe-pane", "-t", `=${sessOf(id, "sh7")}:`, "cat >/dev/null"]);
     await killServer();
     bootServer();
     await waitForServer();
+    await sleep(500);
+    ok(tmuxSafe(["display-message", "-t", `=${xName(xr.json?.shell)}:`, "-p", "#{pane_pipe}"]) === "1", "the other server's live watcher survives this server's boot");
+    ok(tmuxSafe(["display-message", "-t", `=${sessOf(id, "sh7")}:`, "-p", "#{pane_pipe}"]) === "1", "an operator's own pipe (cat) on a matching session survives too");
+    await until(async () => (await api2("POST", `/api/sessions/${bid}/shell-run`, { text: "echo X_WAIT", dryRun: true })).json?.shell === xr.json?.shell, 6000);
+    const xr2 = await api2("POST", `/api/sessions/${bid}/shell-run`, { text: "echo X_SECOND", shell: xr.json?.shell });
+    ok(xr2.status === 200 && xr2.json.shell === xr.json?.shell && xr2.json.created === false, `…and its next Run uses the same tab (${xr2.status} ${JSON.stringify(xr2.json)})`);
+    server2.kill("SIGKILL");
     ok(!existsSync(join(T, mine[0])), "a dead server's run dir is swept at boot");
     ok(existsSync(join(T, "hadron-run-notapid-abcdef")), "…a dir whose name does not parse is left alone");
     ok(await until(() => tmuxSafe(["display-message", "-t", `=${sessOf(id, RT)}:`, "-p", "#{pane_pipe}"]) === "0", 3000), "the leftover run tab's watcher pipe is turned off at boot");
@@ -701,6 +786,7 @@ try {
   failed++; console.error(`  ✗ unexpected: ${e.stack || e}`);
 } finally {
   await killServer();
+  if (server2 && server2.exitCode === null && server2.signalCode === null) { const g = new Promise((r) => server2.once("exit", r)); server2.kill("SIGKILL"); await g; }
   tmuxSafe(["kill-server"]);
   for (let end = Date.now() + 5000; ;) {
     try { rmSync(T, { recursive: true, force: true, maxRetries: 5 }); break; } catch (e) {
