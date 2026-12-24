@@ -244,13 +244,22 @@ console.log("1b. claude's composer — text in the box and its footer are never 
   };
   for (const [name, lines] of Object.entries(cases)) {
     const snap = detectState(lines);
-    // A numbered list that starts ON the composer's row is the one shape the
-    // state verdict reads as a dialog (dialog.js listInInputBox fails toward
-    // "dialog" — test-state-eval r3): the card shows, and the keystroke gates
-    // (the hold, liveDialog) still read the box, so the message is delivered.
-    const onRow = name === "a message starting \"1. \"";
-    ok(findComposer(lines) && claudeDialogHold(lines) === null && liveDialog(lines) === null && (onRow ? snap.state === "blocked" : snap.state !== "blocked" && !snap.dialog),
-      `${name}: composer found, no hold, no live dialog, detectState ${snap.state} (${onRow ? "the list on the composer row reads as a dialog" : "not blocked"})`);
+    ok(findComposer(lines) && claudeDialogHold(lines) === null && snap.state !== "blocked" && !snap.dialog && liveDialog(lines) === null,
+      `${name}: composer found, no hold, detectState ${snap.state} (not blocked), no dialog`);
+  }
+  {
+    // The task HUD's row ("↑/↓ to select · Enter to view") under the box is
+    // claude's footer while a turn runs, not a dialog's hint: the box is still
+    // the box and a draft starting "1. " in it is no dialog and no hold.
+    const hud = fixture("working-task-progress");
+    const i = hud.findLastIndex((l) => /^❯/.test(l));
+    const drafted = [...hud]; drafted.splice(i, 1, "❯ 1. fix the flaky test", "  2. then rerun it");
+    ok(hud.some((l) => /↑\/↓ to select/.test(l)) && findComposer(hud) && findComposer(drafted) && claudeDialogHold(drafted) === null && liveDialog(drafted) === null && detectState(drafted).state === "working",
+      `real capture with the task HUD row: composer found, a "1. " draft in it is no hold and no dialog, still ${detectState(drafted).state}`);
+    // A dialog quoted in the transcript above a running tool is not at the
+    // bottom: no hold (■ and mid-turn pastes go on).
+    const q = fixture("working-quoted-dialog");
+    ok(detectState(q).state === "working" && claudeDialogHold(q) === null, `real capture quoting a dialog above a running turn: working, no hold (${claudeDialogHold(q)})`);
   }
   {
     const real = fixture("idle-100pct-context");

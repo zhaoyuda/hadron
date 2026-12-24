@@ -51,7 +51,7 @@ function isBoxRule(l) {
 // mode's "! for bash mode". The task HUD's "↑/↓ to select · Enter to view" row
 // sits under them and is no dialog hint.
 const BOX_FOOTER_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|\s\|\s|^\s*! for bash mode/;
-const HUD_RE = /^\s*↑\/↓ to select · Enter to view/;
+export const HUD_RE = /^\s*↑\/↓ to select · Enter to view/;
 const isRuleLike = (l) => isBoxRule(l) || SOLID_RULE_RE.test(l) || DASHED_RULE_RE.test(l);
 const DRAFT_ROWS = 40;
 // A row that is claude's hint row rather than draft prose mentioning a key: it

@@ -957,10 +957,12 @@ npm test
 #                            two-space continuation rows, the closing rule, footer rows to the last drawn row with no dialog
 #                            hint — "shift+tab to cycle" is none; liveDialog = no box → parseDialog): claudeDialogHold,
 #                            detectState's selection / "Needs input" steps (rows inside the box only — a picker under
-#                            "❯ /x" is still read), /interrupt and the answer route skip it; the one shape the state
-#                            verdict still reads as a dialog is a numbered list starting ON the composer's row
-#                            (listInInputBox fails toward "dialog" — the card shows while the keystroke gates read the
-#                            box and deliver), so text the paste
+#                            "❯ /x" is still read; a list inside the box, a numbered one on the composer's own row
+#                            included, is the draft for the state, the card and the keystroke gates alike — the bare
+#                            parseDialog alone still sees a list), /interrupt and the answer route skip it; the task HUD's
+#                            "↑/↓ to select · Enter to view" row in the footer is no dialog hint (HUD_RE); claudeDialogHold
+#                            counts a parsed dialog only at the bottom of the pane (dialogAtBottom — one quoted above a
+#                            running tool is no hold), so text the paste
 #                            just put in the box — wrapped, multi-line, starting "1. ", quoting a dialog — is no hold: with
 #                            `composer` as the fixture's first screen (box + bypass footer, wrapped echo, SUBMIT logged
 #                            base64) each such text via outbox auto, legacy /message and attributed `hadron message` is

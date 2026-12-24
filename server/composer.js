@@ -6,7 +6,7 @@
 // screen, nothing inside it (the draft the operator typed, a message Hadron
 // just pasted) or in its footer (the permission-mode line says "shift+tab")
 // is a dialog, and every dialog judgement skips those rows.
-import { parseDialog, DIALOG_HINT_SRC } from "./dialog.js";
+import { parseDialog, DIALOG_HINT_SRC, HUD_RE } from "./dialog.js";
 
 // A rule row: a pure run of ─, or one carrying a label ("──── name ────").
 const RULE_RE = /^(?:─{8,}|─{2,} \S.* ─{2,})$/;
@@ -15,10 +15,10 @@ const RULE_RE = /^(?:─{8,}|─{2,} \S.* ─{2,})$/;
 // "footer" means the rows above are a dialog, not the composer. "to navigate"
 // also counts here — a select list's "Use arrow keys to navigate" — so a list
 // hinted only that way is never taken for the box.
-// Built on first use: dialog.js imports this module too, and its constants
-// are not there yet while the two load.
-let DIALOG_HINT_RE = null;
-const dialogHint = (l) => (DIALOG_HINT_RE ||= new RegExp(`${DIALOG_HINT_SRC}|to navigate`)).test(l);
+// The task HUD's own row ("↑/↓ to select · Enter to view") is claude's footer
+// while a turn runs, never a dialog's hint.
+const DIALOG_HINT_RE = new RegExp(`${DIALOG_HINT_SRC}|to navigate`);
+const dialogHint = (l) => !HUD_RE.test(l) && DIALOG_HINT_RE.test(l);
 const PROMPT_RE = /^❯(?: |\u00a0|$)/;
 const FOOTER_MAX = 14;   // footer rows under the box's bottom rule
 const BOX_MAX = 60;      // rows inside the box (a long draft)

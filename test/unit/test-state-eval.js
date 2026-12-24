@@ -16,7 +16,8 @@
  *   2. Add an entry to EXPECTED below with the expected state and optional checks
  */
 
-import { detectState, apiErrorReason, contextFromPane } from "../../server/state-detector.js";
+import { detectState, apiErrorReason, contextFromPane, claudeDialogHold } from "../../server/state-detector.js";
+import { liveDialog } from "../../server/composer.js";
 import { readFileSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -555,8 +556,8 @@ for (const file of files) {
     [[R, "❯ which one?", "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "#3 a draft: question + menu, inside the box"],
     [[R, "! cat menu", "  ❯ 1. Yes", "    2. No", R, "  ! for bash mode"], null, null, "#3 a \"!\" draft + a menu"],
     [[R, "❯ explain", ...Array.from({ length: 11 }, (_, k) => `  line ${k + 2}`), "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "#3 a 12-row draft + a menu"],
-    [[R, "❯ 1. Yes", "  2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "#3 first row \"❯ 1. Yes / 2. No / Esc to cancel\" — the dialog's shape, read with its card"],
-    [[R, "❯ look", "  ────────", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "#3 a rule inside the draft above \"❯ 1.\" + a hint — the dialog's shape, read with its card"],
+    [[R, "❯ 1. Yes", "  2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, "box", "#3 first row \"❯ 1. Yes / 2. No / Esc to cancel\" with the box closed under it and the mode line below — the draft (composer.js)"],
+    [[R, "❯ look", "  ────────", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, "box", "#3 a rule inside the draft above \"❯ 1.\" + a hint, the box closed under it — the draft"],
 
     // re-check a80072e: a list ON the composer row is the dialog unless the box
     // closes under it with no hint row; a list under a composer row of its own,
@@ -570,7 +571,7 @@ for (const file of files) {
     [[R, "❯ which", "  ❯ No, exit", "    Yes", "", "  Enter to confirm · Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "r2d a draft quoting an unnumbered dialog: blank + hint inside the box"],
     [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel"], "blocked", 2, "r2 the same with nothing closing the box → the dialog"],
     [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", R, "  Esc to cancel"], "blocked", 2, "r2 …a hint row under the closing rule → the dialog"],
-    [[R, "❯ 1. Yes", "  2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "r3 a numbered list on the composer row, closed, no hint → the dialog"],
+    [[R, "❯ 1. Yes", "  2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, "box", "r3 a numbered list on the composer row, closed, no hint → the draft (\"1. fix the flaky test\")"],
   ];
   // every dialog fixture: a rule inserted directly above its first option, a rule
   // in place of the row above it, and a "❯ /x" composer + its lower rule above it
@@ -590,7 +591,10 @@ for (const file of files) {
       const r = detectState(L);
       const card = parseDialog(L);
       const gotN = r.dialog ? r.dialog.options.length : null;
-      const agree = want === "blocked" ? gotN === nopt && card?.options.length === nopt : card === null && !r.dialog;
+      // "box": claude's whole composer is drawn around the list (composer.js) — the
+      // verdict, the card on the wire (r.dialog) and the keystroke gates read the
+      // draft; the bare parser alone still sees a list.
+      const agree = want === "blocked" ? gotN === nopt && card?.options.length === nopt : nopt === "box" ? !r.dialog && liveDialog(L) === null && claudeDialogHold(L) === null : card === null && !r.dialog;
       if ((r.state ?? null) === want && agree) { console.log(`  ✓ ${label}${pad ? " + 30 blank rows" : ""} → ${r.state ?? "at prompt"}${gotN ? ` (${gotN} options)` : ""}`); passed++; }
       else { console.log(`  ✗ FAIL: ${label}${pad ? " + 30 blank rows" : ""} → ${r.state} [${r.substatus?.type ?? null}] card ${card ? card.options.length : null} verdict-card ${gotN} (want ${want}, ${nopt})`); failed++; }
     }

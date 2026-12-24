@@ -726,7 +726,8 @@ function dialogAtBottom(rawLines, dialog) {
 // text in the box and its footer are never read as one.
 export function claudeDialogHold(lines) {
   if (findComposer(lines)) return null;
-  if (parseDialog(lines)) return "Needs input";
+  const d = parseDialog(lines);
+  if (d && dialogAtBottom(lines, d)) return "Needs input";
   const snap = detectState(lines);
   return snap.state === "blocked" && snap.blockReason === "Needs input" ? "Needs input" : null;
 }
@@ -766,11 +767,15 @@ export function detectState(rawLines, opts = {}) {
   // claude's composer found by its whole structure (server/composer.js: rule,
   // ❯ row, continuation rows, closing rule, a footer with no dialog hint row):
   // nothing INSIDE the box is read as a dialog, whatever the draft says
-  // ("❯ 1. fix the flaky test", a quoted dialog) — parseDialog drops such a
-  // list too (dialog.js listInInputBox). The rows under the box are still
-  // read: a picker claude draws under "❯ /x" is a question.
+  // ("❯ 1. fix the flaky test", a quoted dialog) — the same rule the keystroke
+  // gates follow (claudeDialogHold, liveDialog), so the state, the card and
+  // what may be typed agree. A real dialog has its hint row as the last rows
+  // and findComposer is null there. The rows under the box are still read: a
+  // picker claude draws under "❯ /x" is a question.
   const composer = findComposer(rawLines);
-  const bottomDialog = parseDialog(rawLines);
+  const blk = optionBlock(rawLines);
+  const listInComposer = !!composer && !!blk && blk.start > composer.top && blk.start < composer.bottom;
+  const bottomDialog = listInComposer ? null : parseDialog(rawLines);
   if (bottomDialog && dialogAtBottom(rawLines, bottomDialog)) return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: bottomDialog };
 
   // ── Step 2: The input box ──
@@ -778,7 +783,7 @@ export function detectState(rawLines, opts = {}) {
   // with a rule within 2 rows above it and a rule below it. Without one (a
   // narrow or partial capture), the lowest ❯ row that is not a numbered
   // selection is the prompt, and the box is bounded by the rules around it.
-  const box = findBox(rawLines, end);
+  const box = listInComposer ? { promptIdx: composer.prompt, top: composer.top, chromeFrom: composer.bottom + 1 } : findBox(rawLines, end);
   const promptIdx = box.promptIdx;
   const hasPrompt = promptIdx >= 0;
   // "tail": the last 15 drawn rows, used for the retry / blocked checks.
@@ -842,7 +847,6 @@ export function detectState(rawLines, opts = {}) {
   // — dialog.js listInInputBox, the verdict parseDialog drops it by, so the
   // card and the state agree. One above the prompt row is transcript (the
   // composer is gone while claude asks).
-  const blk = optionBlock(rawLines);
   const inDraft = (i) => !!blk && blk.inBox && i >= blk.start && i <= blk.end;
   const inComposer = (i) => !!composer && i > composer.top && i < composer.bottom;
   for (let i = Math.max(0, end - 5); i < end; i++) {
