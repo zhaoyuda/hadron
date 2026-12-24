@@ -15,7 +15,6 @@ import { chromium } from "playwright";
 import { readFileSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { execFileSync } from "child_process";
 import { bootWorkspace, reporter, screenshotDir } from "./harness.js";
 
 const REPO = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
@@ -32,11 +31,11 @@ async function until(fn, timeout = 12000) {
 }
 const paneOf = (id) => `hadron-${env.wsName}-${id}`;
 function typeInPane(id, cmd) {
-  execFileSync("tmux", ["send-keys", "-t", paneOf(id), "-l", "--", cmd]);
-  execFileSync("tmux", ["send-keys", "-t", paneOf(id), "Enter"]);
+  env.tmux(["send-keys", "-t", paneOf(id), "-l", "--", cmd]);
+  env.tmux(["send-keys", "-t", paneOf(id), "Enter"]);
 }
 function capturePane(id) {
-  try { return execFileSync("tmux", ["capture-pane", "-t", paneOf(id), "-p", "-J"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }); }
+  try { return env.tmux(["capture-pane", "-t", paneOf(id), "-p", "-J"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }); }
   catch { return ""; }
 }
 const agentJson = (id) => JSON.parse(readFileSync(join(env.ws, ".hadron", "agents", `${id}.json`), "utf-8"));

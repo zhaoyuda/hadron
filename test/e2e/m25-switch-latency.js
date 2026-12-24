@@ -18,7 +18,6 @@
  * Run: node test/e2e/m25-switch-latency.js
  */
 import { chromium } from "playwright";
-import { execFileSync } from "child_process";
 import { join } from "path";
 import { writeFileSync } from "fs";
 import { bootWorkspace, authHeaders, reporter, screenshotDir } from "./harness.js";
@@ -30,8 +29,8 @@ const ROUNDS = 3;                // back-and-forth switches timed
 const r = reporter("M25 Agent-switch latency");
 const env = await bootWorkspace({ name: "m25" });
 const tmuxName = (id) => `hadron-${env.wsName}-${id}`;
-const tmux = (...args) => execFileSync("tmux", args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-const sendKeys = (id, ...keys) => execFileSync("tmux", ["send-keys", "-t", tmuxName(id), ...keys], { stdio: "ignore" });
+const tmux = (...args) => env.tmux(args).trim(); // the workspace's private tmux server
+const sendKeys = (id, ...keys) => env.tmux(["send-keys", "-t", tmuxName(id), ...keys], { stdio: "ignore" });
 const paneSize = (id) => tmux("display-message", "-p", "-t", tmuxName(id), "#{window_width}x#{window_height}");
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 async function until(fn, ms = 30000, step = 200) {

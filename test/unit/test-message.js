@@ -17,6 +17,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
+import { privateTmux, trackChild } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -31,6 +32,8 @@ function ok(cond, msg) {
 }
 
 const WS = mkdtempSync(join(tmpdir(), "hadron-msgtest-"));
+// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
+const PT = privateTmux(WS);
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
 let server, TOKEN;
 
@@ -47,7 +50,7 @@ async function createAgent(name) {
   // tmux 3.4 sizes a new detached session from the server's LATEST client (a tiny
   // hidden web terminal on the developer's tmux → 10x5 panes where readline
   // hard-wraps). Give this throwaway pane a real width for capture-pane.
-  try { execFileSync("tmux", ["resize-window", "-t", `hadron-${WS_NAME}-${id}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
+  try { PT.tmux(["resize-window", "-t", `hadron-${WS_NAME}-${id}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
   return id;
 }
 
@@ -56,16 +59,16 @@ function capturePane(agentId) {
   // -J joins wrapped screen rows back into logical lines — a long shell prompt
   // (e.g. CI's runner@host:path$) can push pasted line 1 past 80 cols.
   try {
-    return execFileSync("tmux", ["capture-pane", "-t", paneOf(agentId), "-p", "-J"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    return PT.tmux(["capture-pane", "-t", paneOf(agentId), "-p", "-J"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
   } catch { return ""; }
 }
 // Discard whatever is sitting unsubmitted on the prompt between checks.
 function clearPrompt(agentId) {
-  execFileSync("tmux", ["send-keys", "-t", paneOf(agentId), "C-c"]);
+  PT.tmux(["send-keys", "-t", paneOf(agentId), "C-c"]);
 }
 function listBuffers() {
   try {
-    return execFileSync("tmux", ["list-buffers", "-F", "#{buffer_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    return PT.tmux(["list-buffers", "-F", "#{buffer_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
   } catch { return ""; }
 }
 function tmpLeaks() {
@@ -73,10 +76,11 @@ function tmpLeaks() {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// runs OUTSIDE any tmux pane (TMUX unset) → no whoami, no sender attribution
 function hadron(args, opts = {}) {
   return execFileSync("node", [join(REPO, "bin", "hadron.js"), ...args], {
     encoding: "utf-8",
-    env: { ...process.env, HADRON_PORT: String(PORT), HADRON_TOKEN: TOKEN },
+    env: { ...process.env, HADRON_PORT: String(PORT), HADRON_TOKEN: TOKEN, TMUX: "" },
     ...opts,
   });
 }
@@ -89,22 +93,17 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
-function killTmux() {
-  try {
-    const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim().split("\n").filter((n) => n.includes(`hadron-${WS_NAME}`));
-    for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-  } catch {}
-}
+// Called after the Hadron server is killed: the private tmux server goes whole.
+function killTmux() { PT.kill(); }
 
 async function main() {
   // Baseline leak sets — assert no NEW leaks, so a concurrent run can't false-fail us.
   const tmpBefore = new Set(tmpLeaks());
 
-  server = spawn("node", [join(REPO, "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+  server = trackChild(spawn("node", [join(REPO, "server", "index.js"), WS], {
+    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  }));
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
   await waitForServer();
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();
@@ -174,7 +173,7 @@ async function main() {
   {
     const r404 = await POST("/api/sessions/no-such-agent/message", { text: "hi" });
     ok(r404.status === 404, "unknown session id → 404");
-    execFileSync("tmux", ["kill-session", "-t", paneOf(DEAD)]);
+    PT.tmux(["kill-session", "-t", paneOf(DEAD)]);
     const r409 = await POST(`/api/sessions/${DEAD}/message`, { text: "hi" });
     const j409 = await r409.json();
     ok(r409.status === 409 && /not running/.test(j409.error), "agent without a live tmux session → 409 with clear error");

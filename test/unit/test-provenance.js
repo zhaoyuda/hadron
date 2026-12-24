@@ -17,6 +17,7 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync, symlinkSync, mkdirSyn
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
+import { privateTmux, trackChild } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -31,6 +32,8 @@ function ok(cond, msg) {
 }
 
 const TMP = mkdtempSync(join(tmpdir(), "hadron-prov-"));
+// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
+const PT = privateTmux(TMP);
 const COPY = join(TMP, "repo");
 const WS = join(TMP, "ws");
 mkdirSync(WS);
@@ -47,10 +50,10 @@ const COPY_HEAD = git("rev-parse", "HEAD");
 
 let server = null;
 async function boot(root, env = {}) {
-  server = spawn("node", [join(root, "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", INVOCATION_ID: "", XPC_SERVICE_NAME: "", ...env },
+  server = trackChild(spawn("node", [join(root, "server", "index.js"), WS], {
+    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", INVOCATION_ID: "", XPC_SERVICE_NAME: "", ...env },
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  }));
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(`${BASE}/api/health`)).ok) return; } catch {}
     await sleep(200);
@@ -70,14 +73,8 @@ function hadron(args, env = {}) {
   } catch (e) { return { status: e.status, out: String(e.stdout || ""), err: String(e.stderr || "") }; }
 }
 
-function killTmux() {
-  const ws = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
-  try {
-    const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim().split("\n").filter((n) => n.includes(`hadron-${ws}`));
-    for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-  } catch {}
-}
+// Called after the Hadron server is killed: the private tmux server goes whole.
+function killTmux() { PT.kill(); }
 
 async function main() {
   console.log("[health provenance from a clean tree]");

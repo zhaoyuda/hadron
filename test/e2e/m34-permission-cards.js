@@ -20,7 +20,6 @@
  */
 import { chromium } from "playwright";
 import { writeFileSync, mkdirSync, mkdtempSync, readFileSync, existsSync, chmodSync } from "fs";
-import { execFileSync } from "child_process";
 import { join } from "path";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
@@ -67,7 +66,7 @@ const api = (method, path, body) => fetch(`${env.baseUrl}${path}`, { method, hea
 const alpha = async () => (await (await api("GET", "/api/sessions")).json()).find((s) => s.id === "alpha");
 const keys = () => (existsSync(LOG) ? readFileSync(LOG, "utf-8") : "").split("\n").filter(Boolean);
 const tmuxName = `hadron-${env.wsName}-alpha`;
-const tmux = (args) => execFileSync("tmux", args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TMUX: undefined } }).trim();
+const tmux = (args) => env.tmux(args).trim(); // the workspace's private tmux server
 const press = (k) => api("POST", "/api/sessions/alpha/send-keys", { keys: k, enter: false });
 
 try {

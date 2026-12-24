@@ -20,7 +20,6 @@
  * Run: node test/e2e/m8-annotations.js
  */
 import { chromium } from "playwright";
-import { execFileSync } from "child_process";
 import { writeFileSync, readFileSync, readdirSync } from "fs";
 import { join } from "path";
 import { bootWorkspace, reporter, screenshotDir, authHeaders } from "./harness.js";
@@ -74,7 +73,7 @@ try {
   };
   const capturePane = () => {
     try {
-      return execFileSync("tmux", ["capture-pane", "-t", `hadron-${env.wsName}-${agentId}`, "-p"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+      return env.tmux(["capture-pane", "-t", `hadron-${env.wsName}-${agentId}`, "-p"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
     } catch { return ""; }
   };
 

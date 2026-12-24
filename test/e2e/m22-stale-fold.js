@@ -24,7 +24,6 @@
 import { chromium } from "playwright";
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { join } from "path";
-import { execFileSync } from "child_process";
 import { bootWorkspace, authHeaders, reporter, screenshotDir } from "./harness.js";
 
 const r = reporter("M22 Stale fold");
@@ -63,7 +62,7 @@ const api = (method, path, body) => fetch(`${env.baseUrl}${path}`, {
   method, headers: authHeaders(env.token), ...(body ? { body: JSON.stringify(body) } : {}),
 });
 const agentJson = (id) => JSON.parse(readFileSync(join(env.ws, ".hadron", "agents", `${id}.json`), "utf-8"));
-const tmuxAlive = (id) => { try { execFileSync("tmux", ["has-session", "-t", `hadron-${env.wsName}-${id}`], { stdio: "ignore" }); return true; } catch { return false; } };
+const tmuxAlive = (id) => { try { env.tmux(["has-session", "-t", `hadron-${env.wsName}-${id}`], { stdio: "ignore" }); return true; } catch { return false; } };
 
 try {
   for (const name of ["Ant", "Bee"]) {

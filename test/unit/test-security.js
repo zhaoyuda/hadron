@@ -13,6 +13,7 @@ import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync
 import { tmpdir, networkInterfaces } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
+import { privateTmux, trackChild } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = 3987;
@@ -26,6 +27,8 @@ function ok(cond, msg) {
 }
 
 const WS = mkdtempSync(join(tmpdir(), "hadron-test-"));
+// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
+const PT = privateTmux(WS);
 let server, TOKEN;
 
 function authHeaders(extra = {}) {
@@ -40,19 +43,14 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
-function killTmux() {
-  try {
-    const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim().split("\n").filter((n) => n.includes(`hadron-${WS.split("/").pop()}`));
-    for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-  } catch {}
-}
+// Called after the Hadron server is killed: the private tmux server goes whole.
+function killTmux() { PT.kill(); }
 
 async function main() {
-  server = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+  server = trackChild(spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
+    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  }));
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
   await waitForServer();
 
@@ -115,10 +113,10 @@ async function main() {
     } else {
       const RPORT = PORT + 1;
       const RWS = mkdtempSync(join(tmpdir(), "hadron-rtest-"));
-      const rsrv = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), RWS], {
-        env: { ...process.env, PORT: String(RPORT), HADRON_HOST: "0.0.0.0" },
+      const rsrv = trackChild(spawn("node", [join(__dirname, "..", "..", "server", "index.js"), RWS], {
+        env: { ...process.env, ...PT.env, PORT: String(RPORT), HADRON_HOST: "0.0.0.0" },
         stdio: ["ignore", "pipe", "pipe"],
-      });
+      }));
       try {
         for (let i = 0; i < 50; i++) {
           try { const r = await fetch(`http://127.0.0.1:${RPORT}/api/sessions`); if (r.ok) break; } catch {}
@@ -149,9 +147,9 @@ async function main() {
       } finally {
         try { rsrv.kill("SIGKILL"); } catch {}
         try {
-          const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
+          const names = PT.tmux(["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
             .trim().split("\n").filter((n) => n.includes(`hadron-${RWS.split("/").pop()}`));
-          for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
+          for (const n of names) try { PT.tmux(["kill-session", "-t", n]); } catch {}
         } catch {}
         try { rmSync(RWS, { recursive: true, force: true }); } catch {}
       }

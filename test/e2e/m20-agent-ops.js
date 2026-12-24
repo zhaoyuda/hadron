@@ -46,16 +46,16 @@ function hadron(args, opts = {}) {
 const paneOf = (id) => `hadron-${env.wsName}-${id}`;
 function capturePane(id) {
   try {
-    return execFileSync("tmux", ["capture-pane", "-t", paneOf(id), "-p", "-J"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    return env.tmux(["capture-pane", "-t", paneOf(id), "-p", "-J"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
   } catch { return ""; }
 }
 function tmuxAlive(id) {
-  try { execFileSync("tmux", ["has-session", "-t", paneOf(id)], { stdio: "ignore" }); return true; }
+  try { env.tmux(["has-session", "-t", paneOf(id)], { stdio: "ignore" }); return true; }
   catch { return false; }
 }
 function typeInPane(id, cmd) {
-  execFileSync("tmux", ["send-keys", "-t", paneOf(id), "-l", "--", cmd]);
-  execFileSync("tmux", ["send-keys", "-t", paneOf(id), "Enter"]);
+  env.tmux(["send-keys", "-t", paneOf(id), "-l", "--", cmd]);
+  env.tmux(["send-keys", "-t", paneOf(id), "Enter"]);
 }
 
 const api = (method, path, body) => fetch(`${env.baseUrl}${path}`, {
@@ -140,13 +140,13 @@ try {
   r.ok(await until(() => capturePane(B).includes("ping-e2e-attr")), "message text landed in the target pane");
   r.ok(capturePane(B).includes(`[hadron message from Alpha One (${A})]`),
     "attribution prefix names the SENDING agent (whoami inside the pane)");
-  execFileSync("tmux", ["send-keys", "-t", paneOf(B), "C-c"]);
+  env.tmux(["send-keys", "-t", paneOf(B), "C-c"]);
 
   typeInPane(A, `node ${CLI} message "Beta Two" "ping-raw-probe" --raw --no-enter --force`);
   r.ok(await until(() => capturePane(B).includes("ping-raw-probe")), "--raw message landed");
   const attrCount = (capturePane(B).match(/\[hadron message from/g) || []).length;
   r.ok(attrCount === 1, "--raw suppressed the attribution prefix (only the earlier one on screen)");
-  execFileSync("tmux", ["send-keys", "-t", paneOf(B), "C-c"]);
+  env.tmux(["send-keys", "-t", paneOf(B), "C-c"]);
 
   // ── 5. ambiguous name → exit 1, candidates listed, nothing delivered ──
   await api("PATCH", `/api/sessions/${A}`, { name: "Twin" });

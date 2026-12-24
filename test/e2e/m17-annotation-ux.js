@@ -24,7 +24,6 @@
  * Run: node test/e2e/m17-annotation-ux.js
  */
 import { chromium } from "playwright";
-import { execFileSync } from "child_process";
 import { writeFileSync, appendFileSync, readFileSync, readdirSync, existsSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -317,8 +316,8 @@ try {
   const cliOut = join(env.ws, "cli-ls.txt");
   const port = new URL(env.baseUrl).port;
   const cliCmd = `HADRON_PORT=${port} HADRON_TOKEN=${env.token} node ${join(REPO, "bin", "hadron.js")} annotations ls > ${cliOut} 2>&1; echo CLI-DONE >> ${cliOut}`;
-  execFileSync("tmux", ["send-keys", "-t", tmuxSession, "-l", cliCmd]);
-  execFileSync("tmux", ["send-keys", "-t", tmuxSession, "Enter"]);
+  env.tmux(["send-keys", "-t", tmuxSession, "-l", cliCmd]);
+  env.tmux(["send-keys", "-t", tmuxSession, "Enter"]);
   r.ok(await until(() => existsSync(cliOut) && readFileSync(cliOut, "utf-8").includes("CLI-DONE"), 15000),
     "CLI ran to completion inside the agent's tmux pane");
   const cli = existsSync(cliOut) ? readFileSync(cliOut, "utf-8") : "";

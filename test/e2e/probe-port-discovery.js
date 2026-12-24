@@ -55,8 +55,8 @@ try {
   const tmuxName = `hadron-${env.wsName}-alpha`;
   const outFile = `/tmp/probe-portdisc-${process.pid}.txt`;
   const script = `unset HADRON_PORT HADRON_TOKEN; node ${join(REPO, "bin", "hadron.js")} whoami > ${outFile} 2>&1`;
-  execFileSync("tmux", ["send-keys", "-t", tmuxName, "-l", script]);
-  execFileSync("tmux", ["send-keys", "-t", tmuxName, "Enter"]);
+  env.tmux(["send-keys", "-t", tmuxName, "-l", script]);
+  env.tmux(["send-keys", "-t", tmuxName, "Enter"]);
   await new Promise((res) => setTimeout(res, 1000));
   const out = existsSync(outFile) ? readFileSync(outFile, "utf-8") : "(no output)";
   try { execFileSync("rm", ["-f", outFile]); } catch {}

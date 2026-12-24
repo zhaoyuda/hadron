@@ -21,6 +21,7 @@ import { fileURLToPath } from "url";
 // Store primitives imported directly for the lock-barrier test (separate throwaway
 // workspace in THIS process — the HTTP server above runs in its own).
 import { initWorkspace as storeInit, withAgentLock, appendAgentField, saveAgent, saveAgentLocked } from "../../server/agent-store.js";
+import { privateTmux, trackChild } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = 3991;
@@ -40,6 +41,8 @@ function ok(cond, msg) {
 // done on raw prefixes against the workspace as typed then rejects the agent's
 // own cwd, and browse/suggest silently fall back to the workspace root.
 const WS_REAL = mkdtempSync(join(tmpdir(), "hadron-arttest-"));
+// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
+const PT = privateTmux(WS_REAL);
 const WS = `${WS_REAL}-link`;
 symlinkSync(WS_REAL, WS);
 let server, TOKEN;
@@ -56,13 +59,8 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
-function killTmux() {
-  try {
-    const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim().split("\n").filter((n) => n.includes(`hadron-${WS.split("/").pop()}`));
-    for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-  } catch {}
-}
+// Called after the Hadron server is killed: the private tmux server goes whole.
+function killTmux() { PT.kill(); }
 
 const agentJson = (id) => JSON.parse(readFileSync(join(WS, ".hadron", "agents", `${id}.json`), "utf-8"));
 
@@ -84,10 +82,10 @@ async function main() {
   writeFileSync(join(WS, ".hadron", "agents", "legacy.json"), JSON.stringify({ id: "legacy", name: "Legacy", group: "Workers", launchCommand: "shell",
     artifacts: [{ type: "file", value: "legacydir" }, { type: "file", value: "/etc" }, { type: "file", value: "plain.md" }], relatedAgents: [], notes: "" }));
 
-  server = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+  server = trackChild(spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
+    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  }));
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
   await waitForServer();
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();

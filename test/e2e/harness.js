@@ -4,8 +4,11 @@
  * bootWorkspace() scaffolds a throwaway workspace (with the sample agent),
  * starts a real server on a free loopback port, and waits until it answers.
  * Script checks hit the returned baseUrl directly; browser checks (Playwright)
- * drive the same instance. Call stop() to kill the server + its tmux sessions
- * and remove the temp dir.
+ * drive the same instance. The server runs on a private tmux server
+ * (<ws>/tmux.sock, test/unit/private-tmux.js) — never the shared one — and the
+ * module reads or drives its panes through the returned `tmux(args)`. Call
+ * stop() to kill the server, then that tmux server, then remove the temp dir
+ * (process exit and SIGINT/SIGTERM do the first two as well).
  *
  * This is convention, not a framework: each e2e/m*.js file is a plain node
  * script that boots a workspace, asserts, and exits non-zero on failure.
@@ -16,6 +19,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
+import { privateTmux, trackChild } from "../unit/private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(dirname(__dirname));
@@ -47,11 +51,19 @@ export async function bootWorkspace({ name = "e2e", seed, landing = "terminal" }
   }
   if (seed) await seed(ws);
 
+  // The private tmux server is started here, before Hadron, so its server
+  // options are in place for the first session: exit-empty off keeps it up
+  // with no session yet, set-clipboard on forwards a pane's OSC 52 to the
+  // attached client (the Hadron pty → xterm.js) — M10.
+  const pt = privateTmux(ws);
+  pt.tmux(["start-server", ";", "set-option", "-s", "exit-empty", "off", ";", "set-option", "-s", "set-clipboard", "on"]);
+  booted.add(pt);
+
   const port = await freePort();
-  const proc = spawn("node", [join(REPO, "server", "index.js"), ws], {
-    env: { ...process.env, PORT: String(port), HADRON_HOST: "127.0.0.1", HADRON_HOME: process.env.HADRON_HOME || mkdtempSync(join(tmpdir(), "hadron-home-")) },
+  const proc = trackChild(spawn("node", [join(REPO, "server", "index.js"), ws], {
+    env: { ...process.env, ...pt.env, PORT: String(port), HADRON_HOST: "127.0.0.1", HADRON_HOME: process.env.HADRON_HOME || mkdtempSync(join(tmpdir(), "hadron-home-")) },
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  }));
   proc.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
 
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -60,23 +72,25 @@ export async function bootWorkspace({ name = "e2e", seed, landing = "terminal" }
     try { const r = await fetch(`${baseUrl}/api/sessions`); if (r.ok) { ready = true; break; } } catch {}
     await new Promise((r) => setTimeout(r, 200));
   }
-  if (!ready) { try { proc.kill("SIGKILL"); } catch {} throw new Error("e2e server did not start"); }
+  if (!ready) { try { proc.kill("SIGKILL"); } catch {} pt.kill(); booted.delete(pt); throw new Error("e2e server did not start"); }
 
   const token = readFileSync(join(ws, ".hadron", "token"), "utf-8").trim();
   const wsName = ws.split("/").pop();
 
   function stop() {
     try { proc.kill("SIGKILL"); } catch {}
-    try {
-      const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-        .trim().split("\n").filter((n) => n.includes(`hadron-${wsName}`));
-      for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-    } catch {}
+    pt.kill();
+    booted.delete(pt);
     try { rmSync(ws, { recursive: true, force: true }); } catch {}
   }
 
-  return { baseUrl, token, ws, wsName, proc, stop };
+  // tmux(args) → stdout as a string, throws like execFileSync; always -S <sock>.
+  return { baseUrl, token, ws, wsName, proc, stop, tmux: pt.tmux, tmuxSock: pt.sock };
 }
+
+// The private tmux servers of the workspaces booted and not yet stopped —
+// waitPaneProvisioned looks a session name up on them.
+const booted = new Set();
 
 // Server is loopback-bound with no Origin (node fetch sends none), so token alone gates.
 export function authHeaders(token, extra = {}) {
@@ -114,12 +128,11 @@ export function reporter(title) {
 // environment — wait for that before typing anything into a fresh session.
 export async function waitPaneProvisioned(tmuxName, timeoutMs = 20000) {
   const t0 = Date.now();
-  const tmux = (args) => execFileSync("tmux", args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TMUX: undefined } }).trim();
   while (Date.now() - t0 < timeoutMs) {
-    try {
-      const pid = tmux(["display-message", "-p", "-t", tmuxName, "#{pane_pid}"]);
-      if (/^\d+$/.test(pid) && paneShellHasToken(pid)) return true;
-    } catch {}
+    for (const pt of booted) {
+      const pid = pt.tmuxSafe(["display-message", "-p", "-t", `=${tmuxName}:`, "#{pane_pid}"]);
+      if (pid && /^\d+$/.test(pid) && paneShellHasToken(pid)) return true;
+    }
     await new Promise((r) => setTimeout(r, 100));
   }
   return false;

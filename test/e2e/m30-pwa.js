@@ -156,10 +156,8 @@ try {
   await p3.locator('.dk[data-sid="ant"]').first().click();
   await p3.locator("#terminal-container.active .xterm").waitFor({ state: "visible", timeout: 10000 });
   await wait(1200);
-  // Fed to xterm.js directly: tmux forwards a pane's OSC 52 only with the server
-  // option `set-clipboard on` (the default `external` drops it — the real reason
-  // M10 is an XFAIL), and the e2e harness must not change the shared tmux server.
-  // The browser-side contract (handler → refused write → offer) is what this proves.
+  // Fed to xterm.js directly: the browser-side contract (handler → refused write
+  // → offer) is what this proves; M10 covers the pane → tmux → xterm.js leg.
   const b64 = Buffer.from("hello from the pane").toString("base64");
   await p3.evaluate((seq) => { term.write(seq); }, `\x1b]52;c;${b64}\x07`);
   r.ok(await until(() => p3.locator(".cn-clipboard").count().then((n) => n > 0), 8000), "refused clipboard write → a Copy offer appears");

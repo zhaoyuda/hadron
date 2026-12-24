@@ -18,6 +18,7 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSy
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
+import { privateTmux, trackChild } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -32,6 +33,8 @@ function ok(cond, msg) {
 }
 
 const WS = mkdtempSync(join(tmpdir(), "hadron-opstest-"));
+// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
+const PT = privateTmux(WS);
 // The server registers itself under HADRON_HOME/servers (hadron ls --all): a
 // private dir keeps this suite's records out of the user's ~/.hadron.
 const HH = mkdtempSync(join(tmpdir(), "hadron-opshome-"));
@@ -52,7 +55,7 @@ async function createAgent(name) {
   // tmux 3.4 sizes a new detached session from the server's LATEST client (a tiny
   // hidden web terminal on the developer's tmux → 10x5 panes where readline
   // hard-wraps). Give this throwaway pane a real width for capture-pane.
-  try { execFileSync("tmux", ["resize-window", "-t", `hadron-${WS_NAME}-${id}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
+  try { PT.tmux(["resize-window", "-t", `hadron-${WS_NAME}-${id}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
   return id;
 }
 
@@ -63,7 +66,7 @@ const archivedList = async () => (await (await fetch(`${BASE}/api/sessions/archi
 
 function tmuxAlive(agentId) {
   try {
-    execFileSync("tmux", ["has-session", "-t", `hadron-${WS_NAME}-${agentId}`], { stdio: "ignore" });
+    PT.tmux(["has-session", "-t", `hadron-${WS_NAME}-${agentId}`], { stdio: "ignore" });
     return true;
   } catch { return false; }
 }
@@ -91,19 +94,14 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
-function killTmux() {
-  try {
-    const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim().split("\n").filter((n) => n.includes(`hadron-${WS_NAME}`));
-    for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-  } catch {}
-}
+// Called after the Hadron server is killed: the private tmux server goes whole.
+function killTmux() { PT.kill(); }
 
 async function main() {
-  server = spawn("node", [join(REPO, "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+  server = trackChild(spawn("node", [join(REPO, "server", "index.js"), WS], {
+    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  }));
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
   await waitForServer();
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();
@@ -367,11 +365,11 @@ async function main() {
     const rE = await req("POST", "/api/sessions", { name: "Ops Echo", launchCommand: "cc-echo", autostart: true });
     ok(rE.status === 201, "spawn with a config-defined launcher → 201");
     const E = (await rE.json()).id;
-    try { execFileSync("tmux", ["resize-window", "-t", `hadron-${WS_NAME}-${E}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {} // see createAgent
+    try { PT.tmux(["resize-window", "-t", `hadron-${WS_NAME}-${E}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {} // see createAgent
     let pane = "";
     for (let i = 0; i < 25 && !pane.includes("custom-launcher-ran"); i++) {
       await sleep(200);
-      try { pane = execFileSync("tmux", ["capture-pane", "-p", "-t", `hadron-${WS_NAME}-${E}`], { encoding: "utf-8" }); } catch {}
+      try { pane = PT.tmux(["capture-pane", "-p", "-t", `hadron-${WS_NAME}-${E}`], { encoding: "utf-8" }); } catch {}
     }
     ok(pane.includes("custom-launcher-ran"), "autostart typed the custom launcher argv into the pane");
     ok(readAgentFile(E).launchCommand === "cc-echo", "launcher name persisted on the agent");
@@ -383,11 +381,11 @@ async function main() {
     const rS = await req("POST", "/api/sessions", { name: "Ops Spaced", launchCommand: "cc-spaced", autostart: true });
     ok(rS.status === 201, "spawn with a spaced/metachar argv element → 201");
     const S = (await rS.json()).id;
-    try { execFileSync("tmux", ["resize-window", "-t", `hadron-${WS_NAME}-${S}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {} // see createAgent
+    try { PT.tmux(["resize-window", "-t", `hadron-${WS_NAME}-${S}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {} // see createAgent
     let paneS = "";
     for (let i = 0; i < 25 && !/^one two;three$/m.test(paneS); i++) {
       await sleep(200);
-      try { paneS = execFileSync("tmux", ["capture-pane", "-p", "-t", `hadron-${WS_NAME}-${S}`], { encoding: "utf-8" }); } catch {}
+      try { paneS = PT.tmux(["capture-pane", "-p", "-t", `hadron-${WS_NAME}-${S}`], { encoding: "utf-8" }); } catch {}
     }
     ok(/^one two;three$/m.test(paneS), "argv element with space + metachar survives as ONE argument (quoted through the shell)");
   }
@@ -601,10 +599,10 @@ async function main() {
     ] }, null, 2));
     mkdirSync(join(WS, "rooms"), { recursive: true });
     server.kill("SIGKILL");
-    server = spawn("node", [join(REPO, "server", "index.js"), WS], {
-      env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+    server = trackChild(spawn("node", [join(REPO, "server", "index.js"), WS], {
+      env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
       stdio: ["ignore", "pipe", "pipe"],
-    });
+    }));
     await waitForServer();
     {
       const recs = readdirSync(join(HH, "servers")).filter((n) => n.endsWith(".json"));
@@ -638,8 +636,8 @@ async function main() {
     const tmuxName = (n) => `hadron-${WS_NAME}-${n}`;
     // Exact-name check: `has-session -t X` prefix-matches X-sh1, which would
     // report the main session alive as long as the shell survives.
-    const tmuxHas = (n) => { try { return execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").includes(n); } catch { return false; } };
-    const tmuxNew = (n) => execFileSync("tmux", ["new-session", "-d", "-s", n, "sleep 600"], { stdio: "ignore" });
+    const tmuxHas = (n) => { try { return PT.tmux(["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").includes(n); } catch { return false; } };
+    const tmuxNew = (n) => PT.tmux(["new-session", "-d", "-s", n, "sleep 600"], { stdio: "ignore" });
 
     const O = await createAgent("Orphan Owl");
     await req("PATCH", `/api/sessions/${O}`, { group: "Reviewers", task: "keep me" });
@@ -690,10 +688,10 @@ async function main() {
     tmuxNew(tmuxName(O));            // main session of an archived agent
     tmuxNew(tmuxName("nobody"));     // no record on disk at all
     server.kill("SIGKILL");
-    server = spawn("node", [join(REPO, "server", "index.js"), WS], {
-      env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+    server = trackChild(spawn("node", [join(REPO, "server", "index.js"), WS], {
+      env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
       stdio: ["ignore", "pipe", "pipe"],
-    });
+    }));
     await waitForServer();
     const orphans = await (await fetch(`${BASE}/api/orphans`)).json();
     const names = orphans.map((o) => o.tmuxSession);
@@ -747,14 +745,14 @@ async function main() {
     // and the agent — tmux alive, claude at a permission prompt — was invisible
     // to the dashboard, `hadron ls` and `hadron message` for 15 hours.
     const tmuxName = (n) => `hadron-${WS_NAME}-${n}`;
-    const tmuxHas = (n) => { try { return execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").includes(n); } catch { return false; } };
-    const tmuxNew = (n) => execFileSync("tmux", ["new-session", "-d", "-s", n, "sleep 600"], { stdio: "ignore" });
-    const tmuxKill = (n) => { try { execFileSync("tmux", ["kill-session", "-t", n], { stdio: "ignore" }); } catch {} };
+    const tmuxHas = (n) => { try { return PT.tmux(["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").includes(n); } catch { return false; } };
+    const tmuxNew = (n) => PT.tmux(["new-session", "-d", "-s", n, "sleep 600"], { stdio: "ignore" });
+    const tmuxKill = (n) => { try { PT.tmux(["kill-session", "-t", n], { stdio: "ignore" }); } catch {} };
     const agentsDir = join(WS, ".hadron", "agents");
     const logPathOf = (ws) => join(ws, ".hadron", "server.log");
     const restart = async () => {
       server.kill("SIGKILL");
-      server = spawn("node", [join(REPO, "server", "index.js"), WS], { env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" }, stdio: ["ignore", "pipe", "pipe"] });
+      server = trackChild(spawn("node", [join(REPO, "server", "index.js"), WS], { env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" }, stdio: ["ignore", "pipe", "pipe"] }));
       await waitForServer();
     };
 

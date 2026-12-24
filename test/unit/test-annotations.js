@@ -14,6 +14,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { annRailLayout } from "../../client/ann-rail-layout.js";
+import { privateTmux, trackChild } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Random high port — never 3000 (production), never the other suites' fixed ports.
@@ -28,6 +29,8 @@ function ok(cond, msg) {
 }
 
 const WS = mkdtempSync(join(tmpdir(), "hadron-anno-"));
+// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
+const PT = privateTmux(WS);
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
 let server, TOKEN;
 
@@ -47,14 +50,14 @@ async function createAgent(name) {
   // 10-column hidden web terminal on the developer's tmux makes every new pane
   // 10x5, where readline hard-wraps a literal like /hadron-review across rows).
   // Give this throwaway pane a real width so capture-pane sees whole lines.
-  try { execFileSync("tmux", ["resize-window", "-t", `hadron-${WS_NAME}-${id}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
+  try { PT.tmux(["resize-window", "-t", `hadron-${WS_NAME}-${id}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
   return id;
 }
 const annUrl = (id, rest = "") => `/api/sessions/${id}/annotations${rest}`;
 
 function capturePane(agentId) {
   try {
-    return execFileSync("tmux", ["capture-pane", "-t", `hadron-${WS_NAME}-${agentId}`, "-p"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    return PT.tmux(["capture-pane", "-t", `hadron-${WS_NAME}-${agentId}`, "-p"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
   } catch { return ""; }
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -67,13 +70,8 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
-function killTmux() {
-  try {
-    const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-      .trim().split("\n").filter((n) => n.includes(`hadron-${WS_NAME}`));
-    for (const n of names) try { execFileSync("tmux", ["kill-session", "-t", n]); } catch {}
-  } catch {}
-}
+// Called after the Hadron server is killed: the private tmux server goes whole.
+function killTmux() { PT.kill(); }
 
 // Pure rail layout (client/ann-rail-layout.js, comment-rail-spec R3) — no server needed.
 function railLayoutTests() {
@@ -191,10 +189,10 @@ function railLayoutTests() {
 
 async function main() {
   railLayoutTests();
-  server = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+  server = trackChild(spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
+    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  }));
   server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
   await waitForServer();
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();
@@ -458,7 +456,7 @@ async function main() {
 
   console.log("\n[dispatch failure + retry]");
   {
-    execFileSync("tmux", ["kill-session", "-t", `hadron-${WS_NAME}-${D}`]);
+    PT.tmux(["kill-session", "-t", `hadron-${WS_NAME}-${D}`]);
     await POST(annUrl(D), { path: "d.md", body: "fix it" });
     const j = await (await POST(annUrl(D, "/send"))).json();
     ok(j.ok && j.sent === 1 && j.dispatchError, "send with dead tmux → batch committed (sent:1) + dispatchError returned");
@@ -466,8 +464,8 @@ async function main() {
     ok(list.comments.length === 1 && list.summary.dispatchError, "dispatchError persisted in manifest summary");
     const jr = await (await POST(annUrl(D, "/retry-dispatch"))).json();
     ok(jr.ok === false && jr.dispatchError, "retry while tmux still dead → ok:false + dispatchError");
-    execFileSync("tmux", ["new-session", "-d", "-s", `hadron-${WS_NAME}-${D}`, "-x", "80", "-y", "24"]);
-    try { execFileSync("tmux", ["resize-window", "-t", `hadron-${WS_NAME}-${D}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
+    PT.tmux(["new-session", "-d", "-s", `hadron-${WS_NAME}-${D}`, "-x", "80", "-y", "24"]);
+    try { PT.tmux(["resize-window", "-t", `hadron-${WS_NAME}-${D}`, "-x", "120", "-y", "30"], { stdio: "ignore" }); } catch {}
     const jr2 = await (await POST(annUrl(D, "/retry-dispatch"))).json();
     ok(jr2.ok === true && jr2.summary.dispatchError === null, "retry after tmux back → ok, dispatchError cleared");
     await sleep(400);

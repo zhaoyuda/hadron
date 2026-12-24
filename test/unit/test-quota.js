@@ -14,6 +14,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { tmpdir } from "os";
 import { join, dirname, basename } from "path";
 import { fileURLToPath } from "url";
+import { privateTmux, trackChild } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -29,6 +30,8 @@ function ok(cond, msg) {
 }
 
 const TMP = mkdtempSync(join(tmpdir(), "hadron-quota-"));
+// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
+const PT = privateTmux(TMP);
 const CFG = join(TMP, "claude");
 const CODEX = join(TMP, "codex");
 const WS = join(TMP, "ws");
@@ -58,7 +61,7 @@ function hadron(args, { input, env = {} } = {}) {
 
 let server = null;
 async function boot() {
-  server = spawn("node", [join(REPO, "server", "index.js"), WS], { env: { ...ENV, PORT: String(PORT), HADRON_HOST: "127.0.0.1" }, stdio: ["ignore", "pipe", "pipe"] });
+  server = trackChild(spawn("node", [join(REPO, "server", "index.js"), WS], { env: { ...ENV, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" }, stdio: ["ignore", "pipe", "pipe"] }));
   for (let i = 0; i < 50; i++) { try { if ((await fetch(`${BASE}/api/health`)).ok) return; } catch {} await sleep(200); }
   throw new Error("server did not start");
 }
@@ -386,6 +389,7 @@ try {
   console.error(`  ✗ exception: ${e.stack || e}`);
 } finally {
   stop();
+  PT.kill();
   rmSync(TMP, { recursive: true, force: true });
 }
 

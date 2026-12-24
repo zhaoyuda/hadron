@@ -1,16 +1,21 @@
 /**
  * E2E runner — runs every m*.js module and summarizes, instead of the old
  * `m1 && m2 && …` chain. The chain aborted at the FIRST non-zero exit, so
- * M10's known headless-chromium clipboard failure (see XFAIL below) silently
- * skipped M11–M16 — exactly the "a bug shipped past every test" gap CLAUDE.md
+ * M10's clipboard failure (XFAIL until the harness got its private tmux
+ * server) silently skipped M11–M16 — exactly the "a bug shipped past every test" gap CLAUDE.md
  * warns about. This runs all modules regardless of individual failures and
  * exits non-zero only on an UNEXPECTED failure, so a real M11–M16 regression
- * can't hide behind M10 again.
+ * can't hide behind one module's failure again.
  *
  * XFAIL: modules known to fail for a documented environment reason (not a
  * product bug). They still run and print, but don't gate the suite. Remove a
  * module from XFAIL the moment its root cause is fixed — a stale xfail hides
  * regressions just like the old chain did.
+ *
+ * Leak guard: the harness runs every module's Hadron on a private tmux server.
+ * The shared tmux server's session names are read before and after each
+ * module; a new hadron-hadron-* session there fails the module (never XFAIL)
+ * and is named.
  */
 import { spawnSync } from "child_process";
 import { mkdtempSync } from "fs";
@@ -21,15 +26,13 @@ process.env.HADRON_HOME = process.env.HADRON_HOME || mkdtempSync(join(tmpdir(), 
 import { readdirSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
+import { sharedSessionNames, reportSharedLeaks } from "../unit/private-tmux.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-// m10: the pane's OSC 52 never reaches xterm.js — tmux forwards it only with the
-// server option `set-clipboard on` (default `external` drops it), and the harness
-// must not change that on the shared tmux server (fails identically on main).
-// Documented in CLAUDE.md. If the harness gets a private tmux server with the
-// option set, delete this entry.
-const XFAIL = new Set(["m10-clipboard.js"]);
+// Empty: m10 passes since the harness runs each module on a private tmux server
+// with `set-clipboard on` (CLAUDE.md, e2e section).
+const XFAIL = new Set([]);
 
 const modules = readdirSync(here)
   .filter((f) => /^m\d+-.*\.js$/.test(f))
@@ -39,9 +42,11 @@ const results = [];
 for (const mod of modules) {
   const label = mod.replace(/\.js$/, "");
   process.stdout.write(`\n──────── ${label} ────────\n`);
+  const before = sharedSessionNames();
   const res = spawnSync(process.execPath, [join(here, mod)], { stdio: "inherit" });
-  const failed = res.status !== 0;
-  const xfail = XFAIL.has(mod);
+  const leaked = reportSharedLeaks(before, sharedSessionNames(), label);
+  const failed = res.status !== 0 || leaked;
+  const xfail = XFAIL.has(mod) && !leaked;
   results.push({ mod, label, failed, xfail });
 }
 

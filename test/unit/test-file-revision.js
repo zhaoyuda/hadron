@@ -15,6 +15,7 @@ import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from "f
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
+import { privateTmux, trackChild } from "./private-tmux.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = 3989;
@@ -27,6 +28,8 @@ function ok(cond, msg) {
 }
 
 const WS = mkdtempSync(join(tmpdir(), "hadron-rev-"));
+// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
+const PT = privateTmux(WS);
 let server, TOKEN;
 
 const H = () => ({ "Content-Type": "application/json", "x-hadron-token": TOKEN, Origin: BASE });
@@ -34,10 +37,10 @@ const save = (path, content, baseRevision) =>
   fetch(`${BASE}/api/file`, { method: "POST", headers: H(), body: JSON.stringify({ path, content, ...(baseRevision !== undefined ? { baseRevision } : {}) }) });
 
 async function main() {
-  server = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
-    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+  server = trackChild(spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
+    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
     stdio: ["ignore", "pipe", "pipe"],
-  });
+  }));
   for (let i = 0; i < 50; i++) {
     try { const r = await fetch(`${BASE}/api/sessions`); if (r.ok) break; } catch {}
     await new Promise((r) => setTimeout(r, 200));
@@ -91,6 +94,7 @@ main()
   .catch((e) => { failed++; console.error(`  ✗ unexpected: ${e.message}`); })
   .finally(() => {
     try { server.kill("SIGKILL"); } catch {}
+    PT.kill();
     try { rmSync(WS, { recursive: true, force: true }); } catch {}
     process.exit(failed === 0 ? 0 : 1);
   });

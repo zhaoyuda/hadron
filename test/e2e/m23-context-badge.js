@@ -28,7 +28,6 @@ import { chromium } from "playwright";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, appendFileSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
-import { execFileSync } from "child_process";
 import { randomUUID } from "crypto";
 import { bootWorkspace, authHeaders, reporter, screenshotDir } from "./harness.js";
 import { claudeProjectDir } from "../../server/resume.js";
@@ -80,7 +79,7 @@ const api = (method, path, body) => fetch(`${env.baseUrl}${path}`, {
 const listed = async (auth = true) => (await (auth ? api("GET", "/api/sessions") : fetch(`${env.baseUrl}/api/sessions`))).json();
 const ctxOf = async (id, auth = true) => (await listed(auth)).find((s) => s.id === id)?.context ?? null;
 const tmuxName = (id) => `hadron-${env.wsName}-${id}`;
-const sendKeys = (id, ...keys) => execFileSync("tmux", ["send-keys", "-t", tmuxName(id), ...keys], { stdio: "ignore" });
+const sendKeys = (id, ...keys) => env.tmux(["send-keys", "-t", tmuxName(id), ...keys], { stdio: "ignore" });
 
 try {
   // ── wire form ──────────────────────────────────────────────────────────

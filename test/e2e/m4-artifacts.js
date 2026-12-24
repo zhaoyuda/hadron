@@ -14,7 +14,6 @@
  * Run: node test/e2e/m4-artifacts.js
  */
 import { WebSocket } from "ws";
-import { execFileSync } from "child_process";
 import { bootWorkspace, reporter } from "./harness.js";
 
 const r = reporter("M4 Artifact editor lifecycle");
@@ -23,7 +22,7 @@ const prefix = `hadron-${env.wsName}`;
 
 function tmuxHas(name) {
   try {
-    const out = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    const out = env.tmux(["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
     return out.split("\n").includes(name);
   } catch { return false; }
 }
@@ -60,7 +59,7 @@ try {
   await new Promise((res) => { shWs.on("close", res); shWs.close(); });
   await wait(500);
   r.ok(tmuxHas(shSession), "persistent shell tmux session survives a WS drop (reload-safe)");
-  try { execFileSync("tmux", ["kill-session", "-t", shSession]); } catch {}
+  try { env.tmux(["kill-session", "-t", shSession]); } catch {}
 } catch (e) {
   r.fail(`unexpected error: ${e.message}`);
 } finally {

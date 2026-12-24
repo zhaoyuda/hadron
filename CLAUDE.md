@@ -95,7 +95,13 @@ PORT=3001 node server/index.js ~/work &    # port 3001
 # `npm test` = test/unit/run-all.js: runs EVERY suite below regardless of earlier
 # failures and prints a summary (the old `a && b && …` chain stopped at the first
 # failure and hid the rest); exit non-zero if any suite failed. New suites go in
-# its SUITES list and here.
+# its SUITES list and here. Every suite runs its Hadron server on a private tmux
+# server (test/unit/private-tmux.js: privateTmux(<mkdtemp dir>) → <dir>/tmux.sock,
+# ≤ 100 bytes; `...PT.env` = HADRON_TMUX_SOCKET + TMUX="" into the server's env,
+# `PT.tmux(args)` = `tmux -S <sock>` for the test's own reads; trackChild(server)
+# so exit / SIGINT / SIGTERM / SIGHUP SIGKILL the server and then `tmux -S <sock>
+# kill-server`). The runner reads the shared tmux server's session names before
+# and after each suite and fails a suite that left a hadron-hadron-* session there.
 npm test
 #   = test-state-eval.js   (detectState snapshot fixtures; a background shell at an empty prompt is idle
 #                            with substatus {type:"shell",count} — not working — and a permission dialog
@@ -855,6 +861,11 @@ npm test
 #                            the diff, Delete says "file deleted", the bar shows codex's model/effort with the pickers off ("switch in
 #                            its terminal"), no claude /model rows; a codex `/cmd` or `!cmd` row goes after 4 s like a row with no transcript
 #                            (terminalOnly — codex records neither as a prompt), handed rows name the agent's program — M38)
+#   + test-tmux-isolation.js (static: every test file that spawns server/index.js passes HADRON_TMUX_SOCKET (privateTmux),
+#                            every direct tmux exec/spawn in test/unit, test/e2e and its fixtures starts its argv with -S
+#                            (`tmux -V` aside; execSync("tmux …") strings too), comments ignored; privateTmux refuses a
+#                            relative dir, a socket path over 100 bytes and a tmux-<uid> dir. test-state-detector.js —
+#                            the live harness against :3000 — is exempt)
 ```
 
 ### Reliability gate
@@ -1177,16 +1188,17 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`
 module regardless of individual failures and exits non-zero only on an
-*unexpected* failure. M10 (OSC-52 clipboard) is a documented `XFAIL` in that
-runner — it fails identically on main: tmux forwards a pane's OSC 52 to the
-outer terminal only with the server option `set-clipboard on`, and the default
-(`external`) drops it before it reaches xterm.js (verified 2026-09-29 with a
-WebSocket spy; the harness runs on the shared tmux server and must not flip a
-global option there). M30 proves the browser side by writing the sequence to
-xterm.js directly.
-This replaced the old `m1 && m2 && …` chain, where M10's failure aborted before
-M11–M20 ran (a real regression could hide behind it). Remove M10 from `XFAIL`
-the moment the clipboard bridge is fixed — a stale xfail hides regressions too.
+*unexpected* failure (a module in its `XFAIL` set — empty today — still runs and
+prints, but does not gate; a stale xfail hides regressions, so an entry goes the
+moment its cause is fixed). The harness runs each module's Hadron on a private
+tmux server (`<ws>/tmux.sock`, started before the server with `exit-empty off`
+and `set-clipboard on`); a module drives its panes through `env.tmux(args)`
+(= `tmux -S <sock>`), and `stop()` kills the server, then that tmux server, then
+removes the workspace. `set-clipboard on` is what lets M10 pass: tmux forwards a
+pane's OSC 52 to the attached client only with it (the default `external` drops
+it before it reaches xterm.js — a run with `external` fails M10's write check).
+The runner fails a module that left a hadron-hadron-* session on the shared tmux
+server (before/after snapshot of its session names), XFAIL or not.
 
 Kept out of `npm test` so the core suite stays fast and dependency-free
 (Playwright pulls a ~300MB browser). Screenshots land in `test/e2e/screenshots/`
@@ -1225,10 +1237,8 @@ staging first:
    unit `hadron-staging` on :3001, workspace `/home/ubuntu/staging-ws` with
    canary agents) — `sudo systemctl restart hadron-staging` to pick up server
    changes.
-2. `npm test` + `npm run test:e2e` in the worktree. The runner reports M10 as
-   `XFAIL` (known headless-chromium clipboard issue, fails identically on main)
-   and exits 0 when it's the only failure — so a green run means M1–M9, M11–M31
-   all passed. Any `FAIL` (non-xfail) gates the branch.
+2. `npm test` + `npm run test:e2e` in the worktree. A green run means every
+   module passed. Any `FAIL` gates the branch.
 3. `scripts/predeploy-check.sh` — live-fire proof on staging that a service
    restart does NOT interrupt running agents (claude PIDs survive, a
    mid-response canary keeps working, no auto-resume fires), plus prod-unit
@@ -1246,7 +1256,9 @@ staging first:
   `TMUX_TMPDIR` — an "isolated" `new-session` / `kill-server` lands on the
   production server (this took out every agent once). A sandbox tmux is
   `tmux -S <socket>` (immune to inherited env); a test Hadron server gets
-  `HADRON_TMUX_SOCKET=<socket>` and `TMUX` unset in its env.
+  `HADRON_TMUX_SOCKET=<socket>` and `TMUX` unset in its env — in the suites and
+  the e2e harness that is `privateTmux()` (test/unit/private-tmux.js), checked
+  statically by test-tmux-isolation.js and at run time by both runners.
 - **Boot generation** (`server/resume.js` `readBootId`): auto-resume fires at
   most once per agent per *machine* boot (Linux `/proc/sys/kernel/random/boot_id`,
   macOS `kern.boottime`); `HADRON_BOOT_ID` overrides it for tests only.

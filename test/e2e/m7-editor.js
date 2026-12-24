@@ -23,7 +23,6 @@
 import { chromium } from "playwright";
 import { writeFileSync, readFileSync, existsSync } from "fs";
 import { join } from "path";
-import { execFileSync } from "child_process";
 import { bootWorkspace, reporter, screenshotDir, authHeaders } from "./harness.js";
 
 const r = reporter("M7 Editor setting (textarea / vim)");
@@ -33,7 +32,7 @@ let browser;
 
 function tmuxSessions() {
   try {
-    const out = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    const out = env.tmux(["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
     return out.trim().split("\n");
   } catch { return []; }
 }
