@@ -447,8 +447,13 @@ const READY_POLLS = readyPollsFrom(process.env.HADRON_RESUME_READY_POLLS);
 // { refused: why } — the resume line was not run (the server's pane checks
 // under the pane lock: nothing typed, or the line typed and its Enter kept
 // back): the attempt is rolled back and { resume: false, refused } returned.
-// A released hold guards only that first delivery; the resumeCommand after it
-// is awaited, and a refusal or failure is logged as "not sent".
+// A released hold guards only that first delivery. The resumeCommand after it
+// is delivered with a 4th argument { followUp: true, isUp, program }: the
+// server re-reads the pane's foreground right before the paste (and before the
+// Enter) and refuses when the program is no longer up — claude may exit inside
+// the 6-s wait, and the line would run at the shell prompt. A refusal or a
+// failure is returned as { resume: true, ready: true, followUpRefused: why }
+// and logged as "not sent", never as "sent".
 export async function performResume(session, tmuxName, { deliver, save, generation = BOOT_GENERATION, log = console.log, launchArgv = ["claude"], readyPolls = READY_POLLS, fileExists = sessionFileExists, cursor = null, settleMs = 1500 }) {
   const rt = session.runtime;
   const runtimeName = cursor ? cursor.runtime || "cursor" : "claude";
@@ -506,11 +511,14 @@ export async function performResume(session, tmuxName, { deliver, save, generati
   const cmd = !cursor && typeof session.resumeCommand === "string" ? session.resumeCommand.replace(/[\x00-\x1f\x7f]/g, "").trim() : "";
   if (cmd) {
     await sleep(6000); // let the resumed conversation finish loading
-    // Awaited, and a refusal or a failure is logged as one (never as "sent").
+    // Awaited, and a refusal or a failure is reported as one (never as "sent").
     let r;
-    try { r = await deliver(tmuxName, cmd, true); } catch (e) { r = { refused: e.message }; }
-    if (r && r.refused) log(`[resume] ${session.id}: resumeCommand ${JSON.stringify(cmd)} not sent — ${r.refused}`);
-    else log(`[resume] ${session.id}: sent resumeCommand ${JSON.stringify(cmd)}`);
+    try { r = await deliver(tmuxName, cmd, true, { followUp: true, isUp, program: "claude" }); } catch (e) { r = { refused: e.message }; }
+    if (r && r.refused) {
+      log(`[resume] ${session.id}: resumeCommand ${JSON.stringify(cmd)} not sent — ${r.refused}`);
+      return { resume: true, ready: true, followUpRefused: r.refused };
+    }
+    log(`[resume] ${session.id}: sent resumeCommand ${JSON.stringify(cmd)}`);
   }
   return { resume: true, ready: true };
 }

@@ -50,6 +50,7 @@ import { createServer } from "net";
 import { randomUUID } from "crypto";
 import { claudeProjectDir } from "../../server/resume.js";
 import WebSocket from "ws";
+import { isKeystroke, isOperatorTyping } from "../../server/terminal-input.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -88,10 +89,14 @@ const ARGV_LOG = join(T, "argv.log");
 // A process NAMED claude that records its argv (a resume is `<launcher argv> --resume <id>`).
 writeFileSync(join(FIX, "claude"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> '${ARGV_LOG}'\nexec -a claude sleep 300\n`);
 chmodSync(join(FIX, "claude"), 0o755);
+// A process named claude that exits after 3 s (inside the resume's 6-s wait
+// before its resumeCommand): the pane is back at bash when that line is due.
+writeFileSync(join(FIX, "claude-brief"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> '${ARGV_LOG}'\nexec -a claude sleep 3\n`);
+chmodSync(join(FIX, "claude-brief"), 0o755);
 
 const SEED = {
   name: "persist", groups: ["Workers", "Ops"],
-  launchers: { "cc-x": { argv: ["claude", "--x"], kind: "claude" } },
+  launchers: { "cc-x": { argv: ["claude", "--x"], kind: "claude" }, "cc-brief": { argv: ["claude-brief", "--brief"], kind: "claude" } },
   kernels: { py: { python: "/usr/bin/python3" } },
 };
 writeFileSync(CONFIG, JSON.stringify(SEED, null, 2));
@@ -137,6 +142,16 @@ function runCli(args) {
 }
 
 try {
+  // ── 0. terminal input: mouse reports are not typing ───────────────────
+  console.log("\n0. a mouse report on the terminal WS is not typing (a held resume stays held); it still acks");
+  for (const [m, what] of [["\x1b[<64;10;5M", "SGR wheel up"], ["\x1b[<65;1;1M\x1b[<65;1;1M", "two SGR wheel-down reports"], ["\x1b[<0;3;4M\x1b[<0;3;4m", "SGR click press + release"], ["\x1b[<35;80;24M", "SGR motion"], ["\x1b[M`!!", "X10 wheel"], ["\x1b[M #$", "X10 click"], ["\x1b[96;10;5M", "urxvt wheel"]]) {
+    ok(!isOperatorTyping(m) && isKeystroke(m), `${what}: not typing, still input that acks`);
+  }
+  for (const [k, what] of [["l", "a letter"], ["\x1b[A", "arrow up"], ["\x1bOA", "arrow up (application mode)"], ["\x1b[200~ls\x1b[201~", "bracketed paste"], ["\x1b[<64;10;5Mx", "a mouse report followed by a letter"], ["\r", "Enter"]]) {
+    ok(isOperatorTyping(k), `${what}: typing`);
+  }
+  for (const r of ["\x1b[?1;2c", "\x1b[12;40R", "\x1b[I", "\x1b]11;rgb:0/0/0\x07"]) ok(!isKeystroke(r) && !isOperatorTyping(r), `terminal reply ${JSON.stringify(r)}: neither`);
+
   // ── 1. unparseable config.json ────────────────────────────────────────
   console.log("\n1. config.json that does not parse is never overwritten");
   boot();
@@ -236,7 +251,12 @@ try {
   // pb / pe: used in different ways (below). pz: ran a program at startup.
   const SID_PC = seedAgent("pc", true, { resumeCommand: "/rc" }), SID_PU = seedAgent("pu", true), SID_PR = seedAgent("pr", true);
   const SID_PW = seedAgent("pw", true), SID_PD = seedAgent("pd", true), SID_PB = seedAgent("pb", true), SID_PE = seedAgent("pe", true), SID_PZ = seedAgent("pz", true);
-  const USED = ["pu", "pw", "pr", "pd", "pb", "pe"];
+  // pk: its pane split, then the original killed. pj: its session killed and
+  // made again under the same name. px: claude exits inside the wait before
+  // its resumeCommand ("echo RCSENT-INTO-SHELL").
+  const SID_PK = seedAgent("pk", true), SID_PJ = seedAgent("pj", true);
+  const SID_PX = seedAgent("px", true, { launchCommand: "cc-brief", resumeCommand: "echo RCSENT-INTO-SHELL" });
+  const USED = ["pu", "pw", "pr", "pd", "pb", "pe", "pk", "pj"];
   seedAgent("pa", true);
   // Temp files a killed writer left (config.json.<pid>.tmp): a dead pid's is
   // removed at boot, a live process's is not touched.
@@ -273,6 +293,20 @@ try {
     ok(await waitFor(() => /\[resume\] pz: resume hold dropped — the pane ran a program before its screen could be recorded/.test(serverLog), 15000) && !onDisk("pz").runtime?.resumeHeld, "pz: a program in the foreground before the screen was recorded → hold dropped (logged), never baselined later");
     ok(resumesOf(SID_PC) === 0 && resumesOf(SID_PU) === 0, "nothing launched while the config is broken");
 
+    // A held pane that is gone, by tmux's own answer: the hold is dropped (never
+    // "could not be read" forever), and nothing is typed into the pane after it.
+    const PK = `hadron-${WS_NAME}-pk`, PJ = `hadron-${WS_NAME}-pj`;
+    const pkOrig = onDisk("pk").runtime.resumeHeld.paneId;
+    tmuxS(["split-window", "-d", "-t", PK, "-c", join(WS, "pk")]);
+    tmuxS(["kill-pane", "-t", pkOrig]);
+    tmuxS(["kill-session", "-t", PJ]);
+    try { tmuxS(["new-session", "-d", "-s", PJ, "-c", join(WS, "pj")]); } catch {}   // (or the server made it again first)
+    for (const [id, what] of [["pk", "split, original pane killed"], ["pj", "session killed and made again under its name"]]) {
+      ok(await waitFor(() => new RegExp(`\\[resume\\] ${id}: resume hold dropped — the held pane is gone \\(killed, split away or recreated\\)`).test(serverLog), 8000) && !onDisk(id).runtime?.resumeHeld, `${id}: ${what} → hold dropped, says the held pane is gone`);
+      const row = await docRow(id);
+      ok(row?.level === "yellow" && /resume was held and not sent — the held pane is gone/.test(row?.message || ""), `doctor row for ${id}: yellow, the held pane is gone (${row?.level}: ${row?.message})`);
+    }
+
     // pw: the operator's terminal on the dashboard. A terminal-query reply (the
     // browser answering tmux's DA request on attach) is not a use; a keystroke is.
     const pwWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws?session=pw&token=${encodeURIComponent(TOKEN)}`);
@@ -281,6 +315,15 @@ try {
     pwWs.send(JSON.stringify({ type: "input", data: "\x1b[?1;2c" }));
     await sleep(4000);
     ok(onDisk("pw").runtime?.resumeHeld?.paneHash && !/\[resume\] pw: resume hold dropped/.test(serverLog), "pw: a terminal-query reply on the WS keeps the hold");
+    // Mouse reports: xterm.js sends them only when the pane asked for mouse
+    // tracking — tmux `mouse on` (then tmux takes them, SGR encoding). Wheel
+    // down, a click press + release, motion; wheel up is left out (it opens
+    // tmux's copy mode). The encodings themselves are pinned in section 0.
+    tmuxS(["set-option", "-t", `hadron-${WS_NAME}-pw`, "mouse", "on"]);
+    await sleep(300);
+    for (const m of ["\x1b[<65;10;5M", "\x1b[<65;10;5M\x1b[<65;10;5M", "\x1b[<0;3;4M\x1b[<0;3;4m", "\x1b[<32;4;4M"]) pwWs.send(JSON.stringify({ type: "input", data: m }));
+    await sleep(3000);
+    ok(onDisk("pw").runtime?.resumeHeld?.paneHash && !/\[resume\] pw: resume hold dropped/.test(serverLog), "pw: mouse wheel / click reports on the WS keep the hold");
     pwWs.send(JSON.stringify({ type: "input", data: "l" }));
     ok(await waitFor(() => /\[resume\] pw: resume hold dropped — the pane was used/.test(serverLog), 3000) && !onDisk("pw").runtime?.resumeHeld, "pw: one keystroke on the agent's terminal WS → hold dropped (logged)");
     pwWs.close();
@@ -319,10 +362,9 @@ try {
     ok(!/\[resume\] pc: resume hold dropped/.test(serverLog), "a window resize does not count as using the pane");
     ok((await docRow("pc"))?.message?.startsWith("resume held"), "doctor row still says the resume is held");
     ok(/\[resume\] pq: resume hold dropped — could not confirm the pane is untouched/.test(serverLog) && !onDisk("pq").runtime?.resumeHeld, "a carried hold with no recorded screen is dropped (logged), never baselined on the current screen");
-    // pu's pane is used meanwhile.
+    // pu's pane is typed into meanwhile (no Enter: the screen changes, no command runs).
     tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pu`, "-l", "--", "echo typed-by-hand"]);
-    tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pu`, "Enter"]);
-    ok(await waitFor(() => /\[resume\] pu: resume hold dropped — the pane was used/.test(serverLog), 10000), "pu: the pane was used → hold dropped (logged)");
+    ok(await waitFor(() => /\[resume\] pu: resume hold dropped — the pane changed while \.hadron\/config\.json did not parse \(the pane's screen changed since it was created \(typed in, or the shell printed something late\)\)/.test(serverLog), 10000), "pu: typed into → hold dropped, worded as a screen change (logged)");
 
     writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));   // fixed by hand
     const heldRow = await docRow("pc");
@@ -335,7 +377,7 @@ try {
     await sleep(400);
     typeInto("pr", "clear"); typeInto("pb", "clear");
     for (const [id, what] of [["pr", "ls / + clear"], ["pd", "cd /tmp; export FOO=1; clear"], ["pb", "bash + clear"]]) {
-      ok(await waitFor(() => new RegExp(`\\[resume\\] ${id}: resume hold dropped — the pane was used after \\.hadron/config\\.json was fixed`).test(serverLog), 10000), `${id}: ${what} between release and paste → nothing typed (logged)`);
+      ok(await waitFor(() => new RegExp(`\\[resume\\] ${id}: resume hold dropped — the pane changed after \\.hadron/config\\.json was fixed`).test(serverLog), 10000), `${id}: ${what} between release and paste → nothing typed (logged)`);
     }
     // pe: text typed between the paste and the Enter → the Enter is kept back.
     const pePane = () => tmuxS(["capture-pane", "-t", `hadron-${WS_NAME}-pe`, "-p", "-J"]);
@@ -361,13 +403,34 @@ try {
     ok(await waitFor(() => /\[resume\] pc: sent resumeCommand "\/rc"/.test(serverLog), 5000) && !/\[resume\] pc: resume hold dropped/.test(serverLog) && !/\[resume\] pc: resumeCommand .*not sent/.test(serverLog), "pc: logged as sent, never refused");
     await sleep(1000);
     ok(resumesOf(SID_PC) === 1 && resumesOf(SID_PU) === 0, "exactly one launch for pc, none for pu");
-    ok(![SID_PC, SID_PU, SID_PR, SID_PW, SID_PD, SID_PB, SID_PE, SID_PZ].some((sid) => serverLog.includes(sid)), "server log never carries a session id");
+    for (const id of ["pk", "pj"]) ok(!/--resume/.test(tmuxS(["capture-pane", "-t", `hadron-${WS_NAME}-${id}`, "-p", "-J"])) && resumesOf(id === "pk" ? SID_PK : SID_PJ) === 0, `${id}: nothing typed into the pane that replaced the held one`);
+    // px: resumed, its claude exits after 3 s — inside the wait before the
+    // resumeCommand. The pane is at bash by then: nothing is typed into it.
+    const pxPane = () => tmuxS(["capture-pane", "-t", `hadron-${WS_NAME}-px`, "-p", "-J", "-S", "-200"]);
+    ok(await waitFor(() => argvLines().includes(`--brief --resume ${SID_PX}`), 15000), "px: resumed through its launcher");
+    ok(await waitFor(() => /\[resume\] px: resumeCommand "echo RCSENT-INTO-SHELL" not sent — claude is no longer running/.test(serverLog), 20000), "px: claude exited inside the wait → resumeCommand not sent (logged)");
+    await sleep(1500);
+    ok(!/RCSENT-INTO-SHELL/.test(pxPane()) && !/\[resume\] px: sent resumeCommand/.test(serverLog), "px: nothing typed at the bash prompt, never logged as sent");
+    const pxRow = await docRow("px");
+    ok(pxRow?.level === "yellow" && /resumeCommand was not sent — claude is no longer running/.test(pxRow?.message || ""), `doctor row for px: yellow, the resumeCommand was not sent (${pxRow?.level}: ${pxRow?.message})`);
+    // pu: the operator starts claude by hand after the refusal; once it is seen
+    // up, the refusal is history — its row does not come back after claude exits.
+    ok(/resume was held and not sent/.test((await docRow("pu"))?.message || ""), "pu: refusal row before claude is started by hand");
+    tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pu`, "C-u"]);   // the line typed earlier, unsent
+    typeInto("pu", "claude");
+    ok(await waitFor(() => /^claude/.test(tmuxS(["display-message", "-t", `hadron-${WS_NAME}-pu`, "-p", "#{pane_current_command}"]).trim()), 5000), "pu: claude runs in the pane");
+    await sleep(5000);
+    tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pu`, "C-c"]);
+    ok(await waitFor(() => tmuxS(["display-message", "-t", `hadron-${WS_NAME}-pu`, "-p", "#{pane_current_command}"]).trim() === "bash", 5000), "pu: back at bash");
+    const puRow = await docRow("pu");
+    ok(!/resume was held and not sent/.test(puRow?.message || ""), `pu: no refusal row after claude ran by hand and exited (${puRow?.level}: ${puRow?.message})`);
+    ok(![SID_PC, SID_PU, SID_PR, SID_PW, SID_PD, SID_PB, SID_PE, SID_PZ, SID_PK, SID_PJ, SID_PX].some((sid) => serverLog.includes(sid)), "server log never carries a session id");
     ok(!((await docRow("pc"))?.message || "").startsWith("resume held"), "doctor row no longer says held");
   }
   await stop("SIGKILL");
   // A healthy boot (next machine boot: panes gone) resumes through the custom launcher once.
-  for (const id of ["pc", "pu", "pn", "pr", "pa", "pq", "pw", "pd", "pb", "pe", "pz"]) { try { tmuxS(["kill-session", "-t", `hadron-${WS_NAME}-${id}`]); } catch {} }
-  for (const id of ["pu", "pn", "pr", "pa", "pq", "pw", "pd", "pb", "pe", "pz"]) rmSync(join(HD, "agents", `${id}.json`), { force: true });
+  for (const id of ["pc", "pu", "pn", "pr", "pa", "pq", "pw", "pd", "pb", "pe", "pz", "pk", "pj", "px"]) { try { tmuxS(["kill-session", "-t", `hadron-${WS_NAME}-${id}`]); } catch {} }
+  for (const id of ["pu", "pn", "pr", "pa", "pq", "pw", "pd", "pb", "pe", "pz", "pk", "pj", "px"]) rmSync(join(HD, "agents", `${id}.json`), { force: true });
   serverLog = "";
   boot("persist-2");
   ok(await waitUp(), "healthy boot (new boot id)");

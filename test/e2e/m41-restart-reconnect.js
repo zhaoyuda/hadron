@@ -447,9 +447,10 @@ try {
   r.ok(crossTab.orphaned && crossTab.connected && /MINE,1/.test(crossTab.csv || ""), `9: a cross-tab message before the poll orphans the dirty CSV pane, edits kept (${JSON.stringify(crossTab)})`);
   await page.unroute("**/api/sessions");
 
-  // The agent is archived: its orphaned panes are released on the next poll;
-  // the text editor's unsaved text is still in its draft (M16 recovery), the
-  // CSV's edit-mode text goes with its pane.
+  // The agent is archived: the text editor's pane is released on the next poll
+  // (its unsaved text is in its draft — M16 recovery); the CSV's edit-mode text
+  // has no draft, so its pane is kept (stranded) with a note and a message, and
+  // shows beside the next agent opened until its × closes it.
   const hPath = await page.evaluate((h) => sessions.find((s) => s.id === "alpha").artifacts[h].value, hi);
   await page.evaluate(() => {   // h.txt's pane orphaned too (its tab named nowhere)
     for (const w of document.querySelectorAll(".split-pane-wrap")) if (w.querySelector(".text-edit-area")) { w.dataset.tabId = ""; orphanSplitPanes.add(w); }
@@ -457,9 +458,30 @@ try {
   r.ok(await page.evaluate(() => orphanSplitPanes.size) === 2, "9: two orphaned panes before the archive");
   const arch = await fetch(`${env.baseUrl}/api/sessions/alpha`, { method: "DELETE", headers: authHeaders(env.token) });
   r.ok(arch.ok, `9: alpha archived (${arch.status})`);
-  r.ok(await until(() => page.evaluate(() => orphanSplitPanes.size === 0 && !document.querySelector('.split-pane-wrap[data-sid="alpha"]')), 8000), "9: its orphaned panes are released on the next poll (none kept, none in the page)");
+  let sawWarn = false;
+  const strandedOk = await until(async () => {
+    const st = await page.evaluate(() => {
+      const ws = [...orphanSplitPanes];
+      return { n: ws.length, g: ws.length === 1 && !!ws[0].__g && ws[0].dataset.stranded === "1", csv: ws[0]?.querySelector(".csv-edit-area")?.value || "", note: ws[0]?.querySelector(".split-pane-note")?.textContent || "", warn: !!document.querySelector(".center-notif.cn-warn"), txt: ws.some((w) => w.querySelector(".text-edit-area")) };
+    });
+    if (st.warn) sawWarn = true;
+    return st.g && !st.txt && /MINE,1/.test(st.csv) && /Unsaved edits kept here/.test(st.note) && sawWarn;
+  }, 8000, 100);
+  r.ok(strandedOk, `9: the text pane is released; the CSV pane in edit mode with unsaved text is kept, with a note and a message (warn seen: ${sawWarn})`);
   const draft = await page.evaluate((p) => localStorage.getItem(`hadron-draft:${p}`), hPath);
   r.ok(/UNSAVED-H/.test(draft || ""), "9: the text editor's unsaved text survives as its draft (reopening the file restores it)");
+  await wait(3500);
+  r.ok(await page.evaluate(() => orphanSplitPanes.size === 1), "9: the kept CSV pane survives the next polls");
+  // A new agent opened in a split layout: the kept pane is shown beside it; × closes it.
+  const mk = await fetch(`${env.baseUrl}/api/sessions`, { method: "POST", headers: authHeaders(env.token), body: JSON.stringify({ name: "gamma", launchCommand: "shell", cwd: env.ws }) });
+  const gammaId = (await mk.json()).id;
+  r.ok(mk.status === 201 && gammaId, `9: a second agent created (${mk.status})`);
+  await until(() => page.evaluate((id) => sessions.some((s) => s.id === id), gammaId), 6000);
+  await page.evaluate((id) => { switchSession(id); if (layoutMode === "tabs") cycleLayout(); else renderWorkContent(); }, gammaId);
+  const strandedPane = page.locator('.split-pane-wrap[data-stranded="1"]');
+  r.ok(await until(async () => (await strandedPane.count()) === 1 && await strandedPane.isVisible() && /MINE,1/.test(await strandedPane.locator(".csv-edit-area").inputValue()), 6000), "9: the kept pane shows beside the next agent, its text intact");
+  await strandedPane.locator(".split-pane-close").click();
+  r.ok(await until(() => page.evaluate(() => orphanSplitPanes.size === 0 && !document.querySelector('.split-pane-wrap[data-stranded="1"]')), 4000), "9: its × closes it");
 } catch (e) {
   r.fail(`unexpected error: ${e.stack || e.message}`);
 } finally {

@@ -16,6 +16,7 @@ import { probeClaudeCaps, RuntimeTracker, performResume, BOOT, isClaudeCmd, deci
 import { randomUUID } from "crypto";
 import { loadAgents, loadAgent, saveAgent, saveAgentLocked, archiveAgent, deleteAgent, initWorkspace, getWorkspaceDir, appendAgentField, removeAgentArtifact, isSelfWrite, readWorkspaceConfig, updateWorkspaceConfig, workspaceConfigProblem } from "./agent-store.js";
 import { resolve } from "path";
+import { isKeystroke, isOperatorTyping } from "./terminal-input.js";
 import { tmux, tmuxSafe, tmuxAsync, tmuxSafeAsync, isTmuxTimeout, tmuxStats, TMUX_TIMEOUT_MS, TMUX_HISTORY_LINES, isValidId, shellQuoteArgv, tmuxArgv, setSlowCallObserver } from "./tmux.js";
 import { findRegistrySession, findTmuxlessRecordFor, classifyTmuxless, readRegistry, processIdentity, parentPid, REGISTRY_ROOT, REGISTRY_STATUSES, REGISTRY_TMUX_SINCE } from "./session-registry.js";
 import { syncSkills } from "./skills.js";
@@ -892,7 +893,10 @@ function classifyAgentHealth(session, { paneExists, paneCmd, cwdShared, now, reg
   // A held resume that was dropped or refused (resumeRefusedFor): the pane is
   // at a shell, the conversation is not running, and only this says why.
   const rr = session.resumeRefused;
-  if (rr && isShellCmd((paneCmd || "").trim())) return { level: "yellow", message: `resume was held and not sent — ${rr.why}` };
+  if (rr && isShellCmd((paneCmd || "").trim())) {
+    if (rr.what === "resumeCommand") return { level: "yellow", message: `the resume ran but its resumeCommand was not sent — ${rr.why}` };
+    return { level: "yellow", message: `resume was held and not sent — ${rr.why}` };
+  }
   if (isScreenBackend(session.backend)) return classifyCursorHealth(session, now);
   const looksClaude = /^claude/i.test((paneCmd || "").trim());
   if (looksClaude) {
@@ -4010,16 +4014,7 @@ const runtimeSaveTimers = new Map();
 // Input typed into an agent's PRIMARY pane acks everything raised so far (a
 // shell tab is another tmux session — typing there says nothing about the
 // agent's own screen). Only ever moves ackRev up to the current attentionRev.
-// xterm answers the pane's terminal queries on the SAME input channel — device
-// attributes (ESC[?..c / ESC[>..c), cursor position (ESC[r;cR), focus in/out
-// (ESC[I / ESC[O), DSR-OK (ESC[0n), DECXCPR (ESC[?r;cR), DECRPM (ESC[..$y),
-// OSC and DCS replies — and tmux asks on every attach. Those
-// are the terminal talking, not the operator: they must not count as "seen".
-// Arrow keys (ESC[A..D), Alt+key (ESC x) and bracketed paste are keystrokes.
-const TERMINAL_REPLY_RE = /^\x1b(\[[?>][\d;]*c|\[\??[\d;]*(R|n|\$y)|\[[IO]|\]|P)/;
-function isKeystroke(data) {
-  return typeof data === "string" && data.length > 0 && !TERMINAL_REPLY_RE.test(data);
-}
+// What counts as a keystroke and as typing: server/terminal-input.js.
 function ackByInput(sessionId) {
   const s = sessions.get(sessionId);
   if (!s) return;
@@ -4154,6 +4149,17 @@ function dropResumeHold(sessionId, session, why) {
   if (session?.runtime?.resumeHeld) { delete session.runtime.resumeHeld; saveRuntimeCheckpoint(session, true); }
   if (why) resumeRefusedFor(sessionId, session, why);
 }
+// A refusal is history once the agent's program has been seen up in the pane
+// for as many polls as the runtime tracker needs to settle (the operator
+// started it by hand): the yellow row does not come back after it exits.
+const REFUSAL_CLEAR_POLLS = 3;
+function refusalClearer(session, isUp) {
+  let n = 0;
+  return (cmd) => {
+    if (!isUp(cmd)) { n = 0; return; }
+    if (++n >= REFUSAL_CLEAR_POLLS && session.resumeRefused) delete session.resumeRefused;
+  };
+}
 function resumeRefusedFor(sessionId, session, why) {
   if (session) session.resumeRefused = { why, at: new Date().toISOString() };
   const line = `[resume] ${sessionId}: resume hold dropped — ${why}`;
@@ -4211,10 +4217,24 @@ function paneSnapshot(target) {
 // what changed. pasted: the resume line sits on the prompt (the check before
 // the Enter) — the last row must end with it, and without it the screen must
 // read as recorded.
+// The hold's pane no longer in the agent's session, by tmux's own answer:
+// true = gone (killed, split away, moved, the session recreated), false = still
+// there, null = tmux did not answer (ask again next poll).
+function heldPaneGone(sessionId, paneId) {
+  let out;
+  try { out = tmux(["list-panes", "-a", "-F", "#{pane_id}\t#{session_name}"]); } catch { return null; }
+  const name = tmuxSessionName(sessionId);
+  return !out.split("\n").some((l) => l === `${paneId}\t${name}`);
+}
+const PANE_UNREADABLE = "the pane could not be read";
+const PANE_GONE = "the held pane is gone (killed, split away or recreated)";
 function paneUntouched(sessionId, held, { pasted = null, used = false } = {}) {
   if (used) return "a key was typed in its terminal";
   const snap = paneSnapshot(held.paneId);
-  if (!snap || snap.session !== tmuxSessionName(sessionId)) return "the pane could not be read";
+  if (!snap || snap.session !== tmuxSessionName(sessionId)) {
+    const gone = heldPaneGone(sessionId, held.paneId);
+    return gone ? PANE_GONE : PANE_UNREADABLE;
+  }
   if (snap.panePid !== held.panePid) return "its shell was replaced";
   if (!isShellCmd(snap.cmd)) return "a program runs in it";
   if (snap.fg !== true) return "its shell is not in the foreground (a nested shell, su or sudo?)";
@@ -4227,18 +4247,23 @@ function paneUntouched(sessionId, held, { pasted = null, used = false } = {}) {
     rows = [...rows.slice(0, -1), last.slice(0, last.length - pasted.length).replace(/\s+$/, "")].filter(Boolean);
     rows = rows.filter((r, i) => !(i + 1 < rows.length && rows[i + 1].length > r.length && rows[i + 1].startsWith(r)));
   }
-  if (rowsHash(rows) !== held.paneHash) return "the screen changed";
+  if (rowsHash(rows) !== held.paneHash) return "the pane's screen changed since it was created (typed in, or the shell printed something late)";
   return null;
 }
 // The baseline, once, right after the pane was created: the fresh shell in the
 // foreground with a non-empty screen, read alike for a second.
 async function takeResumeBaseline(sessionId, session, mem) {
   const t0 = Date.now();
-  let prev = null, since = 0;
+  let prev = null, since = 0, seen = false;
   while (resumeHolds.get(sessionId) === mem) {
-    if (Date.now() - t0 > RESUME_BASELINE_MS) { dropResumeHold(sessionId, session, `its fresh shell's screen could not be recorded within ${RESUME_BASELINE_MS / 1000} s; ${NOT_RESUMED}`); return; }
+    if (Date.now() - t0 > RESUME_BASELINE_MS) {
+      const why = seen ? "the prompt keeps redrawing" : "the pane could not be read";
+      dropResumeHold(sessionId, session, `its fresh shell's screen could not be recorded within ${RESUME_BASELINE_MS / 1000} s (${why}); ${NOT_RESUMED}`);
+      return;
+    }
     const snap = paneSnapshot(tmuxSessionName(sessionId));
     if (snap) {
+      seen = true;
       if (!isShellCmd(snap.cmd) || snap.fg === false) { dropResumeHold(sessionId, session, `the pane ran a program before its screen could be recorded; ${NOT_RESUMED}`); return; }
       const key = snap.fg && snap.rows.length ? JSON.stringify([snap.paneId, snap.panePid, snap.path, snap.children, rowsHash(snap.rows)]) : null;
       if (key && key === prev) {
@@ -4265,8 +4290,9 @@ function retryHeldResumes() {
     if (mem.baselining) continue;
     if (launchLocks.has(id) || handoffLocks.has(id) || handoffPending.has(id)) continue;
     const changed = paneUntouched(id, held);
-    if (changed === "the pane could not be read") continue; // tmux did not answer: next poll
-    if (changed) { dropResumeHold(id, s, `the pane was used while .hadron/config.json did not parse (${changed}); ${NOT_RESUMED}`); continue; }
+    if (changed === PANE_UNREADABLE) continue; // tmux did not answer: next poll
+    if (changed === PANE_GONE) { dropResumeHold(id, s, `${PANE_GONE}; ${NOT_RESUMED}`); continue; }
+    if (changed) { dropResumeHold(id, s, `the pane changed while .hadron/config.json did not parse (${changed}); ${NOT_RESUMED}`); continue; }
     if (problem === undefined) problem = !!workspaceConfigProblem();
     if (problem) continue;
     if (launcherNeedsConfig(s)) { dropResumeHold(id, s, `.hadron/config.json parses again but defines no launcher "${safeLauncherName(s.launchCommand) || "?"}"; not resumed`); continue; }
@@ -4287,17 +4313,39 @@ const RESUME_ENTER_TEST_DELAY_MS = testDelayMs("HADRON_TEST_RESUME_ENTER_DELAY_M
 // performResume's deliveries. A released hold guards the FIRST one (the resume
 // line): under the pane lock, the buffer is loaded, then paneUntouched runs
 // synchronously right before the paste (deliverToPane's guard — nothing awaits
-// between them) and again before the Enter, all against the pane id. Anything
-// later (the resumeCommand, typed into the program the resume started) goes
-// through the pane lock unguarded.
+// between them) and again before the Enter, all against the pane id. The
+// resumeCommand (followUp) goes into the program the resume started: under the
+// pane lock, a fresh read of the pane's foreground must still be that program
+// right before the paste and before the Enter — claude can exit inside the
+// wait, and the line would run at the shell prompt (resumeFollowUpGuard).
+function resumeFollowUpGuard(tmuxName, { isUp, program = "claude" }) {
+  return () => {
+    const cmd = tmuxSafe(["display-message", "-t", tmuxName, "-p", "#{pane_current_command}"]);
+    if (cmd === null) return "the pane could not be read";
+    if (!isUp(cmd.trim())) return `${program} is no longer running`;
+    return null;
+  };
+}
 const resumeDeliver = (sessionId, release) => {
   let first = true;
-  return async (tmuxName, text, enter) => {
+  return async (tmuxName, text, enter, follow = null) => {
     const guarded = !!release && first;
     first = false;
+    if (follow?.followUp && typeof follow.isUp === "function") {
+      const check = resumeFollowUpGuard(tmuxName, follow);
+      return withPaneLock(sessionId, async () => {
+        try { await deliverToPane(tmuxName, text, enter, check, async () => check()); }
+        catch (e) {
+          if (e.enterHeld) return { refused: `${check() || "the pane changed"} — the line was typed but Enter was not sent; Primary shows it` };
+          if (e.shell && !e.pasted) return { refused: e.shell };
+          throw e;
+        }
+        return undefined;
+      });
+    }
     if (!guarded) return withPaneLock(sessionId, () => deliverToPane(tmuxName, text, enter));
     if (RESUME_RELEASE_TEST_DELAY_MS) await new Promise((r) => setTimeout(r, RESUME_RELEASE_TEST_DELAY_MS));
-    const usedAfterFix = (what) => `the pane was used after .hadron/config.json was fixed (${what}); ${NOT_RESUMED}`;
+    const usedAfterFix = (what) => `the pane changed after .hadron/config.json was fixed (${what}); ${NOT_RESUMED}`;
     return withPaneLock(sessionId, async () => {
       let enterHeld = null;
       try {
@@ -4309,7 +4357,7 @@ const resumeDeliver = (sessionId, release) => {
             return enterHeld;
           });
       } catch (e) {
-        if (e.enterHeld && enterHeld) return { refused: `the pane was used after .hadron/config.json was fixed (${enterHeld}) — the resume line was typed but Enter was not sent; Primary shows the line — ${NOT_RESUMED}` };
+        if (e.enterHeld && enterHeld) return { refused: `the pane changed after .hadron/config.json was fixed (${enterHeld}) — the resume line was typed but Enter was not sent; Primary shows the line — ${NOT_RESUMED}` };
         if (e.shell && !e.pasted) return { refused: usedAfterFix(e.shell) };
         throw e;
       } finally {
@@ -4320,7 +4368,12 @@ const resumeDeliver = (sessionId, release) => {
   };
 };
 const logResumeResult = (sessionId, session) => (r) => {
-  if (r.refused) resumeRefusedFor(sessionId, session, r.refused);
+  if (r.followUpRefused) {
+    // The resume itself ran; its resumeCommand was kept back (resume.js logged
+    // the "not sent" line). A doctor note, warned once per agent.
+    session.resumeRefused = { why: r.followUpRefused, at: new Date().toISOString(), what: "resumeCommand" };
+    warnOnce(`resume-command:${sessionId}`, `[resume] ${sessionId}: resumeCommand not sent — ${r.followUpRefused}`);
+  } else if (r.refused) resumeRefusedFor(sessionId, session, r.refused);
   else if (r.reason) console.log(`[resume] ${sessionId}: skip — ${r.reason}`);
 };
 // A resume that will not start now: say so, once per call (a released hold
@@ -4381,7 +4434,8 @@ function startMonitor(sessionId, { ensured = null } = {}) {
     registry: registryLookupFor(sessionId),
   });
   runtimeTrackers.set(sessionId, tracker);
-  detector.onCmd = (cmd) => tracker.observe(cmd);
+  const clearRefusal = refusalClearer(session, isClaudeCmd);
+  detector.onCmd = (cmd) => { tracker.observe(cmd); clearRefusal(cmd); };
 
   console.log(`Monitor started for session: ${sessionId}`);
   if (!created) { carryResumeHold(sessionId, session); return; }
@@ -4427,7 +4481,8 @@ function startCursorTracking(sessionId, session, detector, created) {
   const isUp = pi ? piIsUp : codex ? codexIsUp : cursorIsUp;
   const tracker = new CursorRuntimeTracker(session, { save: saveRuntimeCheckpoint, cwdShared: () => isCursorCwdShared(sessionId), chatMeta: store.meta, newestChat: store.newest, where: store.where, runtime, isUp, label: pi ? "Pi agent" : codex ? "codex agent" : "cursor agent" });
   runtimeTrackers.set(sessionId, tracker);
-  detector.onCmd = (cmd) => tracker.observe(cmd);
+  const clearRefusal = refusalClearer(session, (cmd) => isUp(cmd, session));
+  detector.onCmd = (cmd) => { tracker.observe(cmd); clearRefusal(cmd); };
   console.log(`Monitor started for session: ${sessionId} (${runtime})`);
   if (!created) { carryResumeHold(sessionId, session); return; }
   if (!holdResumeForConfig(sessionId, session)) resumeScreenAgent(sessionId, session);
@@ -4914,8 +4969,8 @@ async function handleTerminalConnection(ws) {
     pty.write(data);
     monitors.get(sessionId)?.wake();   // keystrokes: end any capture backoff
     if (!isShell && isKeystroke(data)) {
-      ackByInput(sessionId);            // typing into the agent's pane = you have seen it
-      operatorTypedInPane(sessionId);   // and a held resume is never typed after it
+      ackByInput(sessionId);            // input into the agent's pane = you have seen it (a click or wheel turn too)
+      if (isOperatorTyping(data)) operatorTypedInPane(sessionId);   // and a held resume is never typed after it
     }
   };
   ws.on("message", (msg) => {

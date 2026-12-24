@@ -756,7 +756,9 @@ function renderWorkContent() {
   // the same node, edits included, goes back below. Direct children only: the
   // .split-pane inside a wrap stays in its wrap.
   wsContent.querySelectorAll(":scope > .split-pane-wrap, :scope > .split-pane, :scope > .split-handle").forEach((el) => el.remove());
-  const orphansHere = [...orphanSplitPanes].filter((w) => w.dataset.sid === activeSessionId);
+  // A stranded pane (its agent gone, unsaved text kept — releaseOrphanPanes)
+  // goes beside whichever agent is open.
+  const orphansHere = [...orphanSplitPanes].filter((w) => w.dataset.sid === activeSessionId || w.dataset.stranded === "1");
   let artContainer = document.getElementById("artifact-container");
   if (!artContainer) {
     artContainer = document.createElement("div");

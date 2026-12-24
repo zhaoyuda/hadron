@@ -880,27 +880,44 @@ npm test
 #                            whitespace trimmed, a row that is a strict prefix of the next one (readline's redraw fragment)
 #                            dropped, so a window resize 80→200→30 columns is no use of the pane), read alike for a second; a
 #                            program in the foreground before that (PROMPT_COMMAND running `sleep`) drops the hold "the pane ran
-#                            a program before its screen could be recorded", no stable screen within 15 s drops it too, never
-#                            baselined later; a keystroke on the agent's own terminal WS drops it for good "the pane was used (a
-#                            key was typed in its terminal)" (a terminal-query reply does not — the ackByInput rule); typed some
+#                            a program before its screen could be recorded", no stable screen within 15 s drops it too ("the prompt
+#                            keeps redrawing", or "the pane could not be read" when no capture answered), never baselined later; a
+#                            keystroke on the agent's own terminal WS drops it for good "the pane was used (a key was typed in its
+#                            terminal)" — a terminal-query reply does not, nor does a mouse report (server/terminal-input.js
+#                            isOperatorTyping: SGR ESC[<b;x;y M/m, X10 ESC[M + 3 bytes, urxvt ESC[b;x;yM, also several in one
+#                            message; proven live with tmux `mouse on`: wheel, click, motion keep the hold; ackByInput still
+#                            counts a mouse report as input that acks — isKeystroke, unchanged); typed some
 #                            other way (`tmux send-keys`, a direct attach) — `ls /` then `clear`, `cd /tmp; export FOO=1; clear`,
 #                            `bash` then `clear`, an echo — the 3-s poll, the check right before the paste and the check right
 #                            before the Enter (resumeDeliver under withPaneLock, every tmux call on the pane id, the buffer
 #                            loaded before the synchronous check so nothing awaits between check and paste) require the same
 #                            pane id and pid, the same cwd, the shell as the tty's foreground process group (`ps -o tpgid=` ==
 #                            pane pid: a nested shell, su, sudo -s fail it), the same reaped-children count and the same screen
-#                            (before the Enter: the last row ends with the resume line, the rest as recorded); text typed in the
+#                            (a screen change reads "the pane's screen changed since it was created (typed in, or the shell printed
+#                            something late)" — an rc's background echo after the baseline is the same finding; before the Enter:
+#                            the last row ends with the resume line, the rest as recorded); the held pane GONE while tmux answers
+#                            (killed after a split-window, the session killed and made again under its name, the pane moved to
+#                            another session: its %N no longer listed under the agent's session in `list-panes -a`) drops the hold
+#                            "the held pane is gone (killed, split away or recreated)" — only a tmux that did not answer waits for
+#                            the next poll (before, an unreadable pane waited forever and doctor said "resumes within seconds");
+#                            text typed in the
 #                            paste→Enter gap keeps the Enter back ("the resume line was typed but Enter was not sent");
 #                            HADRON_TEST_RESUME_RELEASE_DELAY_MS / HADRON_TEST_RESUME_ENTER_DELAY_MS widen the two windows in the
 #                            test. Not detectable: a shell builtin (`export X=1`) cleared with Ctrl+L in the same shell and cwd
 #                            (no program run, nothing left on screen); on macOS (no /proc) also a program run and then
 #                            `clear`ed. Every drop or refusal sets runtime-only `resumeRefused {why, at}` (never on disk or the
 #                            wire list), warnOnce `resume-refused:<id>` (one server.log line) and a yellow `hadron doctor` row
-#                            "resume was held and not sent — <why>" while the pane is at a shell; the held row reads the config
+#                            "resume was held and not sent — <why>" while the pane is at a shell; it clears once an agent program
+#                            is seen up in the pane for 3 polls (refusalClearer — the operator started claude by hand; its later
+#                            exit does not bring the row back); the held row reads the config
 #                            at doctor time (red "does not parse" only while it does not); performResume rolls the
-#                            restoreAttempt back ({refused}); the guard covers the FIRST delivery only — the resumeCommand
-#                            ("/rc") after it is awaited, typed into the resumed claude, logged "sent" (a refusal or failure
-#                            "not sent — …"); a resume holds launchLocks on the claude path too and waits while a handoff is
+#                            restoreAttempt back ({refused}); the resumeCommand ("/rc") after the resume, on every path (held or
+#                            plain boot), is pasted under the pane lock only while a fresh read shows claude in the foreground
+#                            (resumeFollowUpGuard, before the paste and before the Enter): a claude that exited inside the 6-s
+#                            wait gets nothing typed into its shell — log `resumeCommand "…" not sent — claude is no longer
+#                            running`, warnOnce `resume-command:<id>`, resumeRefused {what: "resumeCommand"} and a yellow doctor
+#                            row "the resume ran but its resumeCommand was not sent — …" (fixture claude-brief: up 3 s); claude
+#                            still up → "sent resumeCommand"; a resume holds launchLocks on the claude path too and waits while a handoff is
 #                            pending (one log line when it does not start); a fixed file without that
 #                            launcher drops it too; every pane this boot creates starts a FRESH hold (no screen carried over) or
 #                            drops the old one, archive removes it from the record (archiveAgent) and the 3-s retry list; a
@@ -1263,8 +1280,12 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            tab (a change on disk → the conflict dialog, nothing overwritten); a cross-tab message that arrives
 #                            before the poll and no longer names a dirty pane's tab orphans it like the poll path
 #                            (orphanDirtyPanesNotIn); an archived/deleted agent's orphaned panes are released on the next poll
-#                            (releaseOrphanPanes) — a text editor's unsaved text stays in its M16 draft, a CSV's edit-mode text
-#                            goes with its pane; with a
+#                            (releaseOrphanPanes) when their text is safe elsewhere — a text editor's unsaved text in its M16
+#                            draft; text with nowhere else to go keeps its pane STRANDED (data-stranded, a note in the pane, one
+#                            "Unsaved edits kept in a pane" message): a CSV in edit mode with unsaved text (textarea value ≠
+#                            defaultValue — a Save resets it) or a draft persistDraftNow could not store (over DRAFT_MAX_BYTES,
+#                            storage full); a stranded pane survives the polls, shows beside whichever agent is open in a split
+#                            layout, and goes by its ×; with a
 #                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
 #                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,
 #                            gone once the file parses), and a group the user creates is refused with one alert naming the file)

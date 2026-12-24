@@ -657,6 +657,7 @@ function renderCSVTable(container, text, filePath, fileRev) {
         })
         .then((r) => {
           raw = content;
+          ta.defaultValue = content;   // saved: releaseOrphanPanes reads value !== defaultValue as unsaved
           status.textContent = "Saved";
           if (r.idempotent) { baseRev = r.rev; }
           else {
@@ -1199,17 +1200,38 @@ function orphanDirtyPanesNotIn(sid, tabs) {
 }
 
 // An orphaned pane whose agent left the list (archived, deleted) can never be
-// shown again: it is released. A text editor's unsaved text is in its draft
+// shown with that agent again. A text editor's unsaved text is in its draft
 // (markdown.js editorDrafts → localStorage, flushed here first): opening the
-// file again restores it (M16). A CSV's edit-mode text has no draft and goes
-// with the pane. live: the agent ids of the poll that just answered.
+// file again restores it (M16), and the pane is released. Text with nowhere
+// else to go stays on screen instead: a CSV in edit mode with unsaved text
+// (no CSV draft), or a draft persistDraftNow could not store (over
+// DRAFT_MAX_BYTES, storage full). Such a pane is STRANDED (data-stranded):
+// renderWorkContent shows it beside whichever agent is open (split layouts),
+// with a note in the pane and one message, until its × removes it.
+// live: the agent ids of the poll that just answered.
+function strandOrphanPane(wrap, why) {
+  if (wrap.dataset.stranded === "1") return;
+  wrap.dataset.stranded = "1";
+  const note = document.createElement("div");
+  note.className = "split-pane-note";
+  note.textContent = `Unsaved edits kept here — ${why}. Copy them or save, then close this pane (×).`;
+  wrap.insertBefore(note, wrap.firstChild);
+  if (typeof showCenterMessage === "function") showCenterMessage(`Unsaved edits kept in a pane — ${why}`, "warn");
+}
 function releaseOrphanPanes(live) {
   let released = 0;
   for (const wrap of [...orphanSplitPanes]) {
     if (live.has(wrap.dataset.sid)) continue;
+    if (wrap.dataset.stranded === "1") continue;
+    let keep = null;
+    const csv = wrap.querySelector(".csv-edit-area");
+    if (csv && csv.value !== csv.defaultValue) keep = "its agent is gone and a CSV's edit-mode text has no draft";
     if (wrap.querySelector(".text-edit-area") && typeof editorDrafts !== "undefined") {
-      for (const [path, d] of editorDrafts) if (d.content !== d.baseline) persistDraftNow(path);
+      for (const [path, d] of editorDrafts) {
+        if (d.content !== d.baseline && !persistDraftNow(path)) keep = keep || "its agent is gone and the draft could not be stored in this browser";
+      }
     }
+    if (keep) { strandOrphanPane(wrap, keep); continue; }
     const handle = wrap.previousElementSibling;
     if (handle && handle.classList.contains("split-handle")) handle.remove();
     wrap.remove();
