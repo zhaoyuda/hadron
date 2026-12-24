@@ -445,8 +445,13 @@ try {
     return { orphaned: !!w, connected: !!w?.isConnected, csv: w?.querySelector(".csv-edit-area")?.value || null };
   }, [gi, hi]);
   r.ok(crossTab.orphaned && crossTab.connected && /MINE,1/.test(crossTab.csv || ""), `9: a cross-tab message before the poll orphans the dirty CSV pane, edits kept (${JSON.stringify(crossTab)})`);
-  await page.unroute("**/api/sessions");
 
+  // The cross-tab message made h.txt the active tab and its pane is rebuilt for
+  // it (the textarea sits in the artifact pool meanwhile): wait for the pane to
+  // hold the editor again, unsaved text restored, before orphaning it by hand.
+  // The polls stay held until the archive so nothing rebuilds it in between.
+  r.ok(await until(() => page.evaluate(() => [...document.querySelectorAll(".split-pane-wrap .text-edit-area")].filter((t) => /UNSAVED-H/.test(t.value)).length === 1), 8000),
+    "9: h.txt's pane is back after the cross-tab rebuild, unsaved text in it");
   // The agent is archived: the text editor's pane is released on the next poll
   // (its unsaved text is in its draft — M16 recovery); the CSV's edit-mode text
   // has no draft, so its pane is kept (stranded) with a note and a message, and
@@ -476,6 +481,7 @@ try {
   await page.evaluate(() => editorDrafts.set("/m41/not-in-any-pane.txt", { content: "x".repeat(DRAFT_MAX_BYTES + 10), baseline: "", baselineRev: null }));
   const arch = await fetch(`${env.baseUrl}/api/sessions/alpha`, { method: "DELETE", headers: authHeaders(env.token) });
   r.ok(arch.ok, `9: alpha archived (${arch.status})`);
+  await page.unroute("**/api/sessions");
   let sawWarn = false;
   const strandedOk = await until(async () => {
     const st = await page.evaluate(() => {
