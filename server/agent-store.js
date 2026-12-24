@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, readdirSync, unlinkSync, mkdirSync, existsSync, renameSync, statSync } from "fs";
+import { readFileSync, writeFileSync, readdirSync, unlinkSync, mkdirSync, existsSync, renameSync, statSync, realpathSync, chmodSync } from "fs";
 import { join } from "path";
 import { warnOnce } from "./log.js";
 import { isValidId } from "./tmux.js";
@@ -16,9 +16,78 @@ export function initWorkspace(workspaceDir) {
   const configPath = join(hadronDir, "config.json");
   if (!existsSync(configPath)) {
     const name = workspaceDir.split("/").pop() || "workspace";
-    writeFileSync(configPath, JSON.stringify({ name }, null, 2));
+    writeConfigFile(configPath, { name });
   }
-  return JSON.parse(readFileSync(configPath, "utf-8"));
+  // A config.json that does not parse (a hand-edit typo, a 0-byte file left by
+  // an older non-atomic write) used to throw here, inside listen's callback —
+  // the server died at boot. It now boots on the built-in defaults, leaves the
+  // file exactly as it is for the operator to fix, refuses every config write
+  // until then (updateWorkspaceConfig), and says so (warnOnce + `hadron doctor`).
+  const r = readWorkspaceConfig({ quiet: true });   // index.js reads it again once server.log is open, and warns
+  return r.config || { name: workspaceDir.split("/").pop() || "workspace" };
+}
+
+// ── .hadron/config.json ───────────────────────────────────────────────────
+// Launchers, kernels, groups, landing and alerts live in one file the operator
+// also edits by hand. Reads report a file that does not parse ({ error }) so a
+// write never replaces it with a blank config (that wiped every launcher and
+// kernel); writes go through <file>.<pid>.tmp + rename so a kill mid-write
+// leaves the old file or the new one, never a torn one.
+function configPathOf() { return join(WORKSPACE_DIR, ".hadron", "config.json"); }
+function writeConfigFile(path, data) {
+  // A symlinked config is written through to its target (the rename must not
+  // replace the link with a plain file), and the file keeps its mode.
+  let dest = path, mode = 0o644;
+  try { dest = realpathSync(path); mode = statSync(dest).mode & 0o777; } catch {}
+  const tmp = `${dest}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2), { mode });
+    chmodSync(tmp, mode);   // writeFileSync's mode is masked by the umask
+    renameSync(tmp, dest);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch {}
+    throw e;
+  }
+}
+let configProblem = null;   // { error, at } while config.json does not parse
+export function readWorkspaceConfig({ quiet = false } = {}) {
+  const path = configPathOf();
+  let text;
+  try { text = readFileSync(path, "utf-8"); } catch (e) {
+    if (e.code === "ENOENT") { configProblem = null; return { config: {} }; }
+    return noteConfigProblem(`cannot be read (${e.code || "error"})`, quiet);
+  }
+  try {
+    const config = JSON.parse(text);
+    if (!config || typeof config !== "object" || Array.isArray(config)) return noteConfigProblem("is not a JSON object", quiet);
+    configProblem = null;
+    return { config };
+  } catch {
+    return noteConfigProblem(text.trim() ? "is not valid JSON" : "is empty (0 bytes)", quiet);
+  }
+}
+function noteConfigProblem(what, quiet) {
+  const error = `.hadron/config.json ${what}`;
+  if (!configProblem || configProblem.error !== error) configProblem = { error, at: new Date().toISOString() };
+  if (!quiet) warnOnce(`config-unreadable:${what}`, `[config] ${error} — running on the built-in defaults; config writes are refused until the file is fixed (it is left untouched)`);
+  return { config: null, error };
+}
+export function workspaceConfigProblem() {
+  readWorkspaceConfig();   // a file fixed by hand clears the finding without a restart
+  return configProblem;
+}
+// Read-modify-write of config.json, synchronous (node's one thread: two calls
+// cannot interleave). `mutate(config)` changes it in place and may return
+// { error, status } to abort with nothing written. A file that does not parse
+// is refused — { error, status: 409 } — never overwritten.
+export function updateWorkspaceConfig(mutate) {
+  const r = readWorkspaceConfig();
+  if (!r.config) return { error: `${r.error} — fix or remove it, then retry (nothing was written)`, status: 409 };
+  const config = r.config;
+  const out = mutate(config);
+  if (out && out.error) return out;
+  writeConfigFile(configPathOf(), config);
+  return { config };
 }
 
 export function getWorkspaceDir() { return WORKSPACE_DIR; }

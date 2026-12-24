@@ -71,6 +71,7 @@ async function init() {
   await fetchWorkspace();
   await fetchSessions();
   restoreUIState();
+  followArtifactChanges([], sessions, { quiet: true }); // tabs saved by index → the indexes the server has now (init renders below)
   // The agent actually shown first (a fresh browser has none saved, a saved one
   // may be archived since), THEN its tab and landing — before, a fresh browser
   // opened the landing for agent null and its first split lost the chat.
@@ -149,13 +150,23 @@ async function setTmuxAlertsNtfy(on) {
 }
 
 async function saveWorkspaceGroups(groups) {
+  const before = workspaceGroups;
   workspaceGroups = groups;
   try {
-    await fetch("/api/workspace", {
+    const res = await fetch("/api/workspace", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ groups, groupConfig }),
     });
+    if (!res.ok) {
+      // Refused (409: .hadron/config.json does not parse): say so, and put the
+      // groups back to what the server has so the change does not look saved.
+      const err = await res.json().catch(() => ({}));
+      alert(`Groups not saved: ${err.error || `HTTP ${res.status}`}`);
+      workspaceGroups = before;
+      await fetchWorkspace();
+      render();
+    }
   } catch (e) {
     console.error("Failed to save workspace groups:", e);
   }
@@ -174,14 +185,67 @@ async function fetchSessions() {
   try {
     const res = await fetch("/api/sessions");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const prev = sessions;
     sessions = await res.json();
+    followArtifactChanges(prev, sessions);
     sessionsStale = false;
+    sessionsOkAt = Date.now();
     applyPendingAcks(sessions);
     recheckOrphansIfShown();
   } catch (e) {
     sessionsStale = true;
     console.error("Failed to fetch sessions:", e);
   }
+  renderServerOffline();
+}
+
+// An agent's artifact array changed under this page (another tab, the CLI, the
+// agent itself): tabs named by index follow their artifact (remapArtifactTabs).
+function followArtifactChanges(prev, next, { quiet = false } = {}) {
+  const before = new Map((prev || []).map((s) => [s.id, s.artifacts || []]));
+  let moved = false, activeMoved = false, activeGone = false;
+  for (const s of next) {
+    const arts = s.artifacts || [];
+    let valueAt;
+    const old = before.get(s.id);
+    if (old) {
+      if (old.length === arts.length && old.every((a, i) => a && arts[i] && a.value === arts[i].value)) continue;
+      valueAt = (i) => old[i]?.value;
+    } else if (restoredArtValues[s.id]) {
+      // First sight of this agent on this page: the indexes come from the saved ui state.
+      const saved = restoredArtValues[s.id];
+      delete restoredArtValues[s.id];
+      valueAt = (i) => saved[i];
+    } else continue;
+    const r = remapArtifactTabs(s.id, valueAt, arts);
+    if (r) {
+      moved = true;
+      if (s.id === activeSessionId) { activeMoved = true; if (r === "active-gone") activeGone = true; }
+    }
+  }
+  if (quiet) return;
+  // The shown artifact is gone → the work area moves to another tab. Otherwise
+  // the content on screen is the same file (an open editor, split panes with
+  // unsaved edits stay as they are): only the tab labels and the mtime watch
+  // follow the new index.
+  if (activeGone) render();
+  else if (activeMoved) { renderWorkHeader(); startArtifactMtimePolling(); }
+  if (moved) saveUIState();
+}
+
+// Topbar pill while the sessions poll fails (server restarting, network
+// gone): the deck, counter and quota keep their last picture, so they must
+// not read as live. Gone on the first poll that answers.
+let sessionsOkAt = 0;
+function renderServerOffline() {
+  const el = document.getElementById("server-offline");
+  if (!el) return;
+  el.hidden = !sessionsStale;
+  document.body.classList.toggle("server-offline", sessionsStale);
+  if (!sessionsStale) { el.textContent = ""; el.title = ""; return; }
+  const last = sessionsOkAt ? new Date(sessionsOkAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : null;
+  el.textContent = "Server unreachable";
+  el.title = last ? `The dashboard shows the picture from ${last}; it reconnects by itself` : "No answer from the server yet; it reconnects by itself";
 }
 
 // ═══ DISPLAY ORDER ═══
@@ -1485,6 +1549,7 @@ function renderRightPanel() {
         const set = (collapsedArtFolders[activeSession.id] ||= new Set());
         const closedByDefault = group.dataset.afDefault === "closed";
         if (isOpen === closedByDefault) set.add(dir); else set.delete(dir);
+        noteArtFolderToggle(activeSession.id, dir);
       }
     });
   });
@@ -3534,7 +3599,7 @@ async function pollQuota() {
   try {
     const res = await fetch("/api/quota");
     quota = res.ok ? await res.json() : null;
-  } catch { quota = null; }
+  } catch {}   // server unreachable: the last picture stays (the offline pill says it is old)
   renderQuota();
 }
 pollQuota();

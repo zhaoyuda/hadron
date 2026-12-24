@@ -1049,6 +1049,87 @@ function renderArtifactView(container, artifact, onMeta) {
 }
 
 // ═══ REMOVE ARTIFACT ═══
+// Artifact tabs are named by index (`artifact:<i>`). When the array changes
+// under this page — `hadron artifacts unpin`, another browser tab, the agent's
+// own PATCH, or between the ui state saved before a reload and the array the
+// server has now — every index-named reference follows its artifact by value:
+// open tabs, the active / remembered tab, the pre-split tab and the rendered
+// cache. A tab whose artifact is gone is closed. `oldValueAt(i)` gives the
+// value index i named; returns false when nothing moved, "active-gone" when
+// the active agent's shown artifact went away, true otherwise.
+function remapArtifactTabs(sid, oldValueAt, newArts) {
+  const taken = new Set();
+  const newIndexOf = (i) => {
+    const v = oldValueAt(i);
+    if (typeof v !== "string") { taken.add(i); return i; }   // nothing known about it: left as it is
+    for (let j = 0; j < newArts.length; j++) {
+      if (!taken.has(j) && newArts[j] && newArts[j].value === v) { taken.add(j); return j; }
+    }
+    return -1;
+  };
+  const memo = new Map();
+  const mapTab = (t) => {
+    if (typeof t !== "string" || !t.startsWith("artifact:")) return t;
+    const i = parseInt(t.slice(9));
+    if (!memo.has(i)) memo.set(i, newIndexOf(i));
+    const j = memo.get(i);
+    return j < 0 ? null : `artifact:${j}`;
+  };
+  // Resolve the indexes in order so two pins of one value keep their order.
+  const known = new Set();
+  for (const t of [...(openTabsPerSession[sid] || []), perSessionTab[sid], preSplitTab[sid], sid === activeSessionId ? activeTab : null]) {
+    if (typeof t === "string" && t.startsWith("artifact:")) known.add(parseInt(t.slice(9)));
+  }
+  for (const [key] of artifactCache) {
+    const m = key.match(/^(.+):artifact:(\d+)$/);
+    if (m && m[1] === sid) known.add(parseInt(m[2]));
+  }
+  [...known].sort((a, b) => a - b).forEach((i) => mapTab(`artifact:${i}`));
+  let moved = false;
+  for (const [i, j] of memo) if (i !== j) moved = true;
+  if (!moved) return false;
+
+  if (openTabsPerSession[sid]) {
+    const next = new Set();
+    for (const t of openTabsPerSession[sid]) { const m = mapTab(t); if (m) next.add(m); }
+    openTabsPerSession[sid] = next;
+  }
+  const fallback = () => (sid === activeSessionId ? defaultTab() : undefined);
+  if (typeof perSessionTab[sid] === "string") {
+    const m = mapTab(perSessionTab[sid]);
+    if (m) perSessionTab[sid] = m; else delete perSessionTab[sid];
+  }
+  if (typeof preSplitTab[sid] === "string") {
+    const m = mapTab(preSplitTab[sid]);
+    if (m) preSplitTab[sid] = m; else delete preSplitTab[sid];
+  }
+  let activeGone = false;
+  if (sid === activeSessionId && typeof activeTab === "string" && activeTab.startsWith("artifact:")) {
+    const m = mapTab(activeTab);
+    activeGone = !m;
+    activeTab = m || fallback();
+  }
+  // Cache entries move with their artifact; a removed one is dropped.
+  const moves = [];
+  for (const [key, entry] of [...artifactCache]) {
+    const m = key.match(/^(.+):artifact:(\d+)$/);
+    if (!m || m[1] !== sid) continue;
+    artifactCache.delete(key);
+    const to = mapTab(`artifact:${m[2]}`);
+    if (to) {
+      moves.push([`${sid}:${to}`, entry]);
+      // Save handlers (csv, markdown.js markSaved) find their entry through the element's key.
+      if (entry.el?.dataset?.cacheKey) entry.el.dataset.cacheKey = `${sid}:${to}`;
+    }
+    else {
+      if (entry.el?._mtimePoller) clearInterval(entry.el._mtimePoller);
+      if (entry.el?.parentNode) entry.el.parentNode.removeChild(entry.el);
+    }
+  }
+  for (const [k, e] of moves) artifactCache.set(k, e);
+  return activeGone ? "active-gone" : true;
+}
+
 // Atomic server-side: DELETE { index, value } under the same per-agent lock as
 // append. 409 means the array drifted since this render (a concurrent CLI append /
 // another tab's remove) — refetch and re-render so the next click operates on fresh
@@ -1140,6 +1221,7 @@ function toggleDirArtifact(sid, dir) {
   const set = (collapsedArtFolders[sid] ||= new Set());
   const key = `dirart:${dir}`;
   if (set.has(key)) set.delete(key); else set.add(key);
+  noteArtFolderToggle(sid, key);
   renderRightPanel(); // expanding kicks off the child fetch via dirArtChildren
 }
 

@@ -936,6 +936,9 @@ async function main() {
         if (doctor.serverLog.ok) local.push({ level: "green", message: "server.log: console mirrored to .hadron/server.log" });
         else local.push({ level: "yellow", message: `server.log: not written (${doctor.serverLog.error || "?"}) — the console is not mirrored; check that .hadron/server.log is writable` });
       }
+      if (doctor && doctor.configProblem) {
+        local.push({ level: "yellow", message: `workspace config: ${doctor.configProblem.error} (since ${doctor.configProblem.at}) — launchers, kernels, groups and landing are on the built-in defaults and every config write is refused until the file parses; fix it by hand (Hadron left it untouched)` });
+      }
       if (doctor && doctor.perfLog && !doctor.perfLog.ok) {
         local.push({ level: "yellow", message: `perf log: not written (${doctor.perfLog.error || "?"}) — \`hadron perf\` has nothing new; check that .hadron/logs/ is writable` });
       }

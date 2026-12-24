@@ -29,6 +29,10 @@ function broadcastUIState() {
       activeTab,
       layoutMode,
       openTabs: openSet ? [...openSet] : [],
+      // The value behind each artifact:<i> named above: the receiver's array
+      // may not have caught up with this tab's (or be ahead of it), so it
+      // translates by value instead of trusting the index.
+      artValues: savedArtValues()[activeSessionId] || {},
     });
   } catch {}
 }
@@ -37,6 +41,58 @@ let sysNotifyOff = false; // set by the toggle when the user turns it off
 function readPersistedSysNotify() {
   try { const st = JSON.parse(localStorage.getItem("hadron-ui-state") || "{}"); return st.sysNotify === true; } catch { return false; }
 }
+const ART_FOLDERS_MAX = 200;   // toggles kept per agent
+// Keys toggled in THIS browser tab. Every dashboard tab writes the one shared
+// ui state: the stored toggles are the base and only the keys this tab
+// toggled are written over them, so a tab never undoes another tab's choice.
+const artFoldersTouched = {};
+function noteArtFolderToggle(sid, key) {
+  (artFoldersTouched[sid] ||= new Set()).add(key);
+  saveUIState();
+}
+function savedArtFolders() {
+  let stored = {};
+  try { stored = JSON.parse(localStorage.getItem("hadron-ui-state") || "{}").artFolders || {}; } catch {}
+  for (const [sid, keys] of Object.entries(artFoldersTouched)) {
+    const set = new Set(Array.isArray(stored[sid]) ? stored[sid] : []);
+    const mine = collapsedArtFolders[sid];
+    for (const k of keys) { if (mine instanceof Set && mine.has(k)) set.add(k); else set.delete(k); }
+    stored[sid] = [...set];
+  }
+  const merged = {};
+  for (const [sid, keys] of Object.entries(stored)) if (Array.isArray(keys)) merged[sid] = new Set(keys);
+  const out = {};
+  const live = Array.isArray(sessions) && sessions.length ? new Set(sessions.map((x) => x.id)) : null;
+  for (const [sid, set] of Object.entries(merged)) {
+    if (live && !live.has(sid)) continue;
+    const keys = [...(set instanceof Set ? set : [])].filter((k) => typeof k === "string" && k.length <= 4096).slice(-ART_FOLDERS_MAX);
+    if (keys.length) out[sid] = keys;
+  }
+  return out;
+}
+
+// The value each saved `artifact:<i>` tab named, so a reload whose artifact
+// array changed meanwhile (unpinned from the CLI, the agent's own PATCH, a
+// restart in between) reopens the tabs on the same files (remapArtifactTabs).
+let restoredArtValues = {};
+function savedArtValues() {
+  const out = {};
+  for (const s of Array.isArray(sessions) ? sessions : []) {
+    const refs = new Set([...(openTabsPerSession[s.id] || []), perSessionTab[s.id], s.id === activeSessionId ? activeTab : null]);
+    const m = {};
+    for (const t of refs) {
+      if (typeof t !== "string" || !t.startsWith("artifact:")) continue;
+      const i = parseInt(t.slice(9));
+      const v = s.artifacts?.[i]?.value;
+      if (typeof v === "string" && v.length <= 4096) m[i] = v;
+    }
+    if (Object.keys(m).length) out[s.id] = m;
+  }
+  // Agents not listed yet (the first poll has not answered) keep what was restored.
+  for (const [sid, m] of Object.entries(restoredArtValues)) if (!out[sid] && !(sessions || []).some((s) => s.id === sid)) out[sid] = m;
+  return out;
+}
+
 function saveUIState() {
   const openTabs = {};
   for (const [k, v] of Object.entries(openTabsPerSession)) {
@@ -58,6 +114,11 @@ function saveUIState() {
     // would otherwise live in localStorage forever and pre-open a later namesake.
     deckStaleOpen: [...deckStaleOpen].filter((k) => liveStaleKeys().has(k)),
     deckShowStale,
+    // Folder / Changed / Core toggles per agent (deviations from each group's
+    // default) — a reload or a server restart keeps the panel as it was left.
+    // Only agents the dashboard still lists, so an archived agent's set ages out.
+    artFolders: savedArtFolders(),
+    artValues: savedArtValues(),
     landingMigrated: true,
     landing: chatFirst ? "chat" : "terminal",
     chatDensity,
@@ -85,6 +146,9 @@ if (uiSync) {
     try {
       const sid = msg.sessionId;
       if (!sid) return;
+      const local = artTabTranslator(sid, msg.artValues);
+      if (msg.activeTab) msg.activeTab = local(msg.activeTab) || defaultTab();
+      if (Array.isArray(msg.openTabs)) msg.openTabs = msg.openTabs.map(local).filter(Boolean);
       // Update the shared per-agent view model regardless of what this tab shows.
       if (msg.activeTab) perSessionTab[sid] = msg.activeTab;
       if (msg.layoutMode) perSessionLayout[sid] = msg.layoutMode;
@@ -109,6 +173,24 @@ if (uiSync) {
       }
     } catch {}
     suppressBroadcast = false;
+  };
+}
+
+// artifact:<i> as another dashboard tab named it → the index of the same
+// value in THIS tab's array. A value it does not hold: past its end it is a
+// pin this tab has not polled yet (pins append) and keeps its index, inside
+// it the artifact is gone and the tab is dropped. A tab sent without a value
+// keeps its index.
+function artTabTranslator(sid, values) {
+  const arts = (Array.isArray(sessions) ? sessions : []).find((s) => s.id === sid)?.artifacts || [];
+  const v = values && typeof values === "object" ? values : {};
+  return (t) => {
+    if (typeof t !== "string" || !t.startsWith("artifact:")) return t;
+    const val = v[t.slice(9)];
+    if (typeof val !== "string") return t;
+    const j = arts.findIndex((a) => a && a.value === val);
+    if (j >= 0) return `artifact:${j}`;
+    return parseInt(t.slice(9)) >= arts.length ? t : null;
   };
 }
 
@@ -150,6 +232,21 @@ function restoreUIState() {
     // an old value is dropped, not read as a group key.
     if (Array.isArray(state.deckStaleOpen)) deckStaleOpen = new Set(state.deckStaleOpen.filter((k) => typeof k === "string" && k.length <= 200));
     if (typeof state.deckShowStale === "boolean") deckShowStale = state.deckShowStale;
+    if (state.artFolders && typeof state.artFolders === "object" && !Array.isArray(state.artFolders)) {
+      for (const [sid, keys] of Object.entries(state.artFolders)) {
+        if (!Array.isArray(keys)) continue;
+        const ok = keys.filter((k) => typeof k === "string" && k.length <= 4096).slice(-ART_FOLDERS_MAX);
+        if (ok.length) collapsedArtFolders[sid] = new Set(ok);
+      }
+    }
+    if (state.artValues && typeof state.artValues === "object" && !Array.isArray(state.artValues)) {
+      for (const [sid, m] of Object.entries(state.artValues)) {
+        if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+        const ok = {};
+        for (const [i, v] of Object.entries(m)) if (/^\d{1,4}$/.test(i) && typeof v === "string" && v.length <= 4096) ok[i] = v;
+        if (Object.keys(ok).length) restoredArtValues[sid] = ok;
+      }
+    }
     // chatFirst is the workspace's `landing` (fetched before restore), not browser state.
     // chatExpandAll (every tool card open) was the one toggle before the density levels.
     if (CHAT_DENSITIES.includes(state.chatDensity)) chatDensity = state.chatDensity;

@@ -38,7 +38,15 @@ export function freePort() {
 // terminal-first layout (they type into Primary, time its paint, dwell on it
 // for the ack), so the harness pins "terminal" unless a module asks for
 // "chat" or `null` (no key: the server's default — M32 proves it is chat).
-export async function bootWorkspace({ name = "e2e", seed, landing = "terminal" } = {}) {
+// `privateTmux: true` boots the server on its own tmux server
+// (HADRON_TMUX_SOCKET=<ws>/tmux.sock, TMUX unset) — stop() then kills that
+// server and nothing on the shared one; `tmuxSocket` is its path (null
+// otherwise). `restart({ signal })` stops the server with SIGTERM (default) or
+// SIGKILL, waits for the exit and starts it again on the same port and
+// workspace; the tmux sessions live on, as in a real restart.
+// HADRON_E2E_PRIVATE_TMUX=1 makes privateTmux the default — for a module that
+// only reaches tmux through the server (no direct `tmux` calls of its own).
+export async function bootWorkspace({ name = "e2e", seed, landing = "terminal", privateTmux = process.env.HADRON_E2E_PRIVATE_TMUX === "1", env: extraEnv = {} } = {}) {
   const ws = mkdtempSync(join(tmpdir(), "hadron-e2e-"));
   execFileSync("node", [join(REPO, "scripts", "setup-workspace.js"), ws, "--name", name], { stdio: "ignore" });
   if (landing !== null) {
@@ -48,25 +56,46 @@ export async function bootWorkspace({ name = "e2e", seed, landing = "terminal" }
   if (seed) await seed(ws);
 
   const port = await freePort();
-  const proc = spawn("node", [join(REPO, "server", "index.js"), ws], {
-    env: { ...process.env, PORT: String(port), HADRON_HOST: "127.0.0.1", HADRON_HOME: process.env.HADRON_HOME || mkdtempSync(join(tmpdir(), "hadron-home-")) },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  proc.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
-
+  const tmuxSocket = privateTmux ? join(ws, "tmux.sock") : null;
+  const home = process.env.HADRON_HOME || mkdtempSync(join(tmpdir(), "hadron-home-"));
   const baseUrl = `http://127.0.0.1:${port}`;
-  let ready = false;
-  for (let i = 0; i < 80; i++) {
-    try { const r = await fetch(`${baseUrl}/api/sessions`); if (r.ok) { ready = true; break; } } catch {}
-    await new Promise((r) => setTimeout(r, 200));
+  let proc = null;
+  async function start() {
+    proc = spawn("node", [join(REPO, "server", "index.js"), ws], {
+      env: { ...process.env, PORT: String(port), HADRON_HOST: "127.0.0.1", HADRON_HOME: home, ...(tmuxSocket ? { TMUX: "", HADRON_TMUX_SOCKET: tmuxSocket } : {}), ...extraEnv },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    proc.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
+    proc.stdout.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
+    let ready = false;
+    for (let i = 0; i < 80; i++) {
+      try { const r = await fetch(`${baseUrl}/api/sessions`); if (r.ok) { ready = true; break; } } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (!ready) { try { proc.kill("SIGKILL"); } catch {} throw new Error("e2e server did not start"); }
   }
-  if (!ready) { try { proc.kill("SIGKILL"); } catch {} throw new Error("e2e server did not start"); }
+  await start();
 
   const token = readFileSync(join(ws, ".hadron", "token"), "utf-8").trim();
   const wsName = ws.split("/").pop();
 
+  // Stop the server (and, with downMs, keep it down that long) then start it again.
+  async function restart({ signal = "SIGTERM", downMs = 0 } = {}) {
+    const old = proc;
+    const exited = new Promise((r) => { if (old.exitCode !== null || old.signalCode !== null) r(); else old.once("exit", r); });
+    try { old.kill(signal); } catch {}
+    await exited;
+    if (downMs) await new Promise((r) => setTimeout(r, downMs));
+    await start();
+  }
+
   function stop() {
     try { proc.kill("SIGKILL"); } catch {}
+    if (tmuxSocket) {
+      try { execFileSync("tmux", ["-S", tmuxSocket, "kill-server"], { stdio: "ignore", env: { ...process.env, TMUX: "" } }); } catch {}
+      try { rmSync(ws, { recursive: true, force: true }); } catch {}
+      return;
+    }
     try {
       const names = execFileSync("tmux", ["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
         .trim().split("\n").filter((n) => n.includes(`hadron-${wsName}`));
@@ -75,7 +104,7 @@ export async function bootWorkspace({ name = "e2e", seed, landing = "terminal" }
     try { rmSync(ws, { recursive: true, force: true }); } catch {}
   }
 
-  return { baseUrl, token, ws, wsName, proc, stop };
+  return { baseUrl, token, ws, wsName, get proc() { return proc; }, tmuxSocket, restart, stop };
 }
 
 // Server is loopback-bound with no Origin (node fetch sends none), so token alone gates.
@@ -112,9 +141,9 @@ export function reporter(title) {
 // claude died with that shell, so the send step pasted into bash). The shell
 // that stays is the respawned one, the only one born with HADRON_TOKEN in its
 // environment — wait for that before typing anything into a fresh session.
-export async function waitPaneProvisioned(tmuxName, timeoutMs = 20000) {
+export async function waitPaneProvisioned(tmuxName, timeoutMs = 20000, tmuxSocket = null) {
   const t0 = Date.now();
-  const tmux = (args) => execFileSync("tmux", args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TMUX: undefined } }).trim();
+  const tmux = (args) => execFileSync("tmux", tmuxSocket ? ["-S", tmuxSocket, ...args] : args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TMUX: undefined } }).trim();
   while (Date.now() - t0 < timeoutMs) {
     try {
       const pid = tmux(["display-message", "-p", "-t", tmuxName, "#{pane_pid}"]);

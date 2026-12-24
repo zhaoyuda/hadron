@@ -14,7 +14,7 @@ import { randomBytes, createHash } from "crypto";
 import { StateDetector, detectState, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend } from "./state-detector.js";
 import { probeClaudeCaps, RuntimeTracker, performResume, BOOT, isClaudeCmd, decideResume, verifyAdoption, UUID_RE, PINNED_CONFIDENCE, sessionFileExists, claudeProjectDir } from "./resume.js";
 import { randomUUID } from "crypto";
-import { loadAgents, loadAgent, saveAgent, saveAgentLocked, archiveAgent, deleteAgent, initWorkspace, getWorkspaceDir, appendAgentField, removeAgentArtifact, isSelfWrite } from "./agent-store.js";
+import { loadAgents, loadAgent, saveAgent, saveAgentLocked, archiveAgent, deleteAgent, initWorkspace, getWorkspaceDir, appendAgentField, removeAgentArtifact, isSelfWrite, readWorkspaceConfig, updateWorkspaceConfig, workspaceConfigProblem } from "./agent-store.js";
 import { resolve } from "path";
 import { tmux, tmuxSafe, tmuxAsync, tmuxSafeAsync, isTmuxTimeout, tmuxStats, TMUX_TIMEOUT_MS, TMUX_HISTORY_LINES, isValidId, shellQuoteArgv, tmuxArgv, setSlowCallObserver } from "./tmux.js";
 import { findRegistrySession, findTmuxlessRecordFor, classifyTmuxless, readRegistry, processIdentity, parentPid, REGISTRY_ROOT, REGISTRY_STATUSES, REGISTRY_TMUX_SINCE } from "./session-registry.js";
@@ -402,7 +402,7 @@ const BUILTIN_LAUNCHERS = {
 function getLaunchers() {
   const table = { ...BUILTIN_LAUNCHERS };
   try {
-    const config = JSON.parse(readFileSync(join(getWorkspaceDir(), ".hadron", "config.json"), "utf-8"));
+    const config = readWorkspaceConfig().config || {};   // a config that does not parse warns (warnOnce) and reads as none
     for (const [name, def] of Object.entries(config.launchers || {})) {
       if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/.test(name)) continue;
       if (!def || !Array.isArray(def.argv) || def.argv.length === 0) continue;
@@ -420,7 +420,7 @@ function tmuxSessionName(id) {
 
 function getDefaultLaunchCommand() {
   try {
-    const config = JSON.parse(readFileSync(join(getWorkspaceDir(), ".hadron", "config.json"), "utf-8"));
+    const config = readWorkspaceConfig().config || {};
     if (config.launchCommand && getLaunchers()[config.launchCommand] !== undefined) return config.launchCommand;
   } catch {}
   return "claude";
@@ -1135,6 +1135,7 @@ app.get("/api/doctor", async (req, res) => {
     // for post-hoc forensics); the CLI shows it as a local row. No path leaks
     // beyond the workspace the token holder already knows.
     serverLog: (() => { const l = serverLogStatus(); return { ok: l.ok, error: l.error }; })(),
+    configProblem: workspaceConfigProblem(),
     perfLog: (() => { const p = perfLog.status(); return { ok: p.ok, error: p.error, lines: p.lines, dropped: p.dropped }; })(),
     // Errors the process guard absorbed (a bug the operator should read about
     // in server.log) and the server's own view of tmux's responsiveness.
@@ -1182,27 +1183,22 @@ app.get("/api/workspace", (req, res) => {
 });
 
 app.patch("/api/workspace", (req, res) => {
-  const configPath = join(getWorkspaceDir(), ".hadron", "config.json");
-  let config;
-  try { config = JSON.parse(readFileSync(configPath, "utf-8")); } catch { config = { name: "workspace" }; }
   const { groups, groupConfig: gc, tmuxAlerts, landing } = req.body;
-  if (groups !== undefined) config.groups = groups;
-  if (gc !== undefined) config.groupConfig = gc;
-  if (landing !== undefined) {
-    if (!LANDING_TABS.includes(landing)) return res.status(400).json({ error: `landing must be one of ${LANDING_TABS.join(", ")}` });
-    config.landing = landing;
-  }
+  if (landing !== undefined && !LANDING_TABS.includes(landing)) return res.status(400).json({ error: `landing must be one of ${LANDING_TABS.join(", ")}` });
   // { ntfy: boolean } — the only alert channel so far. Default off: a push
   // to the operator's phone is opt-in per workspace, never a surprise.
-  if (tmuxAlerts !== undefined) {
-    if (!tmuxAlerts || typeof tmuxAlerts !== "object" || Array.isArray(tmuxAlerts) || typeof tmuxAlerts.ntfy !== "boolean") {
-      return res.status(400).json({ error: "tmuxAlerts must be { ntfy: boolean }" });
-    }
-    config.tmuxAlerts = { ntfy: tmuxAlerts.ntfy };
-    ntfyStatusCache = { at: 0, value: null };   // /api/health must show the change at once
+  if (tmuxAlerts !== undefined && (!tmuxAlerts || typeof tmuxAlerts !== "object" || Array.isArray(tmuxAlerts) || typeof tmuxAlerts.ntfy !== "boolean")) {
+    return res.status(400).json({ error: "tmuxAlerts must be { ntfy: boolean }" });
   }
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
-  res.json(withLanding({ ...config }));
+  const out = updateWorkspaceConfig((config) => {
+    if (groups !== undefined) config.groups = groups;
+    if (gc !== undefined) config.groupConfig = gc;
+    if (landing !== undefined) config.landing = landing;
+    if (tmuxAlerts !== undefined) config.tmuxAlerts = { ntfy: tmuxAlerts.ntfy };
+  });
+  if (out.error) return res.status(out.status || 500).json({ error: out.error });
+  if (tmuxAlerts !== undefined) ntfyStatusCache = { at: 0, value: null };   // /api/health must show the change at once
+  res.json(withLanding({ ...out.config }));
 });
 
 app.get("/api/sessions", (req, res) => {
@@ -3761,24 +3757,18 @@ app.get("/api/kernels", (req, res) => {
 });
 
 app.put("/api/kernels", (req, res) => {
-  const configPath = join(getWorkspaceDir(), ".hadron", "config.json");
-  let config;
-  try { config = JSON.parse(readFileSync(configPath, "utf-8")); } catch { config = { name: "workspace" }; }
-  config.kernels = req.body;
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
-  res.json(config.kernels);
+  const out = updateWorkspaceConfig((config) => { config.kernels = req.body; });
+  if (out.error) return res.status(out.status || 500).json({ error: out.error });
+  res.json(out.config.kernels);
 });
 
 // PATCH = atomic partial update. A client-side GET→merge→PUT loses updates when
 // two callers race (each PUTs its own stale snapshot); merging HERE — inside one
 // synchronous handler on node's single thread — cannot interleave.
 app.patch("/api/kernels", (req, res) => {
-  const configPath = join(getWorkspaceDir(), ".hadron", "config.json");
-  let config;
-  try { config = JSON.parse(readFileSync(configPath, "utf-8")); } catch { config = { name: "workspace" }; }
-  config.kernels = { ...(config.kernels || {}), ...req.body };
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
-  res.json(config.kernels);
+  const out = updateWorkspaceConfig((config) => { config.kernels = { ...(config.kernels || {}), ...req.body }; });
+  if (out.error) return res.status(out.status || 500).json({ error: out.error });
+  res.json(out.config.kernels);
 });
 
 function resolveKernelEnv(runtime) {
@@ -4065,6 +4055,18 @@ function registryLookupFor(sessionId, registry = null) {
   });
 }
 
+// An agent on a custom launcher (cc-kimi …) while .hadron/config.json does
+// not parse: its launcher cannot be resolved, and the fallback (bare claude,
+// the builtin cursor) would resume the conversation under another provider.
+// Auto-resume waits; the pane is left at its shell and the operator is told.
+function resumeWaitsForConfig(sessionId, session) {
+  const name = session.launchCommand;
+  if (!name || Object.hasOwn(BUILTIN_LAUNCHERS, name) || getLaunchers()[name]) return false;
+  if (!workspaceConfigProblem()) return false;
+  warnOnce(`resume-config:${sessionId}`, `[resume] ${sessionId}: not resumed — its launcher "${name}" is defined in .hadron/config.json, which does not parse; fix the file, then resume by hand`);
+  return true;
+}
+
 // ensured: the caller already ran ensureTmuxSessionByName and passes its
 // `created` (the terminal-connect path) — no second, synchronous has-session.
 function startMonitor(sessionId, { ensured = null } = {}) {
@@ -4090,7 +4092,7 @@ function startMonitor(sessionId, { ensured = null } = {}) {
   detector.onCmd = (cmd) => tracker.observe(cmd);
 
   console.log(`Monitor started for session: ${sessionId}`);
-  if (created) {
+  if (created && !resumeWaitsForConfig(sessionId, session)) {
     // Resume through the agent's own claude-kind launcher (cc-* wrappers carry
     // the provider config); non-claude/unknown launchers fall back to bare claude.
     const launcher = getLaunchers()[session.launchCommand];
@@ -4143,6 +4145,7 @@ function startCursorTracking(sessionId, session, detector, created) {
   detector.onCmd = (cmd) => tracker.observe(cmd);
   console.log(`Monitor started for session: ${sessionId} (${runtime})`);
   if (!created) return;
+  if (resumeWaitsForConfig(sessionId, session)) return;
   const argv = pi ? piLauncherArgv(session) : codex ? codexLauncherArgv(session) : cursorLauncherArgv(session);
   // Grok Build resumes inline like it was launched (launchLine); Pi resumes
   // with the flags it was launched with (--session-id opens the cwd's session).
@@ -4783,6 +4786,7 @@ server.listen(PORT, HADRON_HOST, () => {
   // Mirror the console into <workspace>/.hadron/server.log (0600, 2 MB, one
   // rotation) so a restart reason or an orphan notice is recoverable later.
   initServerLog(join(WORKSPACE, ".hadron", "server.log"));
+  readWorkspaceConfig();   // a config.json that does not parse is warned about now, into server.log too
   AUTH_TOKEN = loadOrCreateToken();
   writeRuntimeFile();
   writeServerRecord();
@@ -4999,7 +5003,20 @@ function installCrashGuard() {
   }
 }
 
+// A throttled checkpoint save still waiting when the server is told to stop
+// (SIGTERM / SIGINT — a deploy restart) is written now: the next boot's
+// auto-resume and `hadron doctor` read what the agent was last seen running.
+function flushRuntimeSaves() {
+  for (const [id, timer] of [...runtimeSaveTimers]) {
+    clearTimeout(timer);
+    runtimeSaveTimers.delete(id);
+    const s = sessions.get(id);
+    if (!s) continue;
+    try { persistCheckpoint(s); } catch (e) { console.error(`[resume] ${id}: checkpoint not written at shutdown — ${e.message}`); }
+  }
+}
 function cleanupSubprocesses() {
+  flushRuntimeSaves();
   perfLog.stop(); // flush the buffered samples — the last minute before a restart is the one that matters
   for (const pty of [...livePtys]) reapPty(pty); // release every master fd on shutdown
   for (const [, entry] of marimoProcesses) {

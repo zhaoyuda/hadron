@@ -855,6 +855,21 @@ npm test
 #                            the diff, Delete says "file deleted", the bar shows codex's model/effort with the pickers off ("switch in
 #                            its terminal"), no claude /model rows; a codex `/cmd` or `!cmd` row goes after 4 s like a row with no transcript
 #                            (terminalOnly — codex records neither as a prompt), handed rows name the agent's program — M38)
+#   + test-persistence.js   (writes across a restart — .hadron/config.json is written atomically (writeConfigFile: <file>.<pid>.tmp
+#                            + rename) and only through updateWorkspaceConfig: a config that does not parse (a hand-edit typo,
+#                            0 bytes) is left byte for byte — PATCH /api/workspace and PUT/PATCH /api/kernels answer 409 naming
+#                            the file and the problem (before, the write replaced it with {name:"workspace"}: launchers, kernels
+#                            and groups gone), the server boots on the built-in defaults (a 0-byte file used to kill the boot),
+#                            warnOnce `config-unreadable:*` in server.log, /api/doctor `configProblem` and a yellow `hadron
+#                            doctor` "workspace config:" row, cleared by a hand fix without a restart; every 2xx write (agent
+#                            fields incl. pinned/parked/coreDismissed, artifacts in order with labels and types, related link,
+#                            checkpoint, draft + revision, workspace landing/groups, kernels) is on disk across SIGKILL and
+#                            SIGTERM right after it was answered, no temp file left; a runtime checkpoint the 30-s throttle
+#                            still holds is written at SIGTERM (flushRuntimeSaves in cleanupSubprocesses); a 0600 config stays
+#                            0600 and a symlinked config is written through to its target (the link stays); the boot-time warning
+#                            reaches .hadron/server.log; an agent on a custom launcher defined in the broken config is not
+#                            auto-resumed (resumeWaitsForConfig — the fallback would be bare claude, another provider) and the
+#                            log says why; private tmux socket)
 ```
 
 ### Reliability gate
@@ -1173,6 +1188,19 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            the bar shows "gpt-6.1-sol" / "High", pickers off with "switch … in its terminal", the menu has no
 #                            rows, the composer says "Message codex"; a codex agent whose rollout is not there yet says "waiting
 #                            for codex's first turn")
+#   + test/e2e/m41-restart-reconnect.js (restart under an open page on a PRIVATE tmux (bootWorkspace privateTmux + env.restart({signal,
+#                            downMs})): SIGTERM and SIGKILL with 6 s down — "Server unreachable" pill (#server-offline, from the
+#                            /api/sessions poll) and a dimmed deck while down, the quota widget keeps its picture on a network
+#                            failure, pill gone once it answers, the terminal keeps its content, one live primary + one shell-tab
+#                            WebSocket, keystrokes reach the pane; a collapsed folder group and a toggled folder artifact survive a
+#                            reload and a restart (ui state `artFolders`); tabs named by index (`artifact:<i>`) follow their
+#                            artifact by value when the array changes under the page (remapArtifactTabs — an unpin from the CLI
+#                            while a later artifact is open, live on the next poll and across a load whose array changed while the
+#                            page was closed, ui state `artValues`); before, the tab showed the next file over; two dashboard tabs
+#                            on one agent: a broadcast carries the value behind each index and the receiver translates it to its
+#                            own array (artTabTranslator), so a remap is never applied twice; the folder toggles merge per key
+#                            across dashboard tabs (noteArtFolderToggle); a remap that keeps the shown file only relabels the tabs
+#                            and restarts the mtime watch — an editor or split pane with unsaved edits is not rebuilt)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`
