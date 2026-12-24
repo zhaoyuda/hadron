@@ -455,19 +455,37 @@ try {
   await page.evaluate(() => {   // h.txt's pane orphaned too (its tab named nowhere)
     for (const w of document.querySelectorAll(".split-pane-wrap")) if (w.querySelector(".text-edit-area")) { w.dataset.tabId = ""; orphanSplitPanes.add(w); }
   });
-  r.ok(await page.evaluate(() => orphanSplitPanes.size) === 2, "9: two orphaned panes before the archive");
+  const orphanKinds = await page.evaluate(() => [...orphanSplitPanes].map((w) => (w.querySelector(".text-edit-area") ? "text" : w.querySelector("[data-csv-host]") ? "csv" : "other") + (w.isConnected ? "" : ":detached")));
+  r.ok(orphanKinds.length === 2, `9: two orphaned panes before the archive (${JSON.stringify(orphanKinds)})`);
+  // The CSV pane goes Edit → Preview → Edit → Preview: its unsaved text now
+  // lives in the preview's buffer (no textarea), and was rebuilt into a fresh
+  // textarea on the way — neither may read as "saved".
+  const flips = await page.evaluate(async () => {
+    const w = [...orphanSplitPanes].find((x) => x.__g);
+    const out = [];
+    for (const m of ["preview", "edit", "preview"]) {
+      w.querySelector(`.csv-toggle-btn[data-mode="${m}"]`)?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      out.push(m === "edit" ? (w.querySelector(".csv-edit-area")?.value || "") : String(!w.querySelector(".csv-edit-area")));
+    }
+    return out;
+  });
+  r.ok(flips[0] === "true" && /MINE,1/.test(flips[1]) && flips[2] === "true", `9: the CSV pane flipped Edit → Preview → Edit → Preview, its text carried along (${JSON.stringify(flips)})`);
+  // Another file's draft that cannot be stored (over DRAFT_MAX_BYTES): it must
+  // not strand the h.txt pane, whose own draft stores fine.
+  await page.evaluate(() => editorDrafts.set("/m41/not-in-any-pane.txt", { content: "x".repeat(DRAFT_MAX_BYTES + 10), baseline: "", baselineRev: null }));
   const arch = await fetch(`${env.baseUrl}/api/sessions/alpha`, { method: "DELETE", headers: authHeaders(env.token) });
   r.ok(arch.ok, `9: alpha archived (${arch.status})`);
   let sawWarn = false;
   const strandedOk = await until(async () => {
     const st = await page.evaluate(() => {
       const ws = [...orphanSplitPanes];
-      return { n: ws.length, g: ws.length === 1 && !!ws[0].__g && ws[0].dataset.stranded === "1", csv: ws[0]?.querySelector(".csv-edit-area")?.value || "", note: ws[0]?.querySelector(".split-pane-note")?.textContent || "", warn: !!document.querySelector(".center-notif.cn-warn"), txt: ws.some((w) => w.querySelector(".text-edit-area")) };
+      return { n: ws.length, g: ws.length === 1 && !!ws[0].__g && ws[0].dataset.stranded === "1", csv: ws[0]?.querySelector(".csv-root")?.textContent || "", note: ws[0]?.querySelector(".split-pane-note")?.textContent || "", warn: !!document.querySelector(".center-notif.cn-warn"), txt: ws.some((w) => w.querySelector(".text-edit-area")) };
     });
     if (st.warn) sawWarn = true;
-    return st.g && !st.txt && /MINE,1/.test(st.csv) && /Unsaved edits kept here/.test(st.note) && sawWarn;
+    return st.g && !st.txt && /MINE/.test(st.csv) && /Unsaved edits kept here/.test(st.note) && sawWarn;
   }, 8000, 100);
-  r.ok(strandedOk, `9: the text pane is released; the CSV pane in edit mode with unsaved text is kept, with a note and a message (warn seen: ${sawWarn})`);
+  r.ok(strandedOk, `9: the text pane is released (another file's undurable draft strands nothing else); the CSV pane in PREVIEW mode with unsaved text is kept, with a note and a message (warn seen: ${sawWarn})`);
   const draft = await page.evaluate((p) => localStorage.getItem(`hadron-draft:${p}`), hPath);
   r.ok(/UNSAVED-H/.test(draft || ""), "9: the text editor's unsaved text survives as its draft (reopening the file restores it)");
   await wait(3500);
@@ -479,7 +497,9 @@ try {
   await until(() => page.evaluate((id) => sessions.some((s) => s.id === id), gammaId), 6000);
   await page.evaluate((id) => { switchSession(id); if (layoutMode === "tabs") cycleLayout(); else renderWorkContent(); }, gammaId);
   const strandedPane = page.locator('.split-pane-wrap[data-stranded="1"]');
-  r.ok(await until(async () => (await strandedPane.count()) === 1 && await strandedPane.isVisible() && /MINE,1/.test(await strandedPane.locator(".csv-edit-area").inputValue()), 6000), "9: the kept pane shows beside the next agent, its text intact");
+  r.ok(await until(async () => (await strandedPane.count()) === 1 && await strandedPane.isVisible(), 6000), "9: the kept pane shows beside the next agent");
+  await strandedPane.locator('.csv-toggle-btn[data-mode="edit"]').click();
+  r.ok(/MINE,1/.test(await strandedPane.locator(".csv-edit-area").inputValue()), "9: its Edit mode holds the unsaved text intact");
   await strandedPane.locator(".split-pane-close").click();
   r.ok(await until(() => page.evaluate(() => orphanSplitPanes.size === 0 && !document.querySelector('.split-pane-wrap[data-stranded="1"]')), 4000), "9: its × closes it");
 } catch (e) {

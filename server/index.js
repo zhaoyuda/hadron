@@ -888,13 +888,19 @@ function classifyAgentHealth(session, { paneExists, paneCmd, cwdShared, now, reg
   if (rt.resumeHeld && rt.resumeHeld.generation === BOOT.id) {
     // Worded from the config as it reads now: the row changes once the file is fixed.
     if (workspaceConfigProblem()) return { level: "red", message: `resume held: its launcher "${safeLauncherName(session.launchCommand) || "?"}" is defined in .hadron/config.json, which does not parse — it resumes by itself once the file parses (if nobody uses the pane meanwhile)` };
+    if (resumeHolds.get(session.id)?.inMode) return { level: "yellow", message: `resume held: .hadron/config.json parses again, but ${PANE_IN_MODE} — the resume goes in once it leaves copy mode (if nobody used the pane meanwhile)` };
     return { level: "yellow", message: "resume held: .hadron/config.json parses again — the resume goes into the pane within seconds if nobody used it" };
   }
-  // A held resume that was dropped or refused (resumeRefusedFor): the pane is
-  // at a shell, the conversation is not running, and only this says why.
+  // A resume's resumeCommand that was kept back (logResumeResult): shown
+  // whatever runs in the pane — claude may still be up with the line never
+  // typed. Cleared by the next successful send, the next resume attempt, or a
+  // key the operator types in the agent's terminal.
   const rr = session.resumeRefused;
+  if (rr && rr.what === "resumeCommand") return { level: "yellow", message: `resumeCommand was not sent — ${rr.why}` };
+  // A resume that was dropped or refused (resumeRefusedFor): the pane is at a
+  // shell, the conversation is not running, and only this says why.
   if (rr && isShellCmd((paneCmd || "").trim())) {
-    if (rr.what === "resumeCommand") return { level: "yellow", message: `the resume ran but its resumeCommand was not sent — ${rr.why}` };
+    if (rr.what === "resume") return { level: "yellow", message: `the resume was not sent — ${rr.why}` };
     return { level: "yellow", message: `resume was held and not sent — ${rr.why}` };
   }
   if (isScreenBackend(session.backend)) return classifyCursorHealth(session, now);
@@ -4149,28 +4155,59 @@ function dropResumeHold(sessionId, session, why) {
   if (session?.runtime?.resumeHeld) { delete session.runtime.resumeHeld; saveRuntimeCheckpoint(session, true); }
   if (why) resumeRefusedFor(sessionId, session, why);
 }
-// A refusal is history once the agent's program has been seen up in the pane
-// for as many polls as the runtime tracker needs to settle (the operator
-// started it by hand): the yellow row does not come back after it exits.
+// A refusal of the resume itself is history once the agent's program has been
+// seen up in the pane for as many polls as the runtime tracker needs to settle
+// (the operator started it by hand): the yellow row does not come back after
+// it exits. A kept-back resumeCommand is not cleared this way — claude being
+// up is exactly when that line is missing.
 const REFUSAL_CLEAR_POLLS = 3;
 function refusalClearer(session, isUp) {
   let n = 0;
   return (cmd) => {
     if (!isUp(cmd)) { n = 0; return; }
-    if (++n >= REFUSAL_CLEAR_POLLS && session.resumeRefused) delete session.resumeRefused;
+    if (++n >= REFUSAL_CLEAR_POLLS && session.resumeRefused && session.resumeRefused.what !== "resumeCommand") delete session.resumeRefused;
   };
 }
-function resumeRefusedFor(sessionId, session, why) {
-  if (session) session.resumeRefused = { why, at: new Date().toISOString() };
-  const line = `[resume] ${sessionId}: resume hold dropped — ${why}`;
+// what: "held" (a held resume dropped or refused) or "resume" (a boot resume
+// whose line was not sent).
+function resumeRefusedFor(sessionId, session, why, what = "held") {
+  if (session) session.resumeRefused = { why, at: new Date().toISOString(), what };
+  const line = what === "resume" ? `[resume] ${sessionId}: resume not sent — ${why}` : `[resume] ${sessionId}: resume hold dropped — ${why}`;
   if (!warnOnce(`resume-refused:${sessionId}`, line)) console.log(line);
 }
 // A keystroke on the agent's own terminal WS (index.js onInput, terminal
-// replies excluded): a held resume is never typed after it.
+// replies excluded): a held resume is never typed after it — unless the pane
+// is in copy mode, where tmux takes the keys (q leaves it; the screen check
+// still catches anything that reached the shell). It also acknowledges a
+// kept-back resumeCommand (its doctor row goes).
 function operatorTypedInPane(sessionId) {
+  const session = sessions.get(sessionId);
+  if (session?.resumeRefused?.what === "resumeCommand") delete session.resumeRefused;
   const rel = resumeReleases.get(sessionId);
+  if (!rel && !resumeHolds.has(sessionId)) return;
+  const target = rel?.held?.paneId || resumeHolds.get(sessionId) && session?.runtime?.resumeHeld?.paneId || tmuxSessionName(sessionId);
+  if (paneInMode(target) === true) return;
   if (rel) rel.used = true;
-  if (resumeHolds.has(sessionId)) dropResumeHold(sessionId, sessions.get(sessionId), `the pane was used (a key was typed in its terminal); ${NOT_RESUMED}`);
+  if (resumeHolds.has(sessionId)) dropResumeHold(sessionId, session, `the pane was used (a key was typed in its terminal); ${NOT_RESUMED}`);
+}
+// Is the pane in a tmux mode (copy mode — a mouse wheel turn with tmux `mouse
+// on` enters it — or another mode)? Keys typed then go to the mode's key
+// table, not the program: an Enter there is lost. null when tmux does not answer.
+const PANE_IN_MODE = "the pane is in copy mode (scrolled back) — press q in it";
+function paneInMode(target) {
+  const out = tmuxSafe(["display-message", "-t", target, "-p", "#{pane_in_mode}"]);
+  return out == null ? null : out.trim() === "1";
+}
+// Wait (bounded) for the pane to leave copy mode. null once it is out (or
+// tmux does not answer — the delivery's own checks decide), else PANE_IN_MODE.
+const RESUME_MODE_WAIT_MS = Math.min(Number(process.env.HADRON_TEST_RESUME_MODE_WAIT_MS) || 60000, 120000);
+async function waitOutOfMode(target, ms = RESUME_MODE_WAIT_MS) {
+  const t0 = Date.now();
+  while (paneInMode(target) === true) {
+    if (Date.now() - t0 >= ms) return PANE_IN_MODE;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return null;
 }
 // The pane's text: the last 200 history lines and the screen, wrapped lines
 // joined (-J), blank rows dropped, trailing whitespace trimmed, and a row that
@@ -4178,8 +4215,8 @@ function operatorTypedInPane(sessionId) {
 // resize narrower than the prompt and leaves the cut first row behind) — a
 // window resize (the agent opened in the dashboard, a narrow split) reads
 // alike; anything typed or run does not.
-function paneRows(target) {
-  const out = tmuxSafe(["capture-pane", "-t", target, "-p", "-J", "-S", "-200"]);
+function paneRows(target, info = {}) {
+  const out = tmuxRead(["capture-pane", "-t", target, "-p", "-J", "-S", "-200"], info);
   if (out == null) return null;
   const all = out.split("\n").map((l) => l.replace(/\s+$/, "")).filter(Boolean);
   return all.filter((r, i) => !(i + 1 < all.length && all[i + 1].length > r.length && all[i + 1].startsWith(r)));
@@ -4201,17 +4238,24 @@ function shellInForeground(pid) {
   try { return Number(execFileSync("ps", ["-o", "tpgid=", "-p", String(pid)], { encoding: "utf-8", timeout: 2000 }).trim()) === pid; }
   catch { return null; }
 }
+// A synchronous tmux read: null on failure, and info.timedOut set when tmux
+// did not answer in time (a stalled server) rather than answering with an error.
+function tmuxRead(args, info) {
+  try { return tmux(args); }
+  catch (e) { if (isTmuxTimeout(e)) info.timedOut = true; return null; }
+}
 // One synchronous read of the pane (no await inside: a check built on it runs
-// right before the paste). null when tmux does not answer.
-function paneSnapshot(target) {
-  const out = tmuxSafe(["display-message", "-t", target, "-p", "#{pane_id}\t#{pane_pid}\t#{session_name}\t#{pane_current_command}\t#{pane_current_path}"]);
+// right before the paste). null when tmux does not answer (info.timedOut: it
+// timed out).
+function paneSnapshot(target, info = {}) {
+  const out = tmuxRead(["display-message", "-t", target, "-p", "#{pane_id}\t#{pane_pid}\t#{session_name}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_in_mode}"], info);
   if (out == null) return null;
-  const [paneId, pid, session, cmd, path] = out.replace(/\n$/, "").split("\t");
+  const [paneId, pid, session, cmd, path, mode] = out.replace(/\n$/, "").split("\t");
   const panePid = Number(pid);
   if (!/^%\d+$/.test(paneId || "") || !Number.isInteger(panePid) || panePid <= 0) return null;
-  const rows = paneRows(paneId);
+  const rows = paneRows(paneId, info);
   if (rows == null) return null;
-  return { paneId, panePid, session, cmd: (cmd || "").trim(), path, rows, fg: shellInForeground(panePid), children: reapedChildren(panePid) };
+  return { paneId, panePid, session, cmd: (cmd || "").trim(), path, inMode: mode === "1", rows, fg: shellInForeground(panePid), children: reapedChildren(panePid) };
 }
 // Is the pane still the one the hold recorded, untouched? null = yes, else
 // what changed. pasted: the resume line sits on the prompt (the check before
@@ -4228,14 +4272,19 @@ function heldPaneGone(sessionId, paneId) {
 }
 const PANE_UNREADABLE = "the pane could not be read";
 const PANE_GONE = "the held pane is gone (killed, split away or recreated)";
-function paneUntouched(sessionId, held, { pasted = null, used = false } = {}) {
+// PANE_IN_MODE: not a change — the operator scrolled back; asked again later
+// (the hold is kept, nothing typed: an Enter would go to copy mode).
+function paneUntouched(sessionId, held, { pasted = null, used = false, info = {} } = {}) {
   if (used) return "a key was typed in its terminal";
-  const snap = paneSnapshot(held.paneId);
+  const snap = paneSnapshot(held.paneId, info);
   if (!snap || snap.session !== tmuxSessionName(sessionId)) {
+    // A stalled tmux (timed out) would stall the gone-check too: ask next poll.
+    if (!snap && info.timedOut) return PANE_UNREADABLE;
     const gone = heldPaneGone(sessionId, held.paneId);
     return gone ? PANE_GONE : PANE_UNREADABLE;
   }
   if (snap.panePid !== held.panePid) return "its shell was replaced";
+  if (snap.inMode) return PANE_IN_MODE;
   if (!isShellCmd(snap.cmd)) return "a program runs in it";
   if (snap.fg !== true) return "its shell is not in the foreground (a nested shell, su or sudo?)";
   if (snap.path !== held.path) return "its working directory changed";
@@ -4280,8 +4329,14 @@ async function takeResumeBaseline(sessionId, session, mem) {
     await new Promise((r) => setTimeout(r, 250));
   }
 }
+// A tmux that timed out on a hold's read (stalled: every synchronous call
+// blocks the server up to TMUX_TIMEOUT_MS) is not asked again for the other
+// holds this poll, nor on the next polls for HELD_STALL_BACKOFF_MS — the 3-s
+// tick would otherwise run the next blocking read before anything else.
+const HELD_STALL_BACKOFF_MS = 15000;
+let heldStallUntil = 0;
 function retryHeldResumes() {
-  if (!resumeHolds.size) return;
+  if (!resumeHolds.size || Date.now() < heldStallUntil) return;
   let problem; // read once per poll, only once a pane passed its check
   for (const [id, mem] of [...resumeHolds]) {
     const s = sessions.get(id);
@@ -4289,8 +4344,12 @@ function retryHeldResumes() {
     if (!s || s.archived || !held || held.generation !== BOOT.id || !monitors.has(id)) { dropResumeHold(id, s, null); continue; }
     if (mem.baselining) continue;
     if (launchLocks.has(id) || handoffLocks.has(id) || handoffPending.has(id)) continue;
-    const changed = paneUntouched(id, held);
+    const info = {};
+    const changed = paneUntouched(id, held, { info });
+    if (info.timedOut) { heldStallUntil = Date.now() + HELD_STALL_BACKOFF_MS; break; } // stalled: back off
     if (changed === PANE_UNREADABLE) continue; // tmux did not answer: next poll
+    if (changed === PANE_IN_MODE) { mem.inMode = true; continue; } // scrolled back: next poll (doctor says so)
+    mem.inMode = false;
     if (changed === PANE_GONE) { dropResumeHold(id, s, `${PANE_GONE}; ${NOT_RESUMED}`); continue; }
     if (changed) { dropResumeHold(id, s, `the pane changed while .hadron/config.json did not parse (${changed}); ${NOT_RESUMED}`); continue; }
     if (problem === undefined) problem = !!workspaceConfigProblem();
@@ -4310,21 +4369,56 @@ function retryHeldResumes() {
 const testDelayMs = (name) => Math.min(Number(process.env[name]) || 0, 30000);
 const RESUME_RELEASE_TEST_DELAY_MS = testDelayMs("HADRON_TEST_RESUME_RELEASE_DELAY_MS");
 const RESUME_ENTER_TEST_DELAY_MS = testDelayMs("HADRON_TEST_RESUME_ENTER_DELAY_MS");
-// performResume's deliveries. A released hold guards the FIRST one (the resume
-// line): under the pane lock, the buffer is loaded, then paneUntouched runs
-// synchronously right before the paste (deliverToPane's guard — nothing awaits
-// between them) and again before the Enter, all against the pane id. The
-// resumeCommand (followUp) goes into the program the resume started: under the
-// pane lock, a fresh read of the pane's foreground must still be that program
-// right before the paste and before the Enter — claude can exit inside the
-// wait, and the line would run at the shell prompt (resumeFollowUpGuard).
+// performResume's deliveries, all under the pane lock and never into a pane
+// in copy mode (paneInMode: a mouse wheel turn with tmux `mouse on` enters it
+// and an Enter would go to copy mode's key table): each waits (bounded) for
+// the pane to leave it, re-checks right before the paste and again before the
+// Enter, and refuses when it stays — the operator's copy mode is never
+// cancelled for them.
+// - A released hold guards the FIRST one (the resume line): the buffer is
+//   loaded, then paneUntouched runs synchronously right before the paste
+//   (deliverToPane's guard — nothing awaits between them) and again before the
+//   Enter, all against the pane id. A pane found in copy mode before the paste
+//   is "not now": { refused, retry } — performResume rolls the attempt back and
+//   logResumeResult puts the hold back (retryHeldResumes asks again).
+// - The resumeCommand (followUp) goes into the program the resume started: it
+//   waits until claude's prompt is on screen — the ❯ input line, empty, under
+//   the box (atClaudePrompt, the outbox's proof) — then, right before the paste
+//   and before the Enter, a fresh read must show claude still in the foreground
+//   and the pane out of copy mode (resumeFollowUpGuard). A process named claude
+//   that stopped reading its input (exiting) never shows the prompt: nothing is
+//   typed — the line would sit in the tty and run at the shell prompt.
+// - The plain boot resume line: the copy-mode wait and checks only.
+const RESUME_PROMPT_WAIT_MS = Math.min(Number(process.env.HADRON_TEST_RESUME_PROMPT_WAIT_MS) || 20000, 120000);
 function resumeFollowUpGuard(tmuxName, { isUp, program = "claude" }) {
   return () => {
-    const cmd = tmuxSafe(["display-message", "-t", tmuxName, "-p", "#{pane_current_command}"]);
-    if (cmd === null) return "the pane could not be read";
-    if (!isUp(cmd.trim())) return `${program} is no longer running`;
+    const out = tmuxSafe(["display-message", "-t", tmuxName, "-p", "#{pane_current_command}\t#{pane_in_mode}"]);
+    if (out === null) return "the pane could not be read";
+    const [cmd, mode] = out.replace(/\n$/, "").split("\t");
+    if (!isUp((cmd || "").trim())) return `${program} is no longer running`;
+    if (mode === "1") return PANE_IN_MODE;
     return null;
   };
+}
+// Wait until the follow-up may go: null, or why not. The prompt wait counts
+// only time out of copy mode; copy mode has its own bound.
+async function followUpReady(tmuxName, follow, check) {
+  let promptWaited = 0, modeWaited = 0, last = Date.now();
+  for (;;) {
+    const why = check();
+    const now = Date.now(), dt = now - last;
+    last = now;
+    if (why === PANE_IN_MODE) {
+      modeWaited += dt;
+      if (modeWaited >= RESUME_MODE_WAIT_MS) return `${PANE_IN_MODE} (it stayed in copy mode for ${Math.round(RESUME_MODE_WAIT_MS / 1000)} s)`;
+    } else if (why) return why;
+    else {
+      promptWaited += dt;
+      if (await atClaudePrompt(tmuxName)) return null;
+      if (promptWaited >= RESUME_PROMPT_WAIT_MS) return `${follow.program || "claude"}'s prompt did not show within ${Math.round(RESUME_PROMPT_WAIT_MS / 1000)} s (a dialog on screen, or it is not reading its input)`;
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
 }
 const resumeDeliver = (sessionId, release) => {
   let first = true;
@@ -4333,8 +4427,11 @@ const resumeDeliver = (sessionId, release) => {
     first = false;
     if (follow?.followUp && typeof follow.isUp === "function") {
       const check = resumeFollowUpGuard(tmuxName, follow);
+      const notReady = await followUpReady(tmuxName, follow, check);
+      if (notReady) return { refused: notReady };
       return withPaneLock(sessionId, async () => {
-        try { await deliverToPane(tmuxName, text, enter, check, async () => check()); }
+        if (!(await atClaudePrompt(tmuxName))) return { refused: check() || `${follow.program || "claude"}'s prompt left the screen` };
+        try { await deliverToPane(tmuxName, text, enter, check, async () => (await waitOutOfMode(tmuxName)) || check()); }
         catch (e) {
           if (e.enterHeld) return { refused: `${check() || "the pane changed"} — the line was typed but Enter was not sent; Primary shows it` };
           if (e.shell && !e.pasted) return { refused: e.shell };
@@ -4343,7 +4440,20 @@ const resumeDeliver = (sessionId, release) => {
         return undefined;
       });
     }
-    if (!guarded) return withPaneLock(sessionId, () => deliverToPane(tmuxName, text, enter));
+    if (!guarded) {
+      const stayed = await waitOutOfMode(tmuxName);
+      if (stayed) return { refused: `${stayed} (it stayed in copy mode for ${Math.round(RESUME_MODE_WAIT_MS / 1000)} s); ${NOT_RESUMED}` };
+      const modeCheck = () => (paneInMode(tmuxName) === true ? PANE_IN_MODE : null);
+      return withPaneLock(sessionId, async () => {
+        try { await deliverToPane(tmuxName, text, enter, modeCheck, async () => (await waitOutOfMode(tmuxName)) || modeCheck()); }
+        catch (e) {
+          if (e.enterHeld) return { refused: `${PANE_IN_MODE} — the resume line was typed but Enter was not sent; Primary shows the line — ${NOT_RESUMED}` };
+          if (e.shell && !e.pasted) return { refused: `${e.shell}; ${NOT_RESUMED}` };
+          throw e;
+        }
+        return undefined;
+      });
+    }
     if (RESUME_RELEASE_TEST_DELAY_MS) await new Promise((r) => setTimeout(r, RESUME_RELEASE_TEST_DELAY_MS));
     const usedAfterFix = (what) => `the pane changed after .hadron/config.json was fixed (${what}); ${NOT_RESUMED}`;
     return withPaneLock(sessionId, async () => {
@@ -4353,11 +4463,12 @@ const resumeDeliver = (sessionId, release) => {
           () => paneUntouched(sessionId, release.held, { used: release.used }),
           async () => {
             if (RESUME_ENTER_TEST_DELAY_MS) await new Promise((r) => setTimeout(r, RESUME_ENTER_TEST_DELAY_MS));
-            enterHeld = paneUntouched(sessionId, release.held, { pasted: text, used: release.used });
+            enterHeld = (await waitOutOfMode(release.held.paneId)) || paneUntouched(sessionId, release.held, { pasted: text, used: release.used });
             return enterHeld;
           });
       } catch (e) {
         if (e.enterHeld && enterHeld) return { refused: `the pane changed after .hadron/config.json was fixed (${enterHeld}) — the resume line was typed but Enter was not sent; Primary shows the line — ${NOT_RESUMED}` };
+        if (e.shell === PANE_IN_MODE && !e.pasted) return { refused: PANE_IN_MODE, retry: true };
         if (e.shell && !e.pasted) return { refused: usedAfterFix(e.shell) };
         throw e;
       } finally {
@@ -4367,13 +4478,23 @@ const resumeDeliver = (sessionId, release) => {
     });
   };
 };
-const logResumeResult = (sessionId, session) => (r) => {
+const logResumeResult = (sessionId, session, release = null) => (r) => {
+  if (r.retry && release && !session.archived && monitors.has(sessionId)) {
+    // A released hold whose pane went into copy mode before the paste: no
+    // attempt spent, the hold is back as it was (retryHeldResumes asks again).
+    session.runtime.resumeHeld = { ...release.held };
+    saveRuntimeCheckpoint(session, true);
+    resumeHolds.set(sessionId, { inMode: true });
+    console.log(`[resume] ${sessionId}: ${PANE_IN_MODE} — the resume stays held until it leaves copy mode`);
+    return;
+  }
+  if (session.resumeRefused?.what === "resumeCommand" && r.resume && r.ready && !r.followUpRefused) delete session.resumeRefused;
   if (r.followUpRefused) {
     // The resume itself ran; its resumeCommand was kept back (resume.js logged
     // the "not sent" line). A doctor note, warned once per agent.
     session.resumeRefused = { why: r.followUpRefused, at: new Date().toISOString(), what: "resumeCommand" };
     warnOnce(`resume-command:${sessionId}`, `[resume] ${sessionId}: resumeCommand not sent — ${r.followUpRefused}`);
-  } else if (r.refused) resumeRefusedFor(sessionId, session, r.refused);
+  } else if (r.refused) resumeRefusedFor(sessionId, session, r.refused, release ? "held" : "resume");
   else if (r.reason) console.log(`[resume] ${sessionId}: skip — ${r.reason}`);
 };
 // A resume that will not start now: say so, once per call (a released hold
@@ -4391,8 +4512,10 @@ function startResume(sessionId, session, decision, release, opts) {
   if (!decision.resume) { resumeNotStarted(sessionId, session, release, `skip — ${decision.reason}`); return; }
   if (launchLocks.has(sessionId) || handoffPending.has(sessionId)) { resumeNotStarted(sessionId, session, release, "not resumed — a launch or a handoff is already under way in this pane"); return; }
   launchLocks.add(sessionId);
+  // A new attempt: an earlier kept-back resumeCommand is no longer the news.
+  if (session.resumeRefused?.what === "resumeCommand") delete session.resumeRefused;
   performResume(session, tmuxSessionName(sessionId), { deliver: resumeDeliver(sessionId, release), save: (s) => saveAgent(s), ...opts, ...(release ? { settleMs: 0 } : {}) })
-    .then(logResumeResult(sessionId, session))
+    .then(logResumeResult(sessionId, session, release))
     .catch((e) => { if (release) resumeRefusedFor(sessionId, session, `the resume failed: ${e.message}`); else console.error(`[resume] ${sessionId}: ${e.message}`); })
     .finally(() => { launchLocks.delete(sessionId); if (resumeReleases.get(sessionId) === release) resumeReleases.delete(sessionId); });
 }

@@ -886,7 +886,18 @@ npm test
 #                            terminal)" — a terminal-query reply does not, nor does a mouse report (server/terminal-input.js
 #                            isOperatorTyping: SGR ESC[<b;x;y M/m, X10 ESC[M + 3 bytes, urxvt ESC[b;x;yM, also several in one
 #                            message; proven live with tmux `mouse on`: wheel, click, motion keep the hold; ackByInput still
-#                            counts a mouse report as input that acks — isKeystroke, unchanged); typed some
+#                            counts a mouse report as input that acks — isKeystroke, unchanged); a pane in copy mode
+#                            (`#{pane_in_mode}` — a wheel turn up with `mouse on` enters it, an Enter there would go to copy mode's
+#                            key table) is "not now": the 3-s poll keeps the hold (doctor yellow "resume held: … the pane is in copy
+#                            mode (scrolled back) — press q in it"), keys typed while in it are tmux's, not a use; found in copy mode
+#                            between the release and the paste the resume is put back on hold ({refused, retry} → logResumeResult:
+#                            no attempt spent); the plain boot line and the resumeCommand wait for copy mode to end
+#                            (HADRON_TEST_RESUME_MODE_WAIT_MS, 60 s) and re-check before the Enter — copy mode is never cancelled
+#                            for the operator; proven with a wheel-up on the agent's WS, then `send-keys -X cancel` → one resume;
+#                            a display-message that TIMED OUT (tmux stalled) is "could not be read" without the gone-check's
+#                            second synchronous list-panes, and the hold poll backs off 15 s (HELD_STALL_BACKOFF_MS) instead of
+#                            asking every 3 s (a SIGSTOPped private tmux: /api/health keeps answering within one tmux timeout);
+#                            a command run with Enter while held drops it; typed some
 #                            other way (`tmux send-keys`, a direct attach) — `ls /` then `clear`, `cd /tmp; export FOO=1; clear`,
 #                            `bash` then `clear`, an echo — the 3-s poll, the check right before the paste and the check right
 #                            before the Enter (resumeDeliver under withPaneLock, every tmux call on the pane id, the buffer
@@ -905,19 +916,25 @@ npm test
 #                            HADRON_TEST_RESUME_RELEASE_DELAY_MS / HADRON_TEST_RESUME_ENTER_DELAY_MS widen the two windows in the
 #                            test. Not detectable: a shell builtin (`export X=1`) cleared with Ctrl+L in the same shell and cwd
 #                            (no program run, nothing left on screen); on macOS (no /proc) also a program run and then
-#                            `clear`ed. Every drop or refusal sets runtime-only `resumeRefused {why, at}` (never on disk or the
-#                            wire list), warnOnce `resume-refused:<id>` (one server.log line) and a yellow `hadron doctor` row
+#                            `clear`ed. Every drop or refusal sets runtime-only `resumeRefused {why, at, what}` (never on disk or
+#                            the wire list), warnOnce `resume-refused:<id>` (one server.log line) and a yellow `hadron doctor` row
 #                            "resume was held and not sent — <why>" while the pane is at a shell; it clears once an agent program
 #                            is seen up in the pane for 3 polls (refusalClearer — the operator started claude by hand; its later
 #                            exit does not bring the row back); the held row reads the config
 #                            at doctor time (red "does not parse" only while it does not); performResume rolls the
 #                            restoreAttempt back ({refused}); the resumeCommand ("/rc") after the resume, on every path (held or
-#                            plain boot), is pasted under the pane lock only while a fresh read shows claude in the foreground
-#                            (resumeFollowUpGuard, before the paste and before the Enter): a claude that exited inside the 6-s
-#                            wait gets nothing typed into its shell — log `resumeCommand "…" not sent — claude is no longer
-#                            running`, warnOnce `resume-command:<id>`, resumeRefused {what: "resumeCommand"} and a yellow doctor
-#                            row "the resume ran but its resumeCommand was not sent — …" (fixture claude-brief: up 3 s); claude
-#                            still up → "sent resumeCommand"; a resume holds launchLocks on the claude path too and waits while a handoff is
+#                            plain boot), waits for claude's empty ❯ input line on screen (atClaudePrompt, the outbox's proof;
+#                            HADRON_TEST_RESUME_PROMPT_WAIT_MS, 20 s) and is pasted under the pane lock only while a fresh read
+#                            shows claude in the foreground and the pane out of copy mode (resumeFollowUpGuard, before the paste
+#                            and before the Enter): a claude that exited inside the 6-s wait gets nothing typed into its shell
+#                            ("claude is no longer running", fixture claude-brief: up 3 s), nor does a process named claude that
+#                            never shows its prompt ("claude's prompt did not show within N s" — fixture claude-mute, `sleep`
+#                            under the name: a resumeCommand writing a marker never runs at bash after it exits); log
+#                            `resumeCommand "…" not sent — …`, warnOnce `resume-command:<id>`, resumeRefused {what:
+#                            "resumeCommand"} and a yellow doctor row "resumeCommand was not sent — …" whatever runs in the pane
+#                            (claude up included) — refusalClearer leaves it; it clears on the next successful send, the next
+#                            resume attempt, or a key typed in the agent's terminal (operatorTypedInPane); fixture claude-prompt
+#                            (painting ❯ and logging its input) → "sent resumeCommand" and the line read; a resume holds launchLocks on the claude path too and waits while a handoff is
 #                            pending (one log line when it does not start); a fixed file without that
 #                            launcher drops it too; every pane this boot creates starts a FRESH hold (no screen carried over) or
 #                            drops the old one, archive removes it from the record (archiveAgent) and the 3-s retry list; a
@@ -1282,9 +1299,10 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            (orphanDirtyPanesNotIn); an archived/deleted agent's orphaned panes are released on the next poll
 #                            (releaseOrphanPanes) when their text is safe elsewhere — a text editor's unsaved text in its M16
 #                            draft; text with nowhere else to go keeps its pane STRANDED (data-stranded, a note in the pane, one
-#                            "Unsaved edits kept in a pane" message): a CSV in edit mode with unsaved text (textarea value ≠
-#                            defaultValue — a Save resets it) or a draft persistDraftNow could not store (over DRAFT_MAX_BYTES,
-#                            storage full); a stranded pane survives the polls, shows beside whichever agent is open in a split
+#                            "Unsaved edits kept in a pane" message): a CSV whose text differs from what was last loaded or saved
+#                            (container.__csvUnsaved — in edit mode or back in preview, an Edit → Preview → Edit round trip
+#                            included) or a text pane whose OWN draft (textarea data-draft-path) persistDraftNow could not store
+#                            (over DRAFT_MAX_BYTES, storage full) — an undurable draft of another file strands nothing; a stranded pane survives the polls, shows beside whichever agent is open in a split
 #                            layout, and goes by its ×; with a
 #                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
 #                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,

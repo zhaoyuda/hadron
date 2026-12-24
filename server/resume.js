@@ -446,14 +446,18 @@ const READY_POLLS = readyPollsFrom(process.env.HADRON_RESUME_READY_POLLS);
 // for a pane long at its shell (a released resume hold). deliver may answer
 // { refused: why } — the resume line was not run (the server's pane checks
 // under the pane lock: nothing typed, or the line typed and its Enter kept
-// back): the attempt is rolled back and { resume: false, refused } returned.
+// back): the attempt is rolled back and { resume: false, refused } returned;
+// { refused, retry: true } (a released hold's pane in copy mode before the
+// paste: not now) is passed on as { resume: false, refused, retry: true }.
 // A released hold guards only that first delivery. The resumeCommand after it
 // is delivered with a 4th argument { followUp: true, isUp, program }: the
-// server re-reads the pane's foreground right before the paste (and before the
-// Enter) and refuses when the program is no longer up — claude may exit inside
-// the 6-s wait, and the line would run at the shell prompt. A refusal or a
-// failure is returned as { resume: true, ready: true, followUpRefused: why }
-// and logged as "not sent", never as "sent".
+// server waits for claude's prompt on screen (the ❯ input line under the box)
+// and re-reads the pane's foreground and mode right before the paste (and
+// before the Enter), refusing when the prompt never shows, the program is no
+// longer up or the pane stays in copy mode — claude may exit inside the 6-s
+// wait, and the line would run at the shell prompt. A refusal or a failure is
+// returned as { resume: true, ready: true, followUpRefused: why } and logged
+// as "not sent", never as "sent".
 export async function performResume(session, tmuxName, { deliver, save, generation = BOOT_GENERATION, log = console.log, launchArgv = ["claude"], readyPolls = READY_POLLS, fileExists = sessionFileExists, cursor = null, settleMs = 1500 }) {
   const rt = session.runtime;
   const runtimeName = cursor ? cursor.runtime || "cursor" : "claude";
@@ -487,7 +491,7 @@ export async function performResume(session, tmuxName, { deliver, save, generati
   if (sent && sent.refused) {
     if (prevAttempt) rt.restoreAttempt = prevAttempt; else delete rt.restoreAttempt;
     save(session);
-    return { resume: false, refused: sent.refused };
+    return { resume: false, refused: sent.refused, ...(sent.retry ? { retry: true } : {}) };
   }
 
   // Wait for the TUI to own the pane before declaring ready (and before any

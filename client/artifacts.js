@@ -575,6 +575,15 @@ function setArtifactModePref(ext, mode) {
 
 function renderCSVTable(container, text, filePath, fileRev) {
   let raw = text;
+  let saved = text;   // the content last loaded or saved: what "unsaved" is measured against
+  // Unsaved text in this CSV pane, in edit mode (the textarea) or preview mode
+  // (the working buffer an Edit → Preview carried over) — releaseOrphanPanes /
+  // remapSplitPanes read it through paneHasUnsaved.
+  container.dataset.csvHost = "1";
+  container.__csvUnsaved = () => {
+    const ta = container.querySelector('.csv-edit-area');
+    return (ta ? ta.value : raw) !== saved;
+  };
   let baseRev = fileRev; // revision the edit buffer is based on (conditional saves)
   let mode = artifactModePref("csv", "preview");
   const macKey = navigator.platform.includes('Mac') ? '⌘' : 'Ctrl';
@@ -657,7 +666,7 @@ function renderCSVTable(container, text, filePath, fileRev) {
         })
         .then((r) => {
           raw = content;
-          ta.defaultValue = content;   // saved: releaseOrphanPanes reads value !== defaultValue as unsaved
+          saved = content;
           status.textContent = "Saved";
           if (r.idempotent) { baseRev = r.rev; }
           else {
@@ -1174,13 +1183,22 @@ function forgetRemovedDirArts(sid, oldArts, newArts) {
 // back after the agent's split panes on every render (hidden while another
 // agent or the tab layout is shown) until its × removes it.
 const orphanSplitPanes = new Set();
+// A pane holding edits not on disk: a dirty text editor, a CSV in edit mode, or
+// a CSV whose text differs from what was last loaded or saved (preview mode
+// included — an Edit → Preview carries the unsaved text into its buffer).
+function csvUnsaved(wrap) {
+  return [...wrap.querySelectorAll("[data-csv-host]")].some((c) => typeof c.__csvUnsaved === "function" && c.__csvUnsaved());
+}
+function paneHasUnsaved(wrap) {
+  return !!wrap.querySelector('.text-edit-area[data-dirty="1"], .csv-edit-area') || csvUnsaved(wrap);
+}
 function remapSplitPanes(mapTab) {
   for (const wrap of document.querySelectorAll(".split-pane-wrap[data-tab-id]")) {
     const t = wrap.dataset.tabId;
     if (!t.startsWith("artifact:")) continue;
     const to = mapTab(t);
     if (to) { wrap.dataset.tabId = to; continue; }
-    if (wrap.querySelector('.text-edit-area[data-dirty="1"], .csv-edit-area')) { wrap.dataset.tabId = ""; orphanSplitPanes.add(wrap); continue; }
+    if (paneHasUnsaved(wrap)) { wrap.dataset.tabId = ""; orphanSplitPanes.add(wrap); continue; }
     const handle = wrap.previousElementSibling;
     if (handle && handle.classList.contains("split-handle")) handle.remove();
     wrap.remove();
@@ -1195,7 +1213,7 @@ function orphanDirtyPanesNotIn(sid, tabs) {
   for (const wrap of document.querySelectorAll(".split-pane-wrap[data-tab-id]")) {
     const t = wrap.dataset.tabId;
     if (wrap.dataset.sid !== sid || !t.startsWith("artifact:") || tabs.has(t)) continue;
-    if (wrap.querySelector('.text-edit-area[data-dirty="1"], .csv-edit-area')) { wrap.dataset.tabId = ""; orphanSplitPanes.add(wrap); }
+    if (paneHasUnsaved(wrap)) { wrap.dataset.tabId = ""; orphanSplitPanes.add(wrap); }
   }
 }
 
@@ -1203,9 +1221,10 @@ function orphanDirtyPanesNotIn(sid, tabs) {
 // shown with that agent again. A text editor's unsaved text is in its draft
 // (markdown.js editorDrafts → localStorage, flushed here first): opening the
 // file again restores it (M16), and the pane is released. Text with nowhere
-// else to go stays on screen instead: a CSV in edit mode with unsaved text
-// (no CSV draft), or a draft persistDraftNow could not store (over
-// DRAFT_MAX_BYTES, storage full). Such a pane is STRANDED (data-stranded):
+// else to go stays on screen instead: a CSV with unsaved text, in edit or
+// preview mode (no CSV draft), or a text pane whose OWN draft (its textarea's
+// data-draft-path) persistDraftNow could not store (over DRAFT_MAX_BYTES,
+// storage full) — another file's draft failing releases this pane as usual. Such a pane is STRANDED (data-stranded):
 // renderWorkContent shows it beside whichever agent is open (split layouts),
 // with a note in the pane and one message, until its × removes it.
 // live: the agent ids of the poll that just answered.
@@ -1224,11 +1243,12 @@ function releaseOrphanPanes(live) {
     if (live.has(wrap.dataset.sid)) continue;
     if (wrap.dataset.stranded === "1") continue;
     let keep = null;
-    const csv = wrap.querySelector(".csv-edit-area");
-    if (csv && csv.value !== csv.defaultValue) keep = "its agent is gone and a CSV's edit-mode text has no draft";
-    if (wrap.querySelector(".text-edit-area") && typeof editorDrafts !== "undefined") {
-      for (const [path, d] of editorDrafts) {
-        if (d.content !== d.baseline && !persistDraftNow(path)) keep = keep || "its agent is gone and the draft could not be stored in this browser";
+    if (csvUnsaved(wrap)) keep = "its agent is gone and a CSV's unsaved text has no draft";
+    if (typeof editorDrafts !== "undefined") {
+      for (const ta of wrap.querySelectorAll(".text-edit-area")) {
+        const path = ta.dataset.draftPath;
+        const d = path ? editorDrafts.get(path) : null;
+        if (d && d.content !== d.baseline && !persistDraftNow(path)) keep = keep || "its agent is gone and the draft could not be stored in this browser";
       }
     }
     if (keep) { strandOrphanPane(wrap, keep); continue; }
