@@ -394,7 +394,9 @@ try {
   // was rebuilt as a last page — bring the earlier items back first so the
   // count below is the whole conversation)
   const earlierBtn = page.locator("#chat-container .chat-earlier");
-  if (await earlierBtn.isVisible()) { await earlierBtn.click(); await until(async () => !(await earlierBtn.isVisible())); }
+  // A reader reaches the button by scrolling up (a scroll that is not the
+  // reader's takes a following view back to the latest).
+  if (await earlierBtn.isVisible()) { await sc3.evaluate((el) => { el.dispatchEvent(new WheelEvent("wheel")); el.scrollTop = 0; }); await wait(300); await earlierBtn.click(); await until(async () => !(await earlierBtn.isVisible())); }
   // Following: the prepend above keeps the reader's place, which can leave them
   // paused — jump to the latest so the arrival below meets a following reader.
   const jumpEl = page.locator("#chat-container .chat-jump");

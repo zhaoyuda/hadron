@@ -38,6 +38,22 @@
  *     it; Alt+↓ / Alt+↑ jump between prompts
  *   - a "New" divider above what arrived while the page was hidden, the view
  *     unmoved; it clears when the reader scrolls to the bottom
+ *   - a plan's "! npm test" code block has Copy, no ▷ Run; a turn with an answered
+ *     question stays unfolded once it ends
+ * Batch 3, review fixes:
+ *   - an abort ("Aborted", stopReason aborted) and claude's "[Request interrupted
+ *     by user]" line keep their turn unfolded
+ *   - a long structured report stays visible and splits the work into two rows
+ *     ("Worked for 50s · Ran 2 commands", "Ran a command"); the short interim line
+ *     folds; no "turn · 50s" line under the row
+ *   - a turn that ends while the reader is scrolled up inside it stays open; the
+ *     pill counts only what is on show (a turn arriving whole folds and counts
+ *     its prompt and reply)
+ *   - a "New" divider whose first new item is folded sits above the fold row
+ *   - the todo strip is not shown while its card is right above it, comes back
+ *     once text is drawn under the card, and goes once the turn ended at rest
+ *   - at 1280×600 the strip, two outbox rows, a permission card and the composer
+ *     all fit (state, dialog and outbox stubbed on the poll)
  *
  * Run: node test/e2e/m42-chat-polish.js
  */
@@ -271,7 +287,7 @@ try {
     sys({ subtype: "turn_duration", durationMs: 5000 }) +
     user("先出个计划") +
     asst("p1", { type: "tool_use", id: "t-p1", name: "Read", input: { file_path: f2 } }) + result("t-p1", "one") +
-    asst("p2", { type: "tool_use", id: "t-plan", name: "ExitPlanMode", input: { plan: "## 计划\n\n1. 改 A\n2. 改 B\n\n```sh\nnpm test\n```" } }) + result("t-plan", "User has approved your plan.") +
+    asst("p2", { type: "tool_use", id: "t-plan", name: "ExitPlanMode", input: { plan: "## 计划\n\n1. 改 A\n2. 改 B\n\n```sh\n! npm test\n```" } }) + result("t-plan", "User has approved your plan.") +
     asst("p3", { type: "text", text: "开始改。" }, { stop_reason: "end_turn" }) +
     sys({ subtype: "turn_duration", durationMs: 4000 }) +
     user("列个清单") +
@@ -285,7 +301,7 @@ try {
   r.ok(await chat.locator('[data-tool="t-todo"]').isVisible(), "a turn with no end recorded (still running) is not folded");
   // Plan card
   const plan = chat.locator('[data-tool="t-plan"]');
-  r.ok((await plan.evaluate((n) => n.classList.contains("ci-plan") && n.classList.contains("open"))) && (await plan.locator(".ci-plan-body h2").textContent()) === "计划" && (await plan.locator(".ci-plan-body li").count()) === 2 && (await plan.locator(".ci-code .ci-code-copy").count()) === 1 && /Plan\s*approved/.test(await plan.locator(".ci-tool-hd").textContent()), `ExitPlanMode is an open plan card rendered as markdown (${(await plan.locator(".ci-tool-hd").textContent()).trim()})`);
+  r.ok((await plan.evaluate((n) => n.classList.contains("ci-plan") && n.classList.contains("open"))) && (await plan.locator(".ci-plan-body h2").textContent()) === "计划" && (await plan.locator(".ci-plan-body li").count()) === 2 && (await plan.locator(".ci-code .ci-code-copy").count()) === 1 && (await plan.locator(".ci-code-run").count()) === 0 && /Plan\s*approved/.test(await plan.locator(".ci-tool-hd").textContent()), `ExitPlanMode is an open plan card rendered as markdown, its "! npm test" block Copy only — no ▷ Run (${(await plan.locator(".ci-tool-hd").textContent()).trim()})`);
   // Question card
   const ask = chat.locator('[data-tool="t-ask"]');
   const picked = await ask.locator(".ci-q-opts li.picked").allTextContents();
@@ -301,7 +317,7 @@ try {
   const stripBox = await strip.boundingBox(), compBox = await chat.locator(".chat-composer").boundingBox();
   r.ok(stripBox.y + stripBox.height <= compBox.y + 1, "…above the composer, not over it");
   await strip.locator(".chat-todos-hd").click();
-  r.ok(await until(async () => (await strip.locator(".ci-todo li").count()) === 3), "…a click shows the whole list");
+  r.ok(await until(async () => (await strip.locator(".ci-todo li").count()) === 3), `…a click shows the whole list (strip ${await strip.isVisible() ? "shown" : "hidden"}: ${(await strip.textContent()).trim()})`);
   await page.screenshot({ path: join(screenshotDir(), "m42-cards.png") });
   // The hand-opened fold A holds across polls and a new turn; a density switch resets it.
   await wait(2500);
@@ -315,7 +331,8 @@ try {
     asst("d4", { type: "tool_use", id: "t-todo2", name: "TodoWrite", input: { todos: [{ content: "读代码", status: "completed" }, { content: "改代码", status: "completed" }, { content: "跑测试", status: "completed" }] } }) + result("t-todo2", "ok") +
     asst("d5", { type: "text", text: "全部完成。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 61000 }));
   r.ok(await until(async () => !(await strip.isVisible())), "a list with every item done is not pinned");
-  r.ok(await until(async () => (await chat.locator(".chat-turnfold").count()) === 2 && !(await chat.locator('[data-tool="t-todo"]').isVisible()) && /^✓Worked for 1m 1s · Updated the todo list 2 times, asked a question▸$/.test((await chat.locator(".chat-turnfold").last().textContent()).trim())), `once it ends, that turn folds too (${(await chat.locator(".chat-turnfold").last().textContent()).trim()})`);
+  await wait(2500);
+  r.ok((await chat.locator(".chat-turnfold").count()) === 1 && (await chat.locator('[data-tool="t-todo"]').isVisible()) && (await chat.locator('[data-tool="t-ask"]').isVisible()), `a turn with an answered question stays unfolded once it ends (${await chat.locator(".chat-turnfold").count()} rows)`);
 
   // ── sticky prompt + Alt+↑/↓ ──
   await foldA.click();
@@ -355,7 +372,125 @@ try {
   await scroll.hover();
   await page.mouse.wheel(0, 100000);
   r.ok(await until(async () => (await chat.locator(".chat-new").count()) === 0), "the divider clears once the reader reaches the bottom");
+
+  // ══ batch 3: what never folds, prose that stays, a paused reader ══
+  const rowsOf = () => chat.locator(".chat-turnfold").allTextContents().then((a) => a.map((t) => t.trim()));
+  const folded = (sel) => (typeof sel === "string" ? chat.locator(sel) : sel).evaluate((n) => !!n.closest(".ci-tfolded"));
+  // An abort (Pi / codex shape: the reply "Aborted", stopReason aborted) and
+  // claude's interrupted line keep their turn open.
+  appendFileSync(transcript,
+    user("停下") +
+    asst("ab1", { type: "tool_use", id: "t-ab", name: "Bash", input: { command: "sleep 100" } }) + result("t-ab", "") +
+    asst("ab2", { type: "text", text: "Aborted" }, { stop_reason: "aborted" }) +
+    user("跑一下") +
+    asst("i1", { type: "tool_use", id: "t-i1", name: "Bash", input: { command: "make all" } }) + result("t-i1", "ok") +
+    asst("i2", { type: "text", text: "我先说明一下。" }) +
+    user("[Request interrupted by user]") +
+    asst("i3", { type: "text", text: "好的，停了。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 9000 }) +
+    user("继续") + asst("i4", { type: "text", text: "继续中。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 1000 }));
+  r.ok(await until(async () => chat.locator(".ci-md", { hasText: "继续中" }).isVisible()), "the abort and interrupt turns arrive");
+  r.ok(!(await folded('[data-tool="t-ab"]')) && (await chat.locator('[data-tool="t-ab"]').isVisible()), "a turn that ended \"Aborted\" (stopReason aborted) is not folded");
+  r.ok(!(await folded('[data-tool="t-i1"]')) && (await chat.locator('[data-tool="t-i1"]').isVisible()), "a turn with claude's \"[Request interrupted by user]\" line is not folded");
+  // Prose that matters stays: a long structured report splits the work in two rows.
+  const REPORT = "## 结果\n\n" + "这次改动把登录流程拆成了三个步骤，每一步都有自己的错误处理和重试。".repeat(5) + "\n\n- 第一步：读取配置\n- 第二步：校验令牌";
+  appendFileSync(transcript,
+    user("写报告") +
+    asst("r1", { type: "tool_use", id: "t-r1", name: "Bash", input: { command: "git log" } }) + result("t-r1", "ok") +
+    asst("r2", { type: "text", text: "先看一下。" }) +
+    asst("r3", { type: "tool_use", id: "t-r2", name: "Bash", input: { command: "git diff" } }) + result("t-r2", "ok") +
+    asst("r4", { type: "text", text: REPORT }) +
+    asst("r5", { type: "tool_use", id: "t-r3", name: "Bash", input: { command: "npm test" } }) + result("t-r3", "ok") +
+    asst("r6", { type: "text", text: "报告在上面。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 50000 }));
+  r.ok(await until(async () => chat.locator(".ci-md", { hasText: "报告在上面" }).isVisible()), "the report turn arrives");
+  const rows3 = await rowsOf();
+  r.ok(rows3.some((t) => /^✓Worked for 50s · Ran 2 commands▸$/.test(t)) && rows3.some((t) => /^✓Ran a command▸$/.test(t)), `the work around a long report folds as two rows (${JSON.stringify(rows3)})`);
+  r.ok((await chat.locator(".ci-md", { hasText: "第一步：读取配置" }).isVisible()) && (await folded(chat.locator(".ci-md", { hasText: "先看一下" }))), "…the report stays visible, a short interim line folds");
+  r.ok(!(await chat.locator(".ci-turn-txt", { hasText: "turn · 50s" }).isVisible()), "…the fold row carries the duration: no \"turn · 50s\" line");
+  // A paused reader inside a turn: it does not fold under them when it ends.
+  appendFileSync(transcript,
+    user("长任务") +
+    asst("q1", { type: "tool_use", id: "t-q1", name: "Bash", input: { command: "make one" } }) + result("t-q1", "ok") +
+    asst("q2", { type: "text", text: ("中途说明，这里写了很多内容。".repeat(6) + "\n\n").repeat(14) }) +
+    asst("q3", { type: "tool_use", id: "t-q2", name: "Bash", input: { command: "make two" } }) + result("t-q2", "ok"));
+  r.ok(await until(async () => chat.locator('[data-tool="t-q2"]').isVisible()), "the long task is running");
+  await scroll.hover();
+  await page.mouse.wheel(0, -50);
+  await wait(600);
+  // The top of the view inside the running turn (the reader's anchor is there).
+  await scroll.evaluate((s) => { const n = s.querySelector('[data-tool="t-q1"]'); s.scrollTop += n.getBoundingClientRect().top - s.getBoundingClientRect().top + 4; });
+  r.ok(await until(async () => chat.locator(".chat-jump").isVisible()), "the reader scrolls up into the running turn");
+  await wait(300);
+  const nRows = (await rowsOf()).length;
+  appendFileSync(transcript, asst("q4", { type: "text", text: "做完了。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 40000 }));
+  r.ok(await until(async () => (await chat.locator(".ci-md", { hasText: "做完了" }).count()) === 1), "the long task ends while the reader is scrolled up");
+  await wait(1500);
+  r.ok(!(await folded('[data-tool="t-q1"]')) && !(await folded('[data-tool="t-q2"]')), `…its work is not folded under the reader (rows ${nRows} → ${(await rowsOf()).length})`);
+  const jumpTxt = (await chat.locator(".chat-jump").textContent()).trim();
+  r.ok(jumpTxt === "↓ 1 new", `…the pill counts what is on show (${jumpTxt})`);
+  // Folded arrivals are not counted on the pill.
+  appendFileSync(transcript,
+    user("再来") +
+    asst("w1", { type: "tool_use", id: "t-w1", name: "Bash", input: { command: "ls" } }) + result("t-w1", "ok") +
+    asst("w2", { type: "text", text: "好了。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 2000 }));
+  r.ok(await until(async () => (await chat.locator(".ci-md", { hasText: /^\s*好了。\s*$/ }).count()) === 1 && (await folded('[data-tool="t-w1"]'))), `a turn that arrives whole while scrolled up folds (${await chat.locator(".ci-md", { hasText: /^\s*好了。\s*$/ }).count()} replies, rows ${JSON.stringify(await rowsOf())}, ${await chat.locator('[data-tool="t-w1"]').evaluate((n) => n.closest(".ci")?.className + "|" + n.className)})`);
+  const jumpTxt2 = (await chat.locator(".chat-jump").textContent()).trim();
+  r.ok(jumpTxt2 === "↓ 3 new", `…and only its prompt and reply count on the pill (${jumpTxt2})`);
+  await chat.locator(".chat-jump").click();
+  await until(async () => !(await chat.locator(".chat-jump").isVisible()));
+  // A "New" divider whose first new item is folded sits above the fold row.
+  appendFileSync(transcript, user("后台任务") + asst("h1", { type: "text", text: "开始。" }));
+  await until(async () => chat.locator(".ci-md", { hasText: "开始。" }).isVisible());
+  await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, get: () => true }));
+  appendFileSync(transcript,
+    asst("h2", { type: "tool_use", id: "t-h1", name: "Bash", input: { command: "make bg" } }) + result("t-h1", "ok") +
+    asst("h3", { type: "text", text: "后台完成。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 3000 }));
+  r.ok(await until(async () => (await chat.locator(".chat-new").count()) === 1 && (await folded('[data-tool="t-h1"]'))), "a turn finished while away folds and gets a \"New\" divider");
+  const divNext = await chat.locator(".chat-new").evaluate((d) => d.nextElementSibling && d.nextElementSibling.className);
+  r.ok(/chat-turnfold/.test(divNext || ""), `…above the fold row hiding its first new item (${divNext})`);
+  await page.evaluate(() => { delete document.hidden; });
+  await scroll.hover();
+  await page.mouse.wheel(0, 100000);
+  await until(async () => (await chat.locator(".chat-new").count()) === 0);
+  // The todo strip: not while the list's own card is the last thing on screen
+  // right above it; once that turn ended with the pane at rest, not at all.
+  appendFileSync(transcript, user("新清单") +
+    asst("k1", { type: "tool_use", id: "t-k1", name: "TodoWrite", input: { todos: [{ content: "第一项", status: "in_progress", activeForm: "做第一项" }, { content: "第二项", status: "pending" }] } }) + result("t-k1", "ok"));
+  r.ok(await until(async () => chat.locator('[data-tool="t-k1"]').isVisible()), "a new unfinished list arrives as the last item");
+  await wait(1500);
+  r.ok(!(await strip.isVisible()), "…its card is right above the composer: no strip repeating it");
+  appendFileSync(transcript, asst("k2", { type: "text", text: "第一项".repeat(10) + "\n\n" + "说明。".repeat(40) + "\n\n" + "继续写。".repeat(40) }));
+  r.ok(await until(async () => strip.isVisible()), "…text below the card brings the strip back");
+  appendFileSync(transcript, asst("k3", { type: "text", text: "先停在这里。" }, { stop_reason: "end_turn" }) + sys({ subtype: "turn_duration", durationMs: 2000 }));
+  r.ok(await until(async () => !(await strip.isVisible())), "…the turn ended with the pane at rest: the unfinished list is not pinned");
   await page.screenshot({ path: join(screenshotDir(), "m42-folded.png") });
+  // A 600-px-high window holds the todo strip, two outbox rows, a permission
+  // card and the composer at once. The blocked state, the dialog and the outbox
+  // are stubbed on the sessions poll (M34 / M33 prove them live).
+  appendFileSync(transcript, user("最后一轮") +
+    asst("z1", { type: "tool_use", id: "t-z1", name: "TodoWrite", input: { todos: [{ content: "收尾", status: "in_progress", activeForm: "正在收尾" }, { content: "提交", status: "pending" }] } }) + result("t-z1", "ok") +
+    asst("z2", { type: "text", text: "接下来要运行一个命令。".repeat(20) }));
+  const OUTBOX = [{ id: "ob-1", text: "然后把日志也发我", at: now(), state: "queued", chars: 8 }, { id: "ob-2", text: "还有截图", at: now(), state: "queued", chars: 4 }];
+  await page.route(/\/api\/sessions(\?.*)?$/, async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const res = await route.fetch(), body = await res.json();
+    const at = new Date().toISOString();
+    for (const a of body) if (a.id === "alpha") {
+      a.state = "blocked"; a.blockReason = "Needs input";
+      a.dialog = { kind: "permission", title: "Bash command", question: "Do you want to proceed?", sections: [{ code: true, text: "npm run build" }], options: [{ n: 1, label: "Yes", selected: true }, { n: 2, label: "Yes, and don't ask again for npm run build", detail: "in this project" }, { n: 3, label: "No" }], hints: ["Esc to cancel"], numbered: true, cancel: true, amend: true, key: "abcd1234", at };
+      a.outbox = OUTBOX;
+    }
+    await route.fulfill({ response: res, json: body });
+  });
+  await page.route(/\/api\/sessions\/alpha\/outbox$/, (route) => route.request().method() === "GET" ? route.fulfill({ json: { outbox: OUTBOX } }) : route.continue());
+  await page.setViewportSize({ width: 1280, height: 600 });
+  const dlg = chat.locator(".chat-dialog"), obRows = chat.locator(".chat-outbox .ob-row");
+  r.ok(await until(async () => (await dlg.isVisible()) && (await obRows.count()) >= 2 && (await strip.isVisible()), 15000), `600 px high: the strip, the outbox rows and the permission card are drawn (${await dlg.isVisible()}, ${await obRows.count()}, ${await strip.isVisible()})`);
+  const boxes = { strip: await strip.boundingBox(), outbox: await chat.locator(".chat-outbox").boundingBox(), dialog: await dlg.boundingBox(), composer: await chat.locator(".chat-input").boundingBox(), send: await chat.locator(".chat-send").boundingBox(), scroll: await scroll.boundingBox() };
+  const inView = Object.values(boxes).every((b) => b && b.y >= 0 && b.y + b.height <= 600 + 0.5);
+  r.ok(inView && boxes.scroll.height >= 60, `…all inside the window, the conversation keeps ≥ 60 px (${JSON.stringify(Object.fromEntries(Object.entries(boxes).map(([k, b]) => [k, b && [Math.round(b.y), Math.round(b.height)]])))})`);
+  await page.screenshot({ path: join(screenshotDir(), "m42-600.png") });
+  await page.unroute(/\/api\/sessions(\?.*)?$/);
+  await page.unroute(/\/api\/sessions\/alpha\/outbox$/);
   r.ok(pageErrors.length === 0, `no page errors (${pageErrors.join(" | ")})`);
 } catch (e) {
   r.fail(`threw: ${e.stack || e}`);

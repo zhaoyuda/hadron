@@ -35,7 +35,7 @@ import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { randomUUID } from "crypto";
 import { claudeProjectDir } from "../../server/resume.js";
-import { BLOCKS_MAX, createConversation, ingestRecord, readConversation, backfillConversation, backfillBefore, TAIL_ORD_BASE, TURN_FILES_MAX, stripAnsi, conversationWire, conversationIdFor, clipInput, validateDraftPatch, safeDraft, TEXT_MAX, INPUT_TEXT_MAX, RESULT_TEXT_MAX, PAGE_DEFAULT } from "../../server/conversation.js";
+import { BLOCKS_MAX, createConversation, ingestRecord, readConversation, backfillConversation, backfillBefore, TAIL_ORD_BASE, TURN_FILES_MAX, stripAnsi, conversationWire, conversationIdFor, clipInput, validateDraftPatch, safeDraft, TEXT_MAX, INPUT_TEXT_MAX, RESULT_TEXT_MAX, PAGE_DEFAULT, piRecords, codexRecords } from "../../server/conversation.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -189,6 +189,42 @@ console.log("\n[command output without terminal escapes]");
   ok(outs.length === 3, `output that was nothing but escapes draws no line (${outs.length} outputs)`);
   ok(conv.model === "Opus 5.5", `the model is still read from the stripped output (${conv.model})`);
   ok(stripAnsi("plain 中文 text") === "plain 中文 text" && stripAnsi(`a${E}[38;5;196mb${E}[0m`) === "ab", "plain text untouched; 256-colour SGR stripped");
+}
+
+console.log("\n[terminal escapes: linear time, bounded OSC, tool results]");
+{
+  const E = "\u001b", BEL = "\u0007";
+  const time = (f) => { const t0 = process.hrtime.bigint(); const v = f(); return [v, Number(process.hrtime.bigint() - t0) / 1e6]; };
+  const [o1, ms1] = time(() => stripAnsi(`${E}]`.repeat(500_000)));
+  ok(ms1 < 200 && o1 === "", `1 MB of unterminated OSC openers strips in linear time (${ms1.toFixed(1)} ms, ${o1.length} chars left)`);
+  const junk = Array.from({ length: 40_000 }, (_, i) => [`${E}[3${i % 8}m`, `${E}]0;t${i}`, `${E}[`, `${E}]8;;`, "x"][i % 5]).join("");
+  const [, ms2] = time(() => stripAnsi(junk.repeat(Math.ceil(1_000_000 / junk.length)).slice(0, 1_000_000)));
+  ok(ms2 < 200, `1 MB of mixed CSI / OSC junk strips under 200 ms (${ms2.toFixed(1)} ms)`);
+  const sw = stripAnsi(`a${E}]0;never closed\nline two\nline three${BEL}b`);
+  ok(/line two\nline three/.test(sw) && sw.startsWith("a0;never closed"), `an unterminated OSC does not swallow the lines up to a far BEL: only its opener goes (${JSON.stringify(sw)})`);
+  const far = stripAnsi(`keep ${E}]0;x` + "y".repeat(5000) + `${BEL} tail`);
+  ok(far.includes("y".repeat(5000)) && far.endsWith(" tail") && far.startsWith("keep "), `an OSC body longer than 4096 chars is not a title: only the opener goes (${far.length} chars)`);
+  ok(stripAnsi(`a${E}]0;title${BEL}b${E}]8;;u${E}\\c`) === "abc", "terminated OSC titles and links still go whole");
+  // clipped before stripping: a huge escape-laden result costs what the cap costs
+  const conv = createConversation();
+  ingestRecord(conv, asst([{ type: "tool_use", id: "r1", name: "Bash", input: { command: "ls --color" } }], 1, "r"));
+  ingestRecord(conv, result("r1", `${E}[01;34msrc${E}[0m ok`, 2));
+  ok(conv.items[0].blocks[0].result.text === "src ok", `a claude Bash tool result is stripped (${JSON.stringify(conv.items[0].blocks[0].result.text)})`);
+  ingestRecord(conv, asst([{ type: "tool_use", id: "r2", name: "Bash", input: { command: "x" } }], 3, "r2"));
+  const [, ms3] = time(() => ingestRecord(conv, result("r2", `${E}]`.repeat(2_000_000) + "z", 4)));
+  const r2 = conv.items[1].blocks[0].result;
+  ok(ms3 < 300 && r2.truncated === true && r2.text.length <= RESULT_TEXT_MAX, `a 4 MB escape-laden result is clipped to the cap before stripping (${ms3.toFixed(1)} ms, ${r2.text.length} chars)`);
+  const xc = createConversation({ dialect: "codex" });
+  const xin = (r) => { for (const x of codexRecords(xc, r)) ingestRecord(xc, x); };
+  xin({ timestamp: T(5), type: "event_msg", payload: { type: "item_completed", item: { type: "CommandExecution", id: "c9", command: ["/bin/bash", "-lc", "ls"], status: "completed", aggregated_output: `${E}[32mgreen${E}[0m\n`, exit_code: 0 } } });
+  const cx = xc.items.flatMap((it) => it.blocks || []).find((b) => b.type === "tool_use");
+  ok(cx?.result && /^green/.test(cx.result.text) && !cx.result.text.includes(E), `codex CommandExecution output is stripped (${JSON.stringify(cx?.result?.text)})`);
+  const pc = createConversation({ dialect: "pi" });
+  const pin = (r) => { for (const x of piRecords(pc, r)) ingestRecord(pc, x); };
+  pin({ type: "message", id: "p1", timestamp: T(6), message: { role: "assistant", content: [{ type: "toolCall", id: "pc1", name: "bash", arguments: { command: "ls" } }], stopReason: "toolUse" } });
+  pin({ type: "message", id: "p2", timestamp: T(7), message: { role: "toolResult", toolCallId: "pc1", toolName: "bash", content: [{ type: "text", text: `${E}[1mbold${E}[22m` }], isError: false } });
+  const px = pc.items.flatMap((it) => it.blocks || []).find((b) => b.type === "tool_use");
+  ok(px?.result?.text === "bold", `Pi toolResult text is stripped (${JSON.stringify(px?.result?.text)})`);
 }
 
 console.log("\n[clipping + odd shapes]");

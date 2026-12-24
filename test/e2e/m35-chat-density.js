@@ -15,7 +15,10 @@
  *     collapsed line with its last 3 lines
  *     a run whose last call finished before an earlier one is still pending;
  *     a lone call opened by hand that becomes a run keeps the run open
- *   - Compact: Thinking is gone, the run row stays
+ *   - a finished turn under Standard: its tools and the short interim line
+ *     "先跑测试。" are behind the "Worked for" row, a report holding a list stays
+ *     visible (CHAT_RULES.turnProse), the final reply stays
+ *   - Compact: Thinking is gone, the run row stays, the report folds with the work
  *   - Verbose: every card, Thinking, the agent message, the prompt and the long
  *     output open, no run row, a following reader still on the tail; a card shut by hand stays shut through the next
  *     poll
@@ -197,8 +200,13 @@ try {
   appendFileSync(transcript, asst("m10", { type: "tool_use", id: "t-f", name: "Bash", input: { command: "make doc" } }) + result("t-f", "ok"));
   r.ok(await until(async () => /Ran 5 commands/.test(await g4.textContent())), "…closing that card, then a call arriving:");
   r.ok((await g4.evaluate((el) => el.classList.contains("open"))) && (await chat.locator('[data-tool="t-f"]').isVisible()), "…the run stays open (its own state, not the card's)");
-  appendFileSync(transcript, asst("m11", { type: "text", text: "全部完成。" }, { stop_reason: "end_turn" }));
+  const REPORT = "测试结果汇总如下：\n\n- 单元测试全部通过\n- 端到端测试有一处偶发失败，已重跑通过";
+  appendFileSync(transcript, asst("m10b", { type: "text", text: REPORT }) + asst("m11", { type: "text", text: "全部完成。" }, { stop_reason: "end_turn" }));
   r.ok(await until(async () => (await chat.locator(".ci-md", { hasText: "全部完成" }).count()) === 1), "the last reply lands");
+  // Standard: the finished turn folds its tools and short interim lines; a
+  // text block that matters (a list here) stays (CHAT_RULES.turnProse).
+  r.ok(await until(async () => (await chat.locator(".chat-turnfold").count()) === 1 && !(await chat.locator(".ci-md", { hasText: "先跑测试" }).isVisible())), "Standard: a short interim line is behind the turn's \"Worked for\" row");
+  r.ok((await chat.locator(".ci-md", { hasText: "单元测试全部通过" }).isVisible()) && (await chat.locator(".ci-md", { hasText: "全部完成" }).isVisible()), "…a report with a list stays visible, so does the final reply");
   await page.screenshot({ path: join(screenshotDir(), "m35-standard.png") });
 
   // ── Compact ──
@@ -206,7 +214,7 @@ try {
   r.ok(await until(async () => (await chat.locator(".ci-think").count()) === 0), "Compact: Thinking is gone");
   r.ok((await chat.locator(".ci-group").count()) === 4 && (await chat.locator(".ci-group.open").count()) === 0 && (await chat.locator(".ci-tool:visible").count()) === 0, "…the runs are summary rows again, the hand-opened ones closed (a density is a fresh start)");
   r.ok(!(await chat.locator(".ci-md", { hasText: "先跑测试" }).isVisible()) && (await chat.locator(".chat-turnfold").count()) >= 1, "…a finished turn's work, its interim replies included, is behind its \"Worked for\" row (CHAT_RULES.turnFold)");
-  r.ok((await chat.locator(".ci-md", { hasText: "全部完成" }).isVisible()), "…the turn's final reply stays");
+  r.ok((await chat.locator(".ci-md", { hasText: "全部完成" }).isVisible()) && !(await chat.locator(".ci-md", { hasText: "单元测试全部通过" }).isVisible()), "…the turn's final reply stays; the report before it folds too");
   r.ok((await chat.locator(".ci-turn .ci-files").count()) === 0, "…no files card yet: no finished turn has changed a file");
 
   // ── the files changed card ──

@@ -478,7 +478,10 @@ npm test
 #                            over-long record read whole up to MAX_LINE else skipped WHOLE and counted); items in file
 #                            order with `ord` (position) and `rev` (change counter): user / command (<command-name>
 #                            envelope → name+args; a `! cmd` run at claude's prompt — <bash-input> — is name "!") / output (<local-command-stdout>,
-#                            or <bash-stdout> + <bash-stderr>, terminal escapes stripped (stripAnsi: CSI / OSC / 8-bit CSI); claude 2.1.3xx writes a local command and its output as system
+#                            or <bash-stdout> + <bash-stderr>, terminal escapes stripped (stripAnsi: CSI / 8-bit CSI / an OSC whose body is one line of
+#                            ≤ 4096 chars — a lone ESC ] opener loses only those two chars, linear time: 1 MB of openers or junk under 200 ms;
+#                            clipStrip clips BEFORE stripping, a 4 MB result under 300 ms) — tool results too (claude's tool_result, codex
+#                            CommandExecution output, Pi toolResult); claude 2.1.3xx writes a local command and its output as system
 #                            `local_command` records with the same envelopes — /rc recorded as /remote-control) / meta / assistant (blocks
 #                            thinking|text|tool_use grouped by message.id across records, tool_result paired onto its
 #                            block — rev bumped, ord kept) / summary (isCompactSummary) / compact (compact_boundary)
@@ -1170,8 +1173,10 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            so one unbroken CJK paragraph folds too) clamped with "Show all · N lines, X chars" / "Show less";
 #                            command output of ≤ 2 lines and ≤ 300 chars inline, longer a collapsed line "… +N lines" over its last 3 lines. Compact hides Thinking; Verbose
 #                            opens every card, Thinking, agent message, prompt and output with no run rows; a hand choice (m.open / m.shut)
-#                            holds through every poll and a density switch resets them all; under Compact a finished turn's work —
-#                            interim replies included — is behind its "Worked for …" row (CHAT_RULES.turnFold, M42), the final reply stays;
+#                            holds through every poll and a density switch resets them all; under Standard a finished turn's tools and
+#                            the short interim line "先跑测试。" are behind its "Worked for …" row (CHAT_RULES.turnFold, M42) while a report
+#                            holding a list stays visible (CHAT_RULES.turnProse); under Compact the report folds with the work; the final
+#                            reply stays at every density;
 #                            the "files changed" card at a finished
 #                            turn's end (the server's turn `files`; CHAT_RULES.turnFiles clamps it to 8 rows at every density):
 #                            "Files changed · 11", rows status + path relative to the cwd + "+N −M", a failed Edit not listed, 8 rows
@@ -1226,15 +1231,35 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            +1 −1 · 1 failed" (duration from turn_duration, else prompt → final reply; counts and +/− as chatGroup)
 #                            in front of the turn's work, the final reply under it; a click opens it in place with the reader's place
 #                            kept, the hand choice holds across polls, a density switch resets it, Verbose draws no rows; a turn
-#                            with an API error, a plan (ExitPlanMode), a compaction or a system error, and the running turn, never
-#                            fold; TodoWrite is a "Todos · k of n done" checklist card (☐ / ◐ activeForm / ☑) and, while any item is
-#                            unfinished, a one-line .chat-todos strip above the composer (click → the list), gone once all are done;
-#                            ExitPlanMode is an open "Plan · approved" card whose plan is mdRender'd markdown (code block + Copy);
+#                            with an API error, a plan (ExitPlanMode), an answered question (AskUserQuestion), a compaction or a
+#                            system error, an abort (a reply "Aborted" / stopReason "aborted" or "error" — Pi, codex) or claude's
+#                            "[Request interrupted by user]" line (never a prompt in chatTurnStarts), and the running turn, never
+#                            fold; a mid-turn notice stays inside its turn (chatTurns and chatFold read it alike); under Standard a
+#                            text block that matters (over CHAT_PROSE_CHARS = 280, or a code block / table / list / heading —
+#                            CHAT_RULES.turnProse, Compact folds it) stays visible and splits the work: one row per stretch with a
+#                            tool call ("Worked for 50s · Ran 2 commands", then "Ran a command"), the short interim line folded; the
+#                            row carries the duration so the record's "turn · 50s" line is hidden (ci-turn-inrow); a queued prompt
+#                            that splits claude's turn gives the duration only to the part with the turn record; a turn that ends
+#                            while the reader is scrolled up inside it (the anchor is one of its items) or whose prompt arrives with
+#                            "Load earlier" (m.heldBefore) starts open — a hand choice (m.turnSeen); "↓ N new" counts only arrivals
+#                            on show (chatNodeShown: folded into a turn's or run's row = not counted; a turn arriving whole while
+#                            scrolled up counts its prompt and reply); a "New" divider whose first new item is folded sits above
+#                            the fold row; TodoWrite is a "Todos · k of n done" checklist card (☐ / ◐ activeForm / ☑) and, while any item is
+#                            unfinished, a one-line .chat-todos strip above the composer (click → the list), gone once all are done,
+#                            read from the latest TodoWrite after the last compaction, not shown while that list's card is on screen
+#                            with < 48 px drawn under it (content terms, so the strip's own height never flips it) nor once its turn
+#                            ended with the pane not working;
+#                            ExitPlanMode is an open "Plan · approved" card whose plan is mdRender'd markdown (code block + Copy, never
+#                            ▷ Run — a plan's "! npm test" is to read);
 #                            AskUserQuestion an open question card with the picked option marked; both end a tool run; a "New"
 #                            divider above the first item that arrived while the page was hidden, scroll unchanged, cleared once
 #                            the reader reaches the bottom; a sticky one-line header names the prompt above the view, a click puts
 #                            it 8px under the top, Alt+↑ / Alt+↓ (focus in the chat or an empty composer) jump between prompts;
-#                            the rail runs on after a message that starts with Thinking)
+#                            the rail runs on after a message that starts with Thinking; promptKey ignores the IME (isComposing /
+#                            keyCode 229) and only Alt+↑/↓ are its keys; the sticky header is opaque and .chat-scroll has
+#                            scroll-padding-top; at 1280×600 the todo strip, two outbox rows, a permission card and the composer
+#                            are all in the window with ≥ 60 px of conversation (blocked state, dialog and outbox stubbed on the
+#                            sessions poll, m42-600.png))
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

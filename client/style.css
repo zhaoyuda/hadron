@@ -2955,7 +2955,9 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-dens + .chat-dens { border-left: 1px solid var(--border); }
 .chat-dens:hover { color: var(--text); }
 .chat-dens.on { background: var(--bg3); color: var(--text); }
-.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 0 24px; overscroll-behavior: contain; }
+.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 0 24px; overscroll-behavior: contain; scroll-padding-top: 36px; /* clear of the sticky prompt */ }
+/* A short window: the strip, outbox and dialog card shrink (each scrolls) before the conversation drops under 60 px. */
+.chat-scroll { min-height: 60px; }
 .chat-list { max-width: 860px; margin: 0 auto; padding: 0 20px; }
 .chat-earlier { max-width: 860px; margin: 0 auto 10px; padding: 6px 20px; text-align: center; color: var(--blue); cursor: pointer; font-size: 12px; }
 .chat-earlier:hover { text-decoration: underline; }
@@ -3045,6 +3047,9 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .ci-out pre { margin: 4px 0 0; padding: 6px 8px; background: var(--bg2); border-radius: 4px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; }
 .ci-boundary-line, .ci-turn-txt { text-align: center; color: var(--text3); font-size: 11px; }
 .ci-turn { margin: -8px 0 10px; }
+/* The turn's fold row says how long it took: the record's own line goes. */
+.ci-turn-inrow .ci-turn-txt { display: none; }
+.ci-turn-inrow:not(:has(> :not(.ci-turn-txt))) { display: none; }
 .ci-files { margin: 8px 0 4px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg2); font-size: 12px; }
 .ci-files-hd { display: flex; gap: 6px; align-items: baseline; color: var(--text2); margin-bottom: 4px; }
 .ci-files-changes { margin-left: auto; color: var(--blue); cursor: pointer; }
@@ -3079,7 +3084,7 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-notice[hidden], .chat-outbox[hidden] { display: none; }
 .chat-notice-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .chat-notice-btn { cursor: pointer; color: var(--blue); text-decoration: underline; white-space: nowrap; }
-.chat-outbox { flex-shrink: 0; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 30%; overflow-y: auto; }
+.chat-outbox { flex-shrink: 3; min-height: 34px; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 30%; overflow-y: auto; }
 .ob-row { display: flex; align-items: baseline; gap: 10px; padding: 5px 10px; margin: 0 0 4px; border: 1px dashed var(--border); border-radius: 10px; color: var(--text2); font-size: 13px; background: var(--bg2); }
 .ob-text { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; max-height: 4.5em; overflow: hidden; }
 .ob-meta { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; font-size: 11px; color: var(--text3); flex-shrink: 0; }
@@ -3133,7 +3138,7 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-menu-note { padding: 6px 10px 2px; color: var(--text3); font-size: 11px; border-top: 1px solid var(--border); margin-top: 4px; }
 .chat-draft-off { color: var(--yellow); }
 /* the dialog card (G4): claude's permission / plan / question dialog, parsed from the pane */
-.chat-dialog { flex-shrink: 0; display: flex; flex-direction: column; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 45%; overflow: hidden; }
+.chat-dialog { flex-shrink: 1; min-height: 120px; display: flex; flex-direction: column; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 45%; overflow: hidden; }
 .cd-hdr, .cd-foot, .cd-textrow { flex-shrink: 0; }
 .cd-body { flex-shrink: 4; }           /* a short window scrolls the body first, the options last — the buttons are the point */
 .chat-dialog[hidden] { display: none; }
@@ -3222,7 +3227,7 @@ details.ci-amsg[open] .ci-amsg-body { margin-top: 6px; }
 .chat-new::before, .chat-new::after { content: ""; flex: 1; height: 1px; background: var(--red); opacity: 0.6; }
 .chat-new::before { flex: 0 0 24px; }
 /* Sticky prompt: the current exchange's prompt over the top of the scroll area. */
-.chat-sticky { position: absolute; left: 0; right: 0; z-index: 3; max-width: 860px; margin: 0 auto; box-sizing: border-box; padding: 0 20px; cursor: pointer; }
+.chat-sticky { position: absolute; left: 0; right: 0; z-index: 3; max-width: 860px; margin: 0 auto; box-sizing: border-box; padding: 0 20px; cursor: pointer; background: var(--bg); }
 .chat-sticky-txt { display: block; padding: 5px 12px; background: var(--bg3); border: 1px solid var(--border); border-top: none; border-radius: 0 0 8px 8px; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35); font-size: 12.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-sticky:hover .chat-sticky-txt { border-color: var(--text3); }
 /* Structured cards. */
@@ -3246,7 +3251,7 @@ details.ci-amsg[open] .ci-amsg-body { margin-top: 6px; }
 .ci-q-desc::before { content: "— "; }
 .ci-q-ans { margin-top: 4px; font-size: 13px; color: var(--text); }
 /* Todos strip above the composer while a list is unfinished. */
-.chat-todos { flex-shrink: 0; margin: 4px auto 0; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; }
+.chat-todos { flex-shrink: 3; min-height: 28px; overflow-y: auto; margin: 4px auto 0; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; }
 .chat-todos-hd { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg2); font-size: 12px; color: var(--text2); cursor: pointer; user-select: none; white-space: nowrap; overflow: hidden; }
 .chat-todos.open .chat-todos-hd { border-radius: 6px 6px 0 0; }
 .chat-todos.open .ci-tool-caret { transform: rotate(90deg); }
