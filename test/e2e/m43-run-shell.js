@@ -122,7 +122,25 @@ try {
   await mconf.locator(".ci-cc-run").click();
   r.ok(await until(async () => { const t = await shellText(); return t.includes("M43_FIRST_2") && t.includes("M43_SECOND_3"); }) && (await page.evaluate(() => activeTab)) === "shell:1", "a two-line block runs whole in the same tab (both outputs, still Shell 1)");
   r.ok(posts.filter((p) => /shell-run/.test(p.url)).length === 3 && posts.every((p) => !/\/message/.test(p.url)), `three POSTs to /shell-run (run, dryRun, run), none to /message (${posts.map((p) => p.url.split("/").pop()).join(",")})`);
+  const bound = JSON.parse(posts.filter((p) => /shell-run/.test(p.url)).at(-1).body);
+  r.ok(bound.shell === "sh1" && bound.cwd === WS && !bound.dryRun, `the run sends the tab and cwd the confirm row showed (${JSON.stringify({ shell: bound.shell, cwd: bound.cwd })})`);
   r.ok(!(await chat.locator(".ci-code-err:not(.ci-code-ok)").count()), "no inline error");
+
+  // the run tab moved out of the agent's folder: one line asks first, naming it
+  await wait(400);
+  execFileSync("tmux", ["send-keys", "-t", `hadron-${env.wsName}-alpha-sh1`, "cd /tmp", "Enter"], { stdio: "ignore" });
+  await wait(600);
+  await page.evaluate(() => switchTab("chat"));
+  await until(async () => (await blocks.count()) === 4);
+  await blocks.nth(0).locator(".ci-code-run").click();
+  const oconf = blocks.nth(0).locator(".ci-code-confirm");
+  r.ok(await until(async () => (await oconf.count()) === 1), "one line into a run tab outside the agent's folder opens a confirm row");
+  const ocwd = await oconf.locator(".ci-cc-cwd").textContent().catch(() => "");
+  r.ok(ocwd === "/tmp" && capture(`hadron-${env.wsName}-alpha-sh1`).split("M43_43_OUT").length - 1 === 1, `…naming that cwd, nothing typed yet (${ocwd})`);
+  await oconf.locator(".ci-cc-run").click();
+  r.ok(await until(() => capture(`hadron-${env.wsName}-alpha-sh1`).split("M43_43_OUT").length - 1 === 2), "confirmed → it runs there");
+  const onote = await blocks.nth(0).locator(".ci-code-err.ci-code-ok").textContent().catch(() => "");
+  r.ok(onote === "Ran in sh1 · /tmp", `the note names /tmp (${onote})`);
 
   // ── ▾ Run in claude's session ──
   await page.evaluate(() => switchTab("chat"));

@@ -383,19 +383,30 @@ function createShellTab() {
 // one makes the server use another run tab or open one, at most 3 per agent).
 // The tab Run last used is sent as a hint; the server answers the tab it
 // typed into, and that tab is shown. `dryRun` asks which tab and cwd it would
-// use and types nothing. Resolves { shell, cwd, created } or { error, multiline? }.
-async function runInShellTab(sid, text, { dryRun = false, shell: want } = {}) {
+// use and types nothing. A confirmed run sends what the confirm row showed —
+// { shell, cwd } or { expectNew: true, cwd } — and the server types only
+// there. Resolves { shell, cwd, created } or { error, multiline?, changed?,
+// confirm?, unsent?, shell?, cwd? } (confirm: the tab is outside the agent's
+// folder; changed: the confirmed tab or cwd is not what it was).
+async function runInShellTab(sid, text, { dryRun = false, shell: want, cwd, expectNew } = {}) {
   if (!openTabsPerSession[sid]) openTabsPerSession[sid] = new Set();
   const open = openTabsPerSession[sid];
   const memKey = `hadron-run-tab-${sid}`;
-  let hint = want;
-  if (!hint) { try { const m = localStorage.getItem(memKey); if (/^sh[1-9]\d{0,2}$/.test(m || "")) hint = m; } catch {} }
+  const bound = typeof cwd === "string";
+  let hint = expectNew ? undefined : want;
+  if (!hint && !bound) { try { const m = localStorage.getItem(memKey); if (/^sh[1-9]\d{0,2}$/.test(m || "")) hint = m; } catch {} }
   let r, j = {};
   try {
-    r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/shell-run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, ...(hint ? { shell: hint } : {}), ...(dryRun ? { dryRun: true } : {}) }) });
+    r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/shell-run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, ...(hint ? { shell: hint } : {}), ...(dryRun ? { dryRun: true } : {}), ...(bound ? { cwd } : {}), ...(bound && expectNew ? { expectNew: true } : {}) }) });
     j = await r.json().catch(() => ({}));
   } catch { return { error: "the server did not answer — nothing was typed" }; }
-  if (!r.ok) return { error: j.error || `HTTP ${r.status}`, ...(j.multiline ? { multiline: true } : {}) };
+  if (!r.ok) {
+    const out = { error: j.error || `HTTP ${r.status}` };
+    for (const k of ["multiline", "changed", "confirm", "unsent"]) if (j[k] === true) out[k] = true;
+    if (typeof j.shell === "string") out.shell = j.shell;
+    if (typeof j.cwd === "string") out.cwd = j.cwd;
+    return out;
+  }
   if (dryRun) return { shell: j.shell, cwd: j.cwd, created: j.created };
   const m = /^sh(\d+)$/.exec(j.shell || "");
   if (!m) return { error: "the server named no tab" };

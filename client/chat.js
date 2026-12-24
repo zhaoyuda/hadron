@@ -1121,9 +1121,25 @@ function chatWireRun(wrap, hd, plan) {
     n.textContent = text;
   };
   // One line runs at once and the note under the block names the tab and the
-  // cwd it ran in. Several lines first ask the server (dryRun) which tab and
-  // cwd they would go to and show them, with the whole text, in a confirm row.
-  const runNow = async (shell) => {
+  // cwd it ran in — unless the tab is outside the agent's folder: then the
+  // server asks to confirm (409 confirm) and the row names that cwd. Several
+  // lines first ask the server (dryRun) which tab and cwd they would go to and
+  // show them, with the whole text, in a confirm row; the run then sends what
+  // the row showed and the server types only there. Changed since (409
+  // changed) → the row comes back with the new facts.
+  const confirmAt = (d) => chatConfirmRow(wrap, {
+    label: `Run in ${d.shell}${d.created ? " (a new tab)" : ""} in`, cwd: d.cwd || "the agent's folder", text: plan.shell,
+    go: (row) => { row.remove(); runNow(d.created ? { expectNew: true, cwd: d.cwd } : { shell: d.shell, cwd: d.cwd }); },
+  });
+  const askAgain = async () => {
+    const comp = compOf();
+    if (!comp) return;
+    let d;
+    try { d = await runInShellTab(comp.sessionId, plan.shell, { dryRun: true }); } catch { d = { error: "the server did not answer" }; }
+    if (d.error) { note(`Not run — ${d.error}`); return; }
+    confirmAt(d);
+  };
+  const runNow = async (opts = {}) => {
     const comp = compOf();
     if (!comp || runBtn.dataset.busy || typeof runInShellTab !== "function") return;
     note(null);
@@ -1131,10 +1147,12 @@ function chatWireRun(wrap, hd, plan) {
     runBtn.classList.add("ci-code-running");
     runBtn.textContent = "◌ Run";
     let r;
-    try { r = await runInShellTab(comp.sessionId, plan.shell, shell ? { shell } : {}); } catch { r = { error: "could not open the shell tab" }; }
+    try { r = await runInShellTab(comp.sessionId, plan.shell, opts); } catch { r = { error: "could not open the shell tab" }; }
     delete runBtn.dataset.busy;
     runBtn.classList.remove("ci-code-running");
     runBtn.textContent = "▷ Run";
+    if (r && r.confirm && r.shell && r.cwd) { confirmAt({ shell: r.shell, cwd: r.cwd, created: false }); return; }
+    if (r && r.changed) { note(`Not run — ${r.error}`); askAgain(); return; }
     if (r && r.error) note(`Not run — ${r.error}`);
     else if (r) {
       note(`Ran in ${r.shell} · ${r.cwd || "the agent's folder"}`, true);
@@ -1146,13 +1164,7 @@ function chatWireRun(wrap, hd, plan) {
     const comp = compOf();
     if (!comp || runBtn.dataset.busy || typeof runInShellTab !== "function") return;
     note(null);
-    let d;
-    try { d = await runInShellTab(comp.sessionId, plan.shell, { dryRun: true }); } catch { d = { error: "the server did not answer" }; }
-    if (d.error) { note(`Not run — ${d.error}`); return; }
-    chatConfirmRow(wrap, {
-      label: `Run in ${d.shell}${d.created ? " (a new tab)" : ""} in`, cwd: d.cwd || "the agent's folder", text: plan.shell,
-      go: (row) => { row.remove(); runNow(d.created ? undefined : d.shell); },
-    });
+    askAgain();
   });
   if (!more) return;
   more.addEventListener("click", (e) => {

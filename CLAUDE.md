@@ -596,27 +596,55 @@ npm test
 #                            dialog text deliberately goes in with send-keys -l, NOT the buffer-paste path of
 #                            /message: a paste into claude's dialog field is not proven and the field is one line;
 #                            -l is reliable only for short text, hence the cap); no token → 401)
-#   + test-shell-run.js     (▷ Run on a chat code block — POST /api/sessions/:id/shell-run {text, shell?, dryRun?} (token) at the
-#                            REAL tmux boundary (private socket): server/shell-run.js RUN_CHAR is client/chat.js CHAT_RUN_CHAR
-#                            character for character (the suite reads both); every line printable ASCII / CJK with single spaces,
-#                            no combining mark ((?!\p{M})), no conjoining jamo (U+1160-11FF, U+D7B0-D7FF), no `!` (history
-#                            expansion), no line starting "$ ", ≤ 20 lines, ≤ 2000 chars, else 400; shell is a hint (sh<N>, else
-#                            400); 404 unknown or archived agent (no tmux session made), 401 without token. Typed only into a RUN
-#                            TAB — an sh<N> tab this server process opened for Run (runtime-only, per agent: after a restart a new
-#                            one is opened, an operator's or another device's tab is never typed into), at most 3 per agent (all
-#                            busy → 409 {busy}); a tab name that is another agent's id (live or archived) is skipped. Ready = the
-#                            pane's foreground is a shell AND owns the terminal (ps tpgid == pane pid, async with an injectable
-#                            exec — a `bash -c 'read'` or the `read` builtin at a "$ " prompt is busy), not alternate screen / copy
-#                            mode, the cursor row is a prompt with nothing after the cursor (an operator's unsent text is never
-#                            joined), two looks 150 ms apart agree; ready tab → withPaneLock: paste (bracketed buffer path) +
-#                            Enter, the async guard re-reads the tab, then the lock is held ≤ 1 s until the command took the
-#                            terminal or the prompt came back (two concurrent Runs never share a tab; a duplicate new-session is
-#                            "exists", the next name is picked). Multi-line only into a tab whose shell turned bracketed paste on
-#                            (pipe-pane watches \e[?2004h/l — tmux 3.4 has no format for it): dash → one line runs, several are
-#                            409 {multiline} "multi-line needs a shell with bracketed paste (bash 5.1+, zsh, fish)"; three lines
-#                            arrive as ONE bracketed paste then one Enter (a fixture run as "bash" logs the raw bytes); dryRun
-#                            answers {shell, cwd, created} with nothing typed; the reply names the tab's live cwd; the log names
-#                            agent + tab, never the text or the token)
+#   + test-shell-run.js     (▷ Run on a chat code block — POST /api/sessions/:id/shell-run {text, shell?, dryRun?, cwd?, expectNew?}
+#                            (token) at the REAL tmux boundary (private socket): server/shell-run.js RUN_CHAR is client/chat.js
+#                            CHAT_RUN_CHAR character for character (the suite reads both); every line printable ASCII / CJK with
+#                            single spaces, no combining mark ((?!\p{M})), no conjoining jamo (U+1160-11FF, U+D7B0-D7FF), no `!`
+#                            (history expansion), no line starting "$ ", ≤ 20 lines, ≤ 2000 chars, else 400; shell is a hint
+#                            (sh<N>, else 400); 404 unknown or archived agent (no tmux session made), 401 without token. Typed only
+#                            into a RUN TAB — an sh<N> tab this server process opened for Run (runtime-only, per agent: after a
+#                            restart a new one is opened, an operator's or another device's tab is never typed into), at most 3 per
+#                            agent (all busy → 409 {busy}); a tab name that is another agent's id (live or archived) is skipped.
+#                            Identity: the tab's #{session_id} + #{pane_id} + shell pid are recorded at creation and read back with
+#                            #{pane_pipe} in the same display-message on every look — a run tab closed with × (DELETE /shells/:name
+#                            drops it), killed, or recreated under the same name (the operator's "+" takes the lowest free n; a
+#                            shell-tab reconnect recreates the session) is forgotten with its state file and never typed into; an
+#                            agent archived drops its run tabs. Watcher: `pipe-pane -O` runs a perl filter that keeps ONLY the
+#                            current state in a 2-byte 0600 file (seek 0 / truncate, written on change — 300 000 toggles leave 2
+#                            bytes): bracketed paste h/l from \e[?2004h/l (tmux 3.4 has no format for it) and the prompt marker
+#                            A/C; pane_pipe != 1 (no perl, watcher died) → the tab is passed over, warnOnce
+#                            "shell-run-watch:<id>", session.runWatchFails (runtime-only) → yellow `hadron doctor` row, and a
+#                            new tab whose watcher cannot start is killed with 409 {watch} "the run tab's watcher is not running"
+#                            (HADRON_TEST_RUN_WATCH_FAIL). Shell integration: when the server's default-shell is bash and
+#                            default-command is empty, the run tab's shell is respawned `bash --rcfile <0600 rc in the run dir>
+#                            -i`; the rc deletes itself, sources ~/.bashrc, and appends to PROMPT_COMMAND (array-aware) a function
+#                            printing OSC 133;A;<nonce> and to PS0 OSC 133;C;<nonce> (32 hex digits from the server, passed to the
+#                            watcher through a nonce file it unlinks on start; neither variable exported); the watcher records A
+#                            only for the right nonce, any other 133 marker is C. Ready = the pane's foreground is a shell AND owns
+#                            the terminal (ps tpgid == pane pid; otherwise "a command is running in it", or "the tab's shell is not
+#                            in the foreground of its terminal" when pane_pid is no shell), not alternate screen / copy mode, the
+#                            cursor row is a prompt with nothing after the cursor (an operator's unsent text is never joined), and
+#                            for an integrated tab the last marker is the prompt (a `read -e -p '$ '`, `printf '\e[?2004h'; read`
+#                            or a nested `bash -c "read -e"` in the tab → 409, nothing typed); a tab without integration (dash,
+#                            another default shell) needs its shell to have no child process and takes single lines only; two
+#                            looks 150 ms apart agree; ready tab → withPaneLock: paste (bracketed buffer path), the guard re-reads
+#                            the tab (paste mode and the multi-line rule too), beforeEnter checks the same pane is still at its
+#                            prompt (else 409 {pasted, unsent} "the text is in shN unsent"), Enter, then the lock is held ≤ 1 s
+#                            until the command took the terminal or the prompt came back (two concurrent Runs never share a tab; a
+#                            duplicate new-session is "exists", the next name is picked). Multi-line only into an integrated tab
+#                            with bracketed paste on, else 409 {multiline}; three lines arrive as ONE bracketed paste then one
+#                            Enter (a fixture run as "bash" logs the raw bytes). Binding: dryRun answers {shell, cwd, created} with
+#                            nothing typed; a multi-line run must send what the confirm row showed — {shell, cwd} or {expectNew:
+#                            true, cwd} (400 otherwise) — and is typed only into that tab (or a new one in the agent's cwd) when its
+#                            live cwd (realpath) equals the confirmed one, else 409 {changed} "changed since you confirmed —
+#                            confirm again"; a one-line run into a tab outside the agent's cwd is 409 {confirm, shell, cwd} unless
+#                            bound. At boot, run dirs /tmp/hadron-run-<pid>-XXXXXX of dead pids (strict name, our uid, kill(pid, 0)
+#                            = ESRCH only) are removed. The reply names the tab's live cwd; the log names agent + tab, never the
+#                            text, the nonce or the token. Residuals: the nonce is readable by the tab shell's own builtins
+#                            (`declare -f`, `echo "$PS0"`), so a command an earlier Run typed could forge a prompt marker; dash's
+#                            `printf '$ '; read x` is undetectable (single-line + no-child gate only); the run tab's bash is
+#                            non-login (~/.profile not read); zsh and fish are not installed here — no integration, untested;
+#                            the tpgid / child checks use Linux ps and are untested on macOS)
 #   + test-cursor-state.js  (cursor backend — server/cursor-state.js over real cursor-agent 2026.11.x captures
 #                            and Grok Build 2.0.13 ones (fixtures/cursor/grok-*, cursor-agent's successor: one backend, two
 #                            dialects — cursorDialect = "grok" when the launcher's realpath basename is agent-host|grok,
@@ -1235,7 +1263,9 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            tab with the output on its screen, nothing typed into the agent's pane, and the note under the block
 #                            says "Ran in sh1 · <cwd>"; a two-line block first asks with dryRun and shows a confirm row (the shared
 #                            chatConfirmRow) with the whole text, the tab and its cwd — nothing typed until Run, then both lines in
-#                            the same tab; a console block mixing "$ " prompts with output offers no Run and no ▾ (all lines "$ " →
+#                            the same tab, the run POST carrying the confirmed {shell, cwd} (a 409 changed asks again with the new
+#                            facts); after `cd /tmp` in the run tab one line opens a confirm row naming /tmp and runs there once
+#                            confirmed; a console block mixing "$ " prompts with output offers no Run and no ▾ (all lines "$ " →
 #                            prompts dropped; a `!` in the text → no ▷ Run, only the ▾); ▾ "Run in claude's session (!)" —
 #                            claude agents, single-line blocks only — opens the confirm row with the exact `!cmd` and the agent's
 #                            cwd: Cancel / Esc send nothing, Run / Enter sends the `!cmd` as the idle-only outbox entry; with a

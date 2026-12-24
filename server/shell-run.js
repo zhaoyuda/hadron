@@ -79,17 +79,46 @@ export function promptRowOk(row, x, learned) {
   return PROMPT_END_RE.test(before) || !!(learned && learned.has(b));
 }
 
-// The shell's bracketed-paste switch as it last set it (\e[?2004h / l), read
-// from the h/l log the tab's pipe-pane watcher (PASTE_WATCH_PERL) appends to.
-// tmux 3.4 exposes no format for this mode. "on" = a line editor that takes a
-// multi-line paste as one edit (bash 5.1+, zsh, fish); "off" = it was turned
-// off and not on again (a command is running); "unknown" = never seen (dash,
-// bash < 5.1: every pasted newline runs the line so far).
-export function pasteModeOf(log) {
-  const m = String(log || "").match(/([hl])[^hl]*$/);
-  return !m ? "unknown" : m[1] === "h" ? "on" : "off";
+// The tab's watcher state (PASTE_WATCH_PERL keeps it as two characters):
+//   paste — the shell's bracketed-paste switch as it last set it (\e[?2004h /
+//     l; tmux 3.4 has no format for this mode). "on" = a line editor that takes
+//     a multi-line paste as one edit (bash 5.1+); "off" = switched off and not
+//     on again (a command is running); "unknown" = never seen (dash, bash < 5.1).
+//   mark — the last shell-integration marker of a run tab's bash (bashRunRc):
+//     "prompt" = OSC 133;A carrying the tab's nonce (PROMPT_COMMAND, the prompt
+//     is being drawn); "command" = any other 133 marker (PS0: a command
+//     started; a marker without the nonce counts here too); "none" = never seen.
+export function watchStateOf(state) {
+  const [p, m] = String(state || "");
+  return {
+    paste: p === "h" ? "on" : p === "l" ? "off" : "unknown",
+    mark: m === "A" ? "prompt" : m === "C" ? "command" : "none",
+  };
 }
-// pipe-pane -O filter: appends h / l per \e[?2004h / \e[?2004l in the pane's
-// output to the file named by its argument. The carry is 7 bytes, one short
-// of the 8-byte sequence, so a sequence split across reads is seen once.
-export const PASTE_WATCH_PERL = String.raw`open(F,">>",$ARGV[0]) or exit 1; select F; $|=1; my $b=""; while (sysread(STDIN, my $c, 4096)) { $b .= $c; while ($b =~ /\e\[\?2004([hl])/g) { print F $1 } $b = substr($b, -7) }`;
+// pipe-pane -O filter: `perl -e … <statefile> <noncefile>`. Reads the nonce
+// file and deletes it, then rewrites the 2-byte state file (seek 0) whenever
+// the state changes: paste h/l/-, marker A/C/-. Only the current state is
+// kept, so the file never grows. 80 bytes are carried between reads so a
+// sequence split across two reads is seen; matching the carry again is
+// harmless, the last sequence wins.
+export const PASTE_WATCH_PERL = String.raw`my ($sf, $nf) = @ARGV; my $n = ""; if (defined $nf && open(my $N, "<", $nf)) { local $/; $n = <$N> // ""; close $N; unlink $nf } $n =~ s/\s+//g; open(F, "+<", $sf) or exit 1; select F; $| = 1; my ($p, $m, $cur, $b) = ("-", "-", "", ""); sub put { my $s = "$p$m"; return if $s eq $cur; seek(F, 0, 0); print F $s; truncate(F, 2); $cur = $s } put(); while (sysread(STDIN, my $c, 4096)) { $b .= $c; while ($b =~ /\e\[\?2004([hl])|\e\]133;([A-Z])(?:;([^\a\e]*))?(?:\a|\e\\)/g) { if (defined $1) { $p = $1 } else { $m = ($2 eq "A" && length($n) && defined $3 && $3 eq $n) ? "A" : "C" } } put(); $b = substr($b, -80) }`;
+
+// The --rcfile of a run tab's bash: delete itself, source ~/.bashrc as an
+// interactive bash would, then mark the prompt (PROMPT_COMMAND → OSC 133;A;
+// <nonce>) and the start of every command (PS0 → OSC 133;C;<nonce>). Both
+// are unexported, so a child bash draws neither. The nonce stays readable to
+// the tab's own shell (`declare -f`, `echo "$PS0"`) — never on its command
+// line or in its environment.
+export function bashRunRc(nonce, rcPath) {
+  if (!/^[0-9a-f]{32}$/.test(nonce)) throw new Error("bad nonce");
+  const q = `'${String(rcPath).replace(/'/g, "'\\''")}'`;
+  return [
+    `command rm -f -- ${q}`,
+    `[ -f ~/.bashrc ] && . ~/.bashrc`,
+    `__hadron_prompt() { local s=$?; printf '\\033]133;A;${nonce}\\007'; [[ $PS0 == *'133;C;${nonce}'* ]] || PS0+='\\e]133;C;${nonce}\\a'; return $s; }`,
+    `PS0+='\\e]133;C;${nonce}\\a'`,
+    `if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMPT_COMMAND+=(__hadron_prompt); else PROMPT_COMMAND="\${PROMPT_COMMAND:+$PROMPT_COMMAND$'\\n'}__hadron_prompt"; fi`,
+    `export -n PS0 PROMPT_COMMAND`,
+    "",
+  ].join("\n");
+}
