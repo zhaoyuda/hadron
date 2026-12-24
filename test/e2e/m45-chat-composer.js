@@ -16,8 +16,12 @@
  *     kept in the composer
  *   - draft convergence: a PATCH held on the wire (route delayed) while the
  *     composer is cleared or the text is sent → the record ends cleared, no
- *     "Draft changed on another device"; a 409 carrying this device's own draft
- *     is adopted and resent
+ *     "Draft changed on another device"; a 409 carrying this device's id is
+ *     adopted and resent only when the text is what THIS tab last sent —
+ *     another tab's text is "Draft changed in another tab" with Use this tab /
+ *     Use other tab; two pages of one context: a tab says "Draft synced" only
+ *     for the record's text, the other offers the choice, nothing lost; a draft
+ *     over 256 KB is "Draft too long to sync", no PATCH, no retry
  *   - Quote: a selection in a reply or a prompt bubble shows "Quote"; a click
  *     (or Enter on the focused button) puts "> " lines + a blank line in the
  *     composer, nothing sent; `<img onerror>` in the selection is inert text; a
@@ -28,7 +32,8 @@
  *     refuses text/plain today (415) → the text is inserted at the caret as the
  *     browser would have, saved as the draft, no error shown, and later large
  *     pastes in the page are left to the browser; another failure inserts it
- *     too with a line saying why; with an upload that answers (route stubbed) the
+ *     too with a line saying why — after a switch to another agent it lands in
+ *     that agent's draft; with an upload that answers (route stubbed) the
  *     path is inserted and "Pasted N lines as <path> · Undo" puts the text back
  *   - blocked with no dialog: "Context full" → "Run /compact" (an idle-only
  *     outbox entry, sent only on the click), "Login needed" → Open Primary,
@@ -40,7 +45,10 @@
  *     Esc cancel" shows then; a key with focus on the reply text, a file-panel
  *     button, a menu, a selection with Quote up, or typed into the empty composer
  *     is no answer; auto-repeat answers once; after an answer one line
- *     "Answered: <label>" stands in its place
+ *     "Answered: <label>" stands in its place; the focus never carries over to
+ *     the next showing (the same dialog again after a key answer, a 409 with
+ *     another dialog); a click on the card's text gives it no focus, and a
+ *     selection inside it turns the keys off
  *
  * Run: node test/e2e/m45-chat-composer.js
  */
@@ -107,7 +115,8 @@ const tmux = (args) => execFileSync("tmux", args, { encoding: "utf-8", stdio: ["
 
 try {
   browser = await chromium.launch();
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } }); // one context: a second tab shares its storage
+  const page = await ctx.newPage();
   const pageErrors = [];
   page.on("pageerror", (e) => pageErrors.push(e.message));
   // every outbox request the page makes (method + url + body)
@@ -247,16 +256,64 @@ try {
   r.ok(await until(async () => (await outbox()).some((e) => e.text === "草稿二" && e.state === "queued")), `…the message is queued (${JSON.stringify((await outbox()).map((e) => [e.text, e.state]))})`);
   for (const e of await outbox()) await api("DELETE", `/api/sessions/alpha/outbox/${encodeURIComponent(e.id)}`);
   r.ok(await until(async () => (await row.count()) === 0), "…cancelled");
-  // a 409 carrying this device's own draft (another tab of this browser wrote it) is adopted
+  // a 409 carrying this device's id with a text THIS tab never sent (another tab of this
+  // browser wrote it) is a conflict like another device's — never adopted over it
   const devId = await page.evaluate(() => localStorage.getItem("hadron-device-id") || "");
+  const noticeTxt = (p = page) => p.locator("#chat-container .chat-notice").textContent().then((t) => t || "", () => "");
   if (devId) {
     await api("PATCH", "/api/sessions/alpha/draft", { text: "另一个标签页", attachments: [], deviceId: devId, revision: 0, conversationId: null });
     await ta.type("我的", { delay: 20 });
-    r.ok(await until(async () => (await draft())?.text === "我的", 8000), `a 409 with this device's own draft: its revision adopted, the text resent (${JSON.stringify((await draft())?.text)})`);
-    r.ok(!(await conflictShown()), "…no conflict notice");
+    r.ok(await until(async () => /^Draft changed in another tab: “另一个标签页”/.test(await noticeTxt()), 8000), `a 409 with this device's id but another tab's text → "Draft changed in another tab" ("${await noticeTxt()}")`);
+    r.ok((await draft())?.text === "另一个标签页" && (await ta.inputValue()) === "我的", `…nothing replaced: the record keeps the other tab's text, the composer this one's (${JSON.stringify((await draft())?.text)})`);
+    r.ok(/Use this tab/.test(await noticeTxt()) && /Use other tab/.test(await noticeTxt()), "…offered Use this tab / Use other tab");
+    const useThis = chat.locator(".chat-notice .chat-notice-btn", { hasText: "Use this tab" });
+    if (await useThis.count()) await useThis.click();
+    r.ok(await until(async () => (await draft())?.text === "我的", 8000), `Use this tab → this tab's text on the record (${JSON.stringify((await draft())?.text)})`);
     await ta.fill("");
     r.ok(await until(async () => !(await draft()), 8000), "…cleared");
   } else r.fail("the page's device id was not found in localStorage");
+  // two tabs of one browser (one context: same device id, same localStorage)
+  {
+    const page2 = await ctx.newPage();
+    page2.on("pageerror", (e) => pageErrors.push(`page2: ${e.message}`));
+    await page2.goto(env.baseUrl, { waitUntil: "domcontentloaded" });
+    await page2.locator('.dk[data-sid="alpha"]').first().click();
+    await page2.locator("#af-chat-btn").click();
+    const ta3 = page2.locator("#chat-container .chat-input");
+    await ta3.waitFor({ state: "visible", timeout: 5000 });
+    await wait(1500); // its load() has run
+    await page.bringToFront();
+    await ta.fill("标签一");
+    r.ok(await until(async () => (await draft())?.text === "标签一" && (await chat.locator(".chat-draft-st").textContent()) === "Draft synced", 8000), "tab 1's draft synced");
+    await page2.bringToFront();
+    await ta3.fill("标签二");
+    await wait(5000);
+    const rec = (await draft())?.text;
+    const tabs = [];
+    for (const [p, t] of [[page, ta], [page2, ta3]]) tabs.push({ text: await t.inputValue(), st: await p.locator("#chat-container .chat-draft-st").textContent(), notice: await noticeTxt(p) });
+    r.ok(rec === "标签一" || rec === "标签二", `the record holds one tab's text (${JSON.stringify(rec)})`);
+    r.ok(tabs.every((t) => t.st !== "Draft synced" || t.text === rec), `no tab says "Draft synced" for text not on the record (${JSON.stringify(tabs)}, record ${JSON.stringify(rec)})`);
+    r.ok(tabs.every((t) => t.text === rec || (/Draft changed in another tab/.test(t.notice) && t.notice.includes(rec))), `the tab whose text is not on the record shows the other tab's text with Use this / Use other — nothing lost (${JSON.stringify(tabs.map((t) => [t.text, t.notice]))})`);
+    r.ok(tabs.some((t) => /Draft changed in another tab/.test(t.notice)), "…one of the two says so");
+    await page2.close();
+    await page.bringToFront();
+    if (/Use this tab/.test(await noticeTxt())) await chat.locator(".chat-notice .chat-notice-btn", { hasText: "Use this tab" }).click();
+    await ta.fill("");
+    r.ok(await until(async () => !(await draft()), 8000), `…cleared (${JSON.stringify((await draft())?.text)})`);
+  }
+  // a draft over the server's cap: said once, not sent until the text changes
+  {
+    let patches = 0;
+    const onReq = (q) => { if (q.method() === "PATCH" && /\/api\/sessions\/alpha\/draft$/.test(q.url())) patches++; };
+    page.on("request", onReq);
+    await ta.fill("y".repeat(256 * 1024 + 1));
+    const st = chat.locator(".chat-draft-st");
+    r.ok(await until(async () => (await st.textContent()) === "Draft too long to sync (kept on this device)", 5000), `a draft over the cap → "${await st.textContent()}"`);
+    await wait(6500);
+    r.ok(patches === 0, `…no PATCH sent, none retried (${patches})`);
+    page.off("request", onReq);
+    await ta.fill("");
+  }
   await api("PATCH", "/api/sessions/alpha", { state: "idle" });
 
   // ── 2. Quote ──
@@ -342,6 +399,19 @@ try {
   r.ok(await note.evaluate((e) => getComputedStyle(e).whiteSpace !== "nowrap" && getComputedStyle(e).textOverflow !== "ellipsis"), "…the line wraps, never ellipsized");
   await page.unroute("**/api/sessions/alpha/upload");
   await ta.fill("");
+  // the answer comes after a switch to another agent: the text is alpha's draft when back
+  await page.route("**/api/sessions/alpha/upload", async (rt) => { await wait(2500); rt.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "disk full" }) }).catch(() => {}); });
+  await ta.fill("尾 "); await ta.press("End");
+  await paste(big);
+  await page.locator('.dk[data-sid="beta"]').first().click();
+  await wait(3500);
+  await page.locator('.dk[data-sid="alpha"]').first().click();
+  await page.locator("#af-chat-btn").click();
+  await ta.waitFor({ state: "visible", timeout: 5000 });
+  r.ok(await until(async () => (await ta.inputValue()) === `尾 ${big}`, 5000), `an answer that came while another agent was shown: the text is alpha's draft on return (${(await ta.inputValue()).length} chars)`);
+  await page.unroute("**/api/sessions/alpha/upload");
+  await ta.fill("");
+  r.ok(await until(async () => !(await draft()), 8000), "…cleared");
   // an upload route that takes it
   let upType = null;
   await page.route("**/api/sessions/alpha/upload", (rt) => { upType = rt.request().headers()["content-type"]; rt.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ path: "/tmp/hadron-uploads/paste-1.txt" }) }); });
@@ -463,6 +533,56 @@ try {
   r.ok(await until(async () => card.isHidden(), 8000), "…until the pane leaves blocked");
   await api("POST", "/api/sessions/beta/send-keys", { keys: "D", enter: false });
   r.ok(await until(async () => (await card.isVisible()) && (await card.locator(".cd-opt").count()) === 4, 10000), "the dialog back → the card back");
+  // answered by key, the same dialog shown again at once (a retried tool): focus does not carry over
+  await api("POST", "/api/sessions/beta/send-keys", { keys: "A", enter: false });
+  r.ok(await until(() => keysB().includes("A"), 3000), "the fixture is armed to show the dialog again after the answer");
+  const b1 = keysB().length;
+  const firstAt = (await sessOf("beta"))?.dialog?.at;
+  await card.locator(".cd-hdr .cd-kind").click();
+  r.ok(await until(inCard, 1000), "focus in the card (header click)");
+  await page.keyboard.press("1");
+  r.ok(await until(() => keysB().slice(b1).includes("1"), 5000), `1 answers (${JSON.stringify(keysB().slice(b1))})`);
+  r.ok(await until(async () => { const s = await sessOf("beta"); return s?.state === "blocked" && s.dialog?.at && s.dialog.at !== firstAt && !s.dialog.answeredAt; }, 10000), "the dialog is shown again (a new showing)");
+  r.ok(await until(async () => (await card.isVisible()) && (await card.locator(".cd-opt").count()) === 4 && !(await card.evaluate((b) => b.classList.contains("cd-answered"))), 8000), "…the card draws it with its options");
+  r.ok(!(await inCard()), "…focus is NOT in the card after a key answer and a new showing");
+  r.ok(await hint.isHidden(), "…the key hint is hidden");
+  await page.keyboard.press("2");
+  await wait(1200);
+  r.ok(keysB().slice(b1).length === 1, `…a further 2 reaches nothing (${JSON.stringify(keysB().slice(b1))})`);
+  // a 409 that carries a DIFFERENT dialog: drawn without the focus
+  let answers = 0;
+  await page.route("**/api/sessions/beta/dialog/answer", (rt) => { answers++; rt.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "the dialog changed", state: "blocked", blockReason: "Needs input", dialog: { key: "0badc0de", at: new Date().toISOString(), kind: "permission", title: "Write file", question: "Do you want to create it?", sections: [{ code: false, text: "Write file" }], options: [{ n: 1, label: "Yes" }, { n: 2, label: "No" }], numbered: true, cancel: true, hints: [] } }) }); });
+  await card.locator(".cd-hdr .cd-kind").click();
+  r.ok(await until(inCard, 1000), "focus in the card again");
+  await page.keyboard.press("1");
+  r.ok(await until(async () => (await card.getAttribute("data-key")) === "0badc0de", 3000), "a 409 carrying another dialog redraws the card from it");
+  r.ok(!(await inCard()) && (await hint.isHidden()), "…without the focus (hint hidden)");
+  await page.keyboard.press("2");
+  await page.keyboard.press("Escape");
+  await wait(800);
+  r.ok(answers === 1 && keysB().slice(b1).length === 1, `…2 and Esc then answer nothing (${answers} POSTs, keys ${JSON.stringify(keysB().slice(b1))})`);
+  await page.unroute("**/api/sessions/beta/dialog/answer");
+  r.ok(await until(async () => (await card.getAttribute("data-key")) !== "0badc0de" && (await card.locator(".cd-opt").count()) === 4, 8000), "the next poll draws the real dialog again");
+  // a click on the card's text gives it no focus: Esc (clearing a selection) cancels nothing
+  const b3 = keysB().length;
+  const none3 = async (what) => { await wait(1200); r.ok(keysB().length === b3 && (await card.locator(".cd-opt").count()) === 4 && !(await card.locator(".cd-receipt").count()), `${what} — claude got nothing (${JSON.stringify(keysB().slice(b3))})`); };
+  await card.locator(".cd-code").first().click();
+  r.ok(!(await inCard()), "a click on the command text leaves focus out of the card");
+  await page.keyboard.press("Escape");
+  await none3("Esc after a click on the command text");
+  await card.locator(".cd-q").click();
+  await page.keyboard.press("1");
+  await none3("a digit after a click on the question");
+  // focus in the card AND a selection inside it: keys off
+  await card.locator(".cd-hdr .cd-kind").click();
+  r.ok(await until(inCard, 1000), "focus in the card (header)");
+  await card.locator(".cd-code").first().evaluate((n) => { const rg = document.createRange(); rg.selectNodeContents(n); const s = getSelection(); s.removeAllRanges(); s.addRange(rg); });
+  r.ok(await inCard(), "…a selection made inside it, focus still there");
+  await page.keyboard.press("Escape");
+  await none3("Esc with a selection inside the card");
+  await page.keyboard.press("2");
+  await none3("a digit with a selection inside the card");
+  await page.evaluate(() => getSelection().removeAllRanges());
   // Shift+Tab from the composer reaches the card
   const b2 = keysB().length;
   await ta2.focus();

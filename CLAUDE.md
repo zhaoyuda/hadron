@@ -1286,7 +1286,12 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            message taken back…" under the composer; draft convergence — one draft PATCH in flight at a time,
 #                            a clear or a send while one is held on the wire (route delayed 1.5 s) is sent after it with the
 #                            revision it returned: the record ends cleared, no "Draft changed on another device"; a 409 carrying
-#                            this device's own deviceId is adopted (its revision) and resent; Quote — a selection in a reply or a prompt bubble
+#                            this device's own deviceId is adopted (its revision) and resent only when the stored text is what THIS
+#                            tab last sent (sessionStorage lineage) — another tab's text is "Draft changed in another tab" with Use
+#                            this tab / Use other tab; two pages of one context typing in turn: a tab says "Draft synced" only for
+#                            the text on the record, the other shows that text with the choice (storage event → GET /draft), nothing
+#                            lost; a draft over 256 KB says "Draft too long to sync (kept on this device)" once, no PATCH, no retry;
+#                            a large paste whose upload answers after a switch to another agent lands in that agent's draft; Quote — a selection in a reply or a prompt bubble
 #                            (chatQuoteButton, a button on the .chat root outside the patched nodes, selectionchange) shows
 #                            "❝ Quote" above it; a click or Enter on the focused button inserts "> " lines + a blank line at the
 #                            caret, nothing sent, saved as the draft; `<img onerror>` in the selection stays inert text; a
@@ -1309,7 +1314,11 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            selection and Quote up, "2 files to check" typed into the empty composer (all text), a digit while
 #                            the IME composes, a lone auto-repeat or modified keydown; a click on the card's header focuses it
 #                            and shows the hint, "1" held down (three keydowns) → exactly one key and "Answered: Yes"; the
-#                            dialog back → Shift+Tab from the composer reaches the card → Esc → "ESC" once and "Answered: Cancel")
+#                            dialog back → answered by "1" while the fixture shows it again at once (a new showing): focus is out of
+#                            the card, the hint hidden, a further "2" reaches nothing; a 409 carrying a different dialog redraws
+#                            without the focus (2 and Esc → no POST); a click on the command text or the question gives the card no
+#                            focus (Esc / a digit → nothing), focus in it with a selection inside → Esc and digits do nothing;
+#                            Shift+Tab from the composer reaches the card → Esc → "ESC" once and "Answered: Cancel")
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`
