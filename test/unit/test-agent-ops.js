@@ -58,7 +58,8 @@ async function createAgent(name) {
 
 const agentFile = (id) => join(WS, ".hadron", "agents", `${id}.json`);
 const readAgentFile = (id) => JSON.parse(readFileSync(agentFile(id), "utf-8"));
-const liveList = async () => (await (await fetch(`${BASE}/api/sessions`)).json());
+const liveList = async () => (await (await fetch(`${BASE}/api/sessions`, { headers: { "x-hadron-token": TOKEN } })).json());
+const openList = async () => (await (await fetch(`${BASE}/api/sessions`)).json());
 const archivedList = async () => (await (await fetch(`${BASE}/api/sessions/archived`, { headers: { "x-hadron-token": TOKEN } })).json());
 
 function tmuxAlive(agentId) {
@@ -135,7 +136,7 @@ async function main() {
     const r = await req("PATCH", `/api/sessions/${A}`, { coreDismissed: ["/tmp/a.js", "/tmp/a.js", "~/b.md"] });
     ok(r.status === 200, "PATCH {coreDismissed:[…]} → 200");
     ok(JSON.stringify((await (await req("GET", "/api/sessions")).json()).find((s) => s.id === A)?.coreDismissed) === JSON.stringify(["/tmp/a.js", "~/b.md"]), "the token-bearing list carries it, de-duplicated (the single-session response is the reduced form, like files)");
-    ok(!("coreDismissed" in ((await liveList()).find((s) => s.id === A) || {})), "…the open GET does not (paths the transcript named)");
+    ok(!("coreDismissed" in ((await openList()).find((s) => s.id === A) || {})), "…the open GET does not (paths the transcript named)");
     ok(JSON.stringify(readAgentFile(A).coreDismissed) === JSON.stringify(["/tmp/a.js", "~/b.md"]), "coreDismissed persisted to disk");
     const r2 = await req("PATCH", `/api/sessions/${A}`, { coreDismissed: ["/tmp/c.py"] });
     ok(r2.status === 200 && JSON.stringify(readAgentFile(A).coreDismissed) === JSON.stringify(["/tmp/c.py"]), "a second PATCH replaces the list whole (the client sends the full list)");

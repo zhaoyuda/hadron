@@ -449,7 +449,7 @@ function renderPaneContent(pane, tabId, session) {
     const art = artFromTabId(session, tabId);
     if (!art) return;
     if (art.type === "url") {
-      pane.innerHTML = `<iframe class="artifact-iframe" src="${esc(art.value)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+      pane.innerHTML = `<iframe class="artifact-iframe" src="${esc(art.value)}" sandbox="${urlArtifactSandbox(art.value)}"></iframe>`;
     } else {
       if (isHTMLFile(art.value)) {
         renderHTMLArtifact(pane, art.value);
@@ -967,11 +967,22 @@ function showArtifactTabContextMenu(e, tab) {
   }, 0);
 }
 
+// The sandbox a url artifact's iframe gets. A page on another origin keeps its
+// own origin (allow-same-origin: logins, storage). A url on Hadron's own
+// origin runs in an opaque origin — with allow-same-origin it would run as
+// Hadron, token and all (the server refuses to pin one; an older record may
+// still hold one).
+function urlArtifactSandbox(value) {
+  let same = true;
+  try { same = new URL(value, location.href).origin === location.origin; } catch {}
+  return same ? "allow-scripts allow-forms allow-popups" : "allow-scripts allow-same-origin allow-forms allow-popups";
+}
+
 function renderArtifactView(container, artifact, onMeta) {
   typeof perfMark === "function" && perfMark("artifact render");
   if (artifact.type === "url") {
     if (container.dataset.artValue !== artifact.value) {
-      container.innerHTML = `<iframe class="artifact-iframe" src="${esc(artifact.value)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+      container.innerHTML = `<iframe class="artifact-iframe" src="${esc(artifact.value)}" sandbox="${urlArtifactSandbox(artifact.value)}"></iframe>`;
       container.dataset.artValue = artifact.value;
     }
     if (onMeta) onMeta(null, true);
@@ -1269,7 +1280,7 @@ async function startMarimoServer(container, filePath) {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error);
 
-    const iframeSrc = data.proxyBase || `http://localhost:${data.port}`;
+    const iframeSrc = data.proxyBase;
     container.innerHTML = `<div class="marimo-live"><div class="marimo-live-header"><span class="marimo-logo">marimo</span><span class="marimo-live-status">Running on port ${data.port}</span><button class="marimo-stop-btn">Stop</button></div><iframe class="marimo-iframe" src="${esc(iframeSrc)}/"></iframe></div>`;
 
     const iframe = container.querySelector('.marimo-iframe');

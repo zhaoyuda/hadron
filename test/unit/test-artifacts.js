@@ -162,6 +162,26 @@ async function main() {
     ok(r.status === 400, "non-http(s) protocol rejected (400)");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: "https://example.com/ok" }) });
     ok(r.status === 200, "valid https URL accepted");
+    // A url artifact pointed at this Hadron server is refused: the panel frames
+    // url artifacts with allow-same-origin, so it would run as Hadron.
+    for (const u of [`http://127.0.0.1:${PORT}/`, `http://localhost:${PORT}/api/file?path=x`, `http://LOCALHOST:${PORT}/x`, `http://127.0.0.2:${PORT}/`, `http://[::1]:${PORT}/`, `http://app.localhost:${PORT}/`]) {
+      r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: u }) });
+      const e = r.status === 400 ? (await r.json()).error : "";
+      ok(r.status === 400 && /points at this Hadron server/.test(e), `url artifact ${u} → 400 "${e}"`);
+    }
+    r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: "/relative/path" }) });
+    ok(r.status === 400 && /absolute http\(s\) URL/.test((await r.json()).error), "a relative url → 400 saying it must be an absolute http(s) URL");
+    r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: `http://127.0.0.1:${PORT + 1}/` }) });
+    ok(r.status === 200, "the same host on another port is accepted (another local service)");
+    r = await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "seed-own-url", launchCommand: "shell", artifacts: [{ type: "url", value: `http://localhost:${PORT}/` }] }) });
+    ok(r.status === 400, `a session created with an own-origin url artifact → 400 (${r.status})`);
+    r = await fetch(`${BASE}/api/sessions/arty`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ artifacts: [{ type: "url", value: `http://localhost:${PORT}/` }] }) });
+    ok(r.status === 400, `a PATCH adding an own-origin url artifact → 400 (${r.status})`);
+    // The client frames a same-origin url without allow-same-origin (a url
+    // stored before this check).
+    const artsJs = readFileSync(join(__dirname, "..", "..", "client", "artifacts.js"), "utf-8");
+    ok((artsJs.match(/sandbox="\$\{urlArtifactSandbox\(/g) || []).length === 2 && /function urlArtifactSandbox[\s\S]{0,400}origin === location\.origin[\s\S]{0,200}"allow-scripts allow-forms allow-popups"/.test(artsJs),
+      "client: both url iframes take their sandbox from urlArtifactSandbox, which drops allow-same-origin for a same-origin url");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "dir", value: "does-not-exist" }) });
     ok(r.status === 400, "dir artifact must exist (400)");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "dir", value: "plain.md" }) });
@@ -432,7 +452,7 @@ async function main() {
     let liveCwd = null;
     for (let i = 0; i < 50 && liveCwd !== join(wsReal, "sub"); i++) {
       await new Promise((r) => setTimeout(r, 200));
-      try { liveCwd = (await (await fetch(`${BASE}/api/sessions`)).json()).find((s) => s.id === "arty")?.cwd ?? null; } catch {}
+      try { liveCwd = (await (await fetch(`${BASE}/api/sessions`, { headers: { "x-hadron-token": TOKEN } })).json()).find((s) => s.id === "arty")?.cwd ?? null; } catch {}
     }
     ok(liveCwd === join(wsReal, "sub"), `detector rewrote agent cwd to the pane's canonical path (got ${liveCwd})`);
     let r = await fetch(`${BASE}/api/files/suggest?agentId=arty`, { headers: authHeaders() });

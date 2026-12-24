@@ -6,11 +6,11 @@ import { spawn } from "node-pty";
 import { fileURLToPath } from "url";
 import { dirname, join, basename, relative } from "path";
 import { execSync, execFileSync, spawn as cpSpawn } from "child_process";
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch as fsWatch, chmodSync, unlinkSync, mkdtempSync, mkdirSync, rmSync, renameSync, realpathSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch as fsWatch, chmodSync, unlinkSync, mkdtempSync, mkdirSync, rmSync, renameSync, realpathSync, symlinkSync } from "fs";
 import { connect as netConnect } from "net";
 import { networkInterfaces, hostname, tmpdir, homedir } from "os";
 import { URL } from "url";
-import { randomBytes, createHash } from "crypto";
+import { randomBytes, createHash, createHmac, timingSafeEqual } from "crypto";
 import { StateDetector, detectState, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend } from "./state-detector.js";
 import { probeClaudeCaps, RuntimeTracker, performResume, BOOT, isClaudeCmd, decideResume, verifyAdoption, UUID_RE, PINNED_CONFIDENCE, sessionFileExists, claudeProjectDir } from "./resume.js";
 import { randomUUID } from "crypto";
@@ -70,17 +70,47 @@ app.use((req, res, next) => {
   next();
 });
 
+// Framing: Hadron's own pages (the shell at /, its static files, /api answers)
+// may be framed only by Hadron itself — a page elsewhere cannot overlay the
+// dashboard (clickjacking). The notebook proxies pass the kernel's own headers
+// through; /api/file's agent markup carries its sandbox CSP plus the same
+// frame-ancestors (FILE_SANDBOX_CSP).
+const FRAME_CSP = "frame-ancestors 'self'";
+app.use((req, res, next) => {
+  if (!req.path.startsWith("/marimo-proxy/") && !req.path.startsWith("/jupyter-proxy/")) {
+    res.set("Content-Security-Policy", FRAME_CSP);
+    res.set("X-Frame-Options", "SAMEORIGIN");
+  }
+  next();
+});
+
 // Notebook proxies sit in front of tokenless marimo/jupyter servers (jupyter runs
 // with XSRF off). They forward ONLY to a port Hadron itself started a kernel on
-// (kernelPortAllowed — anything else on 127.0.0.1 is 404), require the token
-// (the session cookie the notebook iframe carries, or the header), check
-// host + origin like a mutating route, and strip Hadron's credentials before
-// forwarding (upstreamHeaders): the notebook never sees the token.
-function proxyTokenOk(req) {
-  // Any method takes the cookie here: the notebook's own page (inside the
-  // iframe, same origin) POSTs to its server with nothing else to send, and
-  // proxyGuard checks Origin first.
-  return !!AUTH_TOKEN && (headerToken(req) || cookieToken(req)) === AUTH_TOKEN;
+// (kernelPortAllowed — anything else on 127.0.0.1 is 404), check host + origin
+// like a mutating route, and strip Hadron's credentials before forwarding
+// (upstreamHeaders): the notebook never sees the token or the cookie.
+//
+// Who gets through (proxyAuth):
+// - the real token (header, Bearer, ?token=): any method;
+// - the session cookie on GET/HEAD: when Sec-Fetch-Site is absent,
+//   same-origin or none (fetchSiteOk);
+// - the session cookie on any other method: only with an Origin header naming
+//   this very host (scheme aside, Origin's host === the request's Host) and
+//   Sec-Fetch-Site absent or same-origin. The notebook's own page inside the
+//   iframe POSTs/PUTs to its server with nothing but the cookie (marimo's
+//   kernel calls, jupyter's contents/sessions API), and a browser always sends
+//   Origin on such a request; a page on another port or host never names ours.
+function sameHostOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin || !req.headers.host) return false;
+  try { return new URL(origin).host.toLowerCase() === String(req.headers.host).toLowerCase(); } catch { return false; }
+}
+function proxyAuth(req) {
+  if (realTokenOk(req)) return true;
+  if (!cookieMatches(req)) return false;
+  if (req.method === "GET" || req.method === "HEAD") return fetchSiteOk(req);
+  const site = req.headers["sec-fetch-site"];
+  return sameHostOrigin(req) && (site === undefined || site === "same-origin");
 }
 function kernelPortAllowed(port) {
   if (!Number.isInteger(port) || port <= 0 || port > 65535) return false;
@@ -112,7 +142,7 @@ function stripTokenQuery(url) {
 
 function proxyGuard(req, res, next) {
   if (!isAllowedOrigin(req.headers.origin)) return res.status(403).send("origin not allowed");
-  if (!proxyTokenOk(req)) return res.status(401).send("invalid or missing token");
+  if (!proxyAuth(req)) return res.status(401).send("invalid or missing token");
   const targetPort = Number(req.params.port);
   if (!kernelPortAllowed(targetPort)) return res.status(404).send("no notebook kernel on that port");
   next();
@@ -380,11 +410,36 @@ function isAllowedOrigin(origin) {
 
 // The session cookie's name carries the port: cookies do not separate ports,
 // and two Hadron instances on one host (3000 + 3001) must not overwrite each
-// other's token.
+// other's cookie.
+//
+// The cookie holds a credential DERIVED from the token, never the token:
+// HMAC-SHA256(key = token, "hadron-cookie-v1:" + a nonce drawn at server
+// start), hex. It rotates on every restart and is a read credential only —
+// it opens /api GETs/HEADs (cookieOk) and the notebook proxies (proxyAuth),
+// and it never validates as X-Hadron-Token, Bearer, ?token= or the terminal
+// WebSocket's token. Max-Age 7 days; every GET / sets it again, and a request
+// that authenticates with the real token gets a fresh one when its cookie is
+// missing or from an earlier start (requireAuth).
+const COOKIE_NONCE = randomBytes(16).toString("hex");
+const COOKIE_MAX_AGE_S = 7 * 24 * 3600;
+let cookieValueCache = null;
 function cookieName() { return `hadron_token_${PORT}`; }
+function cookieValue() {
+  if (!AUTH_TOKEN) return null;
+  if (!cookieValueCache || cookieValueCache.token !== AUTH_TOKEN) {
+    cookieValueCache = { token: AUTH_TOKEN, value: createHmac("sha256", AUTH_TOKEN).update(`hadron-cookie-v1:${COOKIE_NONCE}`).digest("hex") };
+  }
+  return cookieValueCache.value;
+}
 function sessionCookie(req) {
   const secure = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase() === "https";
-  return `${cookieName()}=${AUTH_TOKEN}; HttpOnly; SameSite=Strict; Path=/${secure ? "; Secure" : ""}`;
+  return `${cookieName()}=${cookieValue()}; Max-Age=${COOKIE_MAX_AGE_S}; HttpOnly; SameSite=Strict; Path=/${secure ? "; Secure" : ""}`;
+}
+// Constant-time equality for credentials: both sides hashed to 32 bytes first,
+// so neither the content nor the length leaks through timing.
+function secretEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  return timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
 }
 function cookieToken(req) {
   const raw = req.headers.cookie;
@@ -402,27 +457,51 @@ function headerToken(req) {
   const bearer = (req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)?.[1];
   return req.headers["x-hadron-token"] || bearer || req.query?.token || null;
 }
+// The real token, in one of the forms a script sends it. The cookie's value
+// is never accepted here.
+function realTokenOk(req) {
+  return !!AUTH_TOKEN && secretEqual(String(headerToken(req) || ""), AUTH_TOKEN);
+}
+// Fetch metadata: a browser names where a request came from. A cookie-carried
+// request is honoured only from Hadron's own pages (same-origin) or a direct
+// navigation (none); absent = an older browser or a non-browser client.
+function fetchSiteOk(req) {
+  const site = req.headers["sec-fetch-site"];
+  return site === undefined || site === "same-origin" || site === "none";
+}
+function cookieMatches(req) {
+  return !!AUTH_TOKEN && secretEqual(String(cookieToken(req) || ""), cookieValue());
+}
 // GET/HEAD also take the session cookie (an <img>, an iframe, a download link
 // cannot set a header). A mutating request needs the token itself: the cookie
 // rides every same-site request, and a page on another localhost port is the
 // same site.
-function requestToken(req) {
-  const t = headerToken(req);
-  if (t) return t;
-  return req.method === "GET" || req.method === "HEAD" ? cookieToken(req) : null;
+function cookieOk(req) {
+  return (req.method === "GET" || req.method === "HEAD") && fetchSiteOk(req) && cookieMatches(req);
 }
 // The /api GETs that answer without a token: liveness for probes and the
-// watchdog, and the session list in its open form (resolvedSession strips
-// everything but state and names; the CLI's `ls --all` walks instances with
-// no token). Everything else — file bytes, records, ids, config — needs it.
+// watchdog, and the session list in its open form (resolvedSession: an
+// allowlist of names, group, state and the context badge; the CLI's
+// `ls --all` reads other instances that way). Everything else — file bytes,
+// records, config — needs it.
 const OPEN_API_GETS = new Set(["/api/health", "/api/sessions"]);
 
 function requireAuth(req, res, next) {
   if (req.method === "OPTIONS") return next();
-  if ((req.method === "GET" || req.method === "HEAD") && OPEN_API_GETS.has(req.baseUrl + req.path)) return next();
+  if ((req.method === "GET" || req.method === "HEAD") && OPEN_API_GETS.has(req.baseUrl + req.path)) {
+    if (realTokenOk(req)) refreshCookie(req, res);
+    return next();
+  }
   if (!isAllowedOrigin(req.headers.origin)) return res.status(403).json({ error: "origin not allowed" });
-  if (!AUTH_TOKEN || requestToken(req) !== AUTH_TOKEN) return res.status(401).json({ error: "invalid or missing token" });
-  next();
+  if (realTokenOk(req)) { refreshCookie(req, res); return next(); }
+  if (cookieOk(req)) return next();
+  return res.status(401).json({ error: "invalid or missing token" });
+}
+// A browser that authenticated with the real token and holds no current
+// cookie (none yet, or one from before a restart) gets the current one, so
+// its <img>/iframe/download loads work again without a reload.
+function refreshCookie(req, res) {
+  if (!cookieMatches(req)) res.append("Set-Cookie", sessionCookie(req));
 }
 // Perf log (server/perf-log.js): API latency for every /api request, slow
 // tmux calls, terminal connect → first byte. The route TEMPLATE is logged
@@ -832,7 +911,7 @@ app.get("/api/health", (req, res) => {
 // /api/doctor returns per-agent operational internals. The response carries
 // NO session ids and NO tokens — only names, cwd, pane command, and derived findings.
 function tokenPresent(req) {
-  return !!AUTH_TOKEN && requestToken(req) === AUTH_TOKEN;
+  return realTokenOk(req) || cookieOk(req);
 }
 
 // Checkpoint durability threshold: a healthy live agent's checkpoint is rewritten
@@ -1301,7 +1380,7 @@ app.get("/api/sessions", (req, res) => {
     return a.id.localeCompare(b.id);
   });
   const authenticated = tokenPresent(req);
-  res.json(sorted.map((s) => resolvedSession(s, { authenticated })));
+  res.json(sorted.map((s) => resolvedSession(s, { authenticated, open: !authenticated })));
 });
 
 // Full last prompt/reply text for one agent (the list carries WIRE_TEXT chars).
@@ -1581,7 +1660,23 @@ function piControlWire(id) {
 // `runtime` (the resume checkpoint: the conversation's session id, the hook's
 // pid) is never on the wire, for any reader — `hadron doctor` reports resume
 // health without the id.
-function resolvedSession(s, { authenticated = false } = {}) {
+// The open (token-less) session list: an allowlist, key by key — what a probe,
+// `hadron ls --all` across instances and the context badge need. Every other
+// field (task, notes, cwd, artifacts, checkpoint, launchers, block reasons,
+// handoff links, …) is token-only.
+function openSessionWire(s) {
+  const out = { id: s.id, name: s.name, group: s.group, state: s.state, tmuxSession: s.tmuxSession };
+  if (s.pinned === true) out.pinned = true;
+  if (s.parked === true) out.parked = true;
+  const context = contextWire(s);
+  if (context) out.context = { pct: context.pct, source: context.source, level: context.level };
+  return out;
+}
+
+// `open: true` = the token-less list's form (openSessionWire); token-gated
+// routes call it without, `authenticated` adding the token-only readers.
+function resolvedSession(s, { authenticated = false, open = false } = {}) {
+  if (open) return openSessionWire(s);
   const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, runtime, ...rest } = s;
   const dr = authenticated ? draftOut(s) : null;
   if (recoveredFrom) rest.recoveredFrom = safeRecoveredFrom(recoveredFrom);
@@ -3055,7 +3150,14 @@ function validateAndCanonicalizeArtifact(entry, agentCwd, { stored = null } = {}
     return { error: "type must be file, url or dir" };
   }
   if (type === "url" && !isValidHttpUrl(value)) {
-    return { error: "url artifact value must be a valid http(s) URL" };
+    return { error: "url artifact must be an absolute http(s) URL" };
+  }
+  // A url artifact is framed with allow-scripts + allow-same-origin: pointed at
+  // Hadron itself it would run as Hadron, with the token. A url the record
+  // already holds stays (a whole-array PATCH must not 400 on it; the client
+  // frames a same-origin url without allow-same-origin).
+  if (type === "url" && !(stored && stored.has(value)) && isOwnOrigin(new URL(value))) {
+    return { error: "url artifact points at this Hadron server — pin the file instead" };
   }
   const item = { type, value };
   if (type !== "url") item.value = canonicalArtifactPath(value, agentCwd);
@@ -3126,6 +3228,21 @@ function insideWorkspace(abs) {
   } catch { return false; }
 }
 
+// Does this URL reach this Hadron server? Its port is Hadron's and its host is
+// a name Hadron answers to (the host allowlist, or any loopback spelling), its
+// host:port is an allowlist entry, or it is a name in HADRON_ALLOWED_HOSTS on
+// the default port (a reverse proxy in front of Hadron). A DNS name that happens to resolve to this machine is not
+// looked up.
+function isOwnOrigin(u) {
+  const name = u.hostname.toLowerCase().replace(/\.$/, "");
+  const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
+  const loopback = name === "localhost" || name.endsWith(".localhost") || name === "0.0.0.0"
+    || name === "[::1]" || name === "[::]" || /^127\.\d+\.\d+\.\d+$/.test(name);
+  if (port === Number(PORT) && (loopback || hostAllowlist().has(`${name}:${PORT}`))) return true;
+  if (u.port && hostAllowlist().has(u.host.toLowerCase())) return true;
+  const proxied = (process.env.HADRON_ALLOWED_HOSTS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  return !u.port && proxied.includes(name);
+}
 function isValidHttpUrl(value) {
   if (!value || typeof value !== "string") return false;
   try {
@@ -3555,6 +3672,8 @@ app.head("/api/file", (req, res) => {
     res.set("Cache-Control", "no-store");
     res.set("X-File-Mtime", String(stat.mtimeMs));
     res.set("X-File-Revision", fileRevision(stat));
+    res.set("X-Content-Type-Options", "nosniff");
+    if (ACTIVE_MIMES.has(fileMime(filePath))) res.set("Content-Security-Policy", FILE_SANDBOX_CSP);
     res.status(200).end();
   } catch { res.status(404).end(); }
 });
@@ -3571,7 +3690,11 @@ const IMAGE_MIMES = { svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg",
 // Hadron's, where they could read the token and drive every pane. Applies to
 // the artifact iframe, a direct navigation and a new tab alike.
 const ACTIVE_MIMES = new Set(["text/html", "image/svg+xml"]);
-const FILE_SANDBOX_CSP = "sandbox allow-scripts allow-popups allow-forms allow-downloads";
+function fileMime(filePath) {
+  const ext = filePath.split(".").pop().toLowerCase();
+  return IMAGE_MIMES[ext] || (ext === "html" || ext === "htm" ? "text/html" : "text/plain");
+}
+const FILE_SANDBOX_CSP = "sandbox allow-scripts allow-popups allow-forms allow-downloads; frame-ancestors 'self'";
 
 app.get("/api/file", (req, res) => {
   const filePath = resolveFilePath(req.query.path);
@@ -3589,7 +3712,7 @@ app.get("/api/file", (req, res) => {
     res.set("X-File-Mtime", String(stat.mtimeMs));
     res.set("X-File-Revision", fileRevision(stat));
     res.set("X-Content-Type-Options", "nosniff");
-    const mime = IMAGE_MIMES[ext] || (ext === "html" || ext === "htm" ? "text/html" : "text/plain");
+    const mime = fileMime(filePath);
     if (ACTIVE_MIMES.has(mime)) res.set("Content-Security-Policy", FILE_SANDBOX_CSP);
     if (IMAGE_MIMES[ext]) {
       res.type(mime).send(readFileSync(filePath));
@@ -3643,14 +3766,31 @@ app.post("/api/file", (req, res) => {
   // checked above): a symlinked artifact keeps its link, and the target is
   // replaced. The temp file is created beside the target with the target's
   // mode bits, so an executable script or a 0600 file stays what it was.
+  // A file with more than one hard link is written in place instead: a rename
+  // would give this name a new inode and leave the other names on the old
+  // content. After a rename the parent directory is resolved again — when it
+  // is no longer the one validated above (a directory swapped for a symlink
+  // in between), the write went somewhere else: logged and answered 409.
+  const parentBefore = dirname(canonical);
   let tmp = null;
   try {
-    tmp = `${canonical}.hadron-write-${process.pid}-${Date.now()}`;
-    const mode = stat.mode & 0o7777;
-    writeFileSync(tmp, content, { encoding: "utf-8", mode, flag: "wx" });
-    chmodSync(tmp, mode); // the umask trimmed the create mode
-    renameSync(tmp, canonical);
-    tmp = null;
+    if (stat.nlink > 1) {
+      writeFileSync(canonical, content, { encoding: "utf-8" });
+    } else {
+      if (process.env.HADRON_TEST_SWAP_PARENT_BEFORE_WRITE === "1" && basename(canonical).includes(".swap-me.")) testSwapParent(parentBefore);
+      tmp = `${canonical}.hadron-write-${process.pid}-${Date.now()}`;
+      const mode = stat.mode & 0o7777;
+      writeFileSync(tmp, content, { encoding: "utf-8", mode, flag: "wx" });
+      chmodSync(tmp, mode); // the umask trimmed the create mode
+      renameSync(tmp, canonical);
+      tmp = null;
+      let parentAfter = null;
+      try { parentAfter = realpathSync(parentBefore); } catch {}
+      if (parentAfter !== parentBefore) {
+        console.warn(`[file] write to ${canonical}: its folder resolved to ${parentAfter || "(gone)"} after the rename — answered 409`);
+        return res.status(409).json({ error: "the file's folder changed during the write" });
+      }
+    }
     const newStat = statSync(canonical);
     res.set("X-File-Mtime", String(newStat.mtimeMs));
     res.set("X-File-Revision", fileRevision(newStat));
@@ -3660,6 +3800,16 @@ app.post("/api/file", (req, res) => {
     res.status(500).json({ error: "write failed" });
   }
 });
+
+// Test hook (HADRON_TEST_SWAP_PARENT_BEFORE_WRITE=1, files named *.swap-me.*):
+// the folder a write was validated in is swapped for a symlink to a sibling
+// folder before the temp file is created — the race the post-rename check catches.
+function testSwapParent(dir) {
+  const elsewhere = `${dir}.elsewhere`;
+  mkdirSync(elsewhere, { recursive: true });
+  renameSync(dir, `${dir}.moved`);
+  symlinkSync(elsewhere, dir);
+}
 
 app.get("/api/files/suggest", (req, res) => {
   // Same jail contract as /api/files/browse: the SERVER owns the start dir — the
@@ -4455,8 +4605,14 @@ server.on("upgrade", (request, socket, head) => {
   if (nbMatch) {
     const refuse = (line) => { socket.write(`HTTP/1.1 ${line}\r\n\r\n`); socket.destroy(); };
     if (!isAllowedHost(request.headers.host) || !isAllowedOrigin(request.headers.origin)) return refuse("403 Forbidden");
-    const tok = url.searchParams.get("token") || request.headers["x-hadron-token"] || cookieToken(request);
-    if (!AUTH_TOKEN || tok !== AUTH_TOKEN) return refuse("401 Unauthorized");
+    // The real token (?token= or the header) opens it; the session cookie only
+    // with an Origin naming this host and Sec-Fetch-Site absent or
+    // same-origin — the WebSocket a notebook page opens from inside its iframe.
+    const tok = url.searchParams.get("token") || request.headers["x-hadron-token"] || "";
+    const site = request.headers["sec-fetch-site"];
+    const viaToken = !!AUTH_TOKEN && secretEqual(String(tok), AUTH_TOKEN);
+    const viaCookie = !viaToken && cookieMatches(request) && sameHostOrigin(request) && (site === undefined || site === "same-origin");
+    if (!viaToken && !viaCookie) return refuse("401 Unauthorized");
     const targetPort = Number(nbMatch[1]);
     if (!kernelPortAllowed(targetPort)) return refuse("404 Not Found");
     url.searchParams.delete("token");
@@ -4486,7 +4642,7 @@ server.on("upgrade", (request, socket, head) => {
   }
   // The WS carries terminal input straight into the pane — guard it like a mutating route.
   if (!isAllowedHost(request.headers.host) || !isAllowedOrigin(request.headers.origin)
-      || !AUTH_TOKEN || url.searchParams.get("token") !== AUTH_TOKEN) {
+      || !AUTH_TOKEN || !secretEqual(String(url.searchParams.get("token") || ""), AUTH_TOKEN)) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.destroy();
     return;

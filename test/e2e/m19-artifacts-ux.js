@@ -49,7 +49,7 @@ try {
     method, headers: authHeaders(env.token), ...(body ? { body: JSON.stringify(body) } : {}),
   });
   const serverArts = async () =>
-    (await (await fetch(`${env.baseUrl}/api/sessions`)).json()).find((s) => s.id === "m19").artifacts;
+    (await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json()).find((s) => s.id === "m19").artifacts;
 
   browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1300, height: 850 } });
@@ -334,7 +334,7 @@ try {
   await wait(300);
   await page.locator(".art-suggest-item", { hasText: "dup.md" }).first().click();
   await wait(800);
-  const cwdArts = (await (await fetch(`${env.baseUrl}/api/sessions`)).json())
+  const cwdArts = (await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json())
     .find((s) => s.id === "m19cwd").artifacts.map((a) => a.value);
   r.ok(cwdArts.some((v) => v.endsWith("subws/dup.md")) && !cwdArts.includes("dup.md"),
     `suggest-select stored the cwd copy, not the root one (got: ${JSON.stringify(cwdArts)})`);

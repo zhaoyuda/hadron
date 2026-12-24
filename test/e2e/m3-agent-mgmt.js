@@ -41,7 +41,7 @@ try {
   hadron(["spawn", "demo 2", "--group", "Demo Agents", "--launch", "shell",
           "--related", "demo-1", "--artifact", "examples/demo.html"]);
 
-  const byId = Object.fromEntries((await (await fetch(`${env.baseUrl}/api/sessions`)).json()).map((s) => [s.id, s]));
+  const byId = Object.fromEntries((await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json()).map((s) => [s.id, s]));
   const d1 = byId["demo-1"], d2 = byId["demo-2"];
 
   r.ok(d1 && d2, "both demo agents created");

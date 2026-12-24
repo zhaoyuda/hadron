@@ -127,15 +127,36 @@ npm test
 #                            → 403 on every route — GET /, static files, /api/file with the token — and the 0.0.0.0 bind
 #                            accepts its own IP for GET / too; every /api GET but /api/health and /api/sessions → 401
 #                            without the token (workspace, archived, whoami, orphans, kernels, browse, suggest,
-#                            resolve-path, file GET + HEAD, annotations); GET / sets hadron_token_<port>=<token>;
-#                            HttpOnly; SameSite=Strict; Path=/ (+ Secure under X-Forwarded-Proto https); /api/file reads
+#                            resolve-path, file GET + HEAD, annotations) and a walk over EVERY app.get/app.head route under
+#                            /api in server/index.js (read from the source, :params filled) proves the same for all of them;
+#                            GET / sets hadron_token_<port>=<64-hex HMAC-SHA256(token, "hadron-cookie-v1:" + a per-boot
+#                            nonce)> — never the token — Max-Age=604800; HttpOnly; SameSite=Strict; Path=/ (+ Secure under
+#                            X-Forwarded-Proto https); the cookie's value is 401 as X-Hadron-Token, Bearer, ?token=, the
+#                            terminal WS token and on any POST; a header-token request with no / a stale cookie gets the
+#                            current one (none when current); after a restart the old cookie is 401, one header-token GET
+#                            hands out the new value and a cookie GET reads again; a cookie GET with Sec-Fetch-Site
+#                            same-site / cross-site → 401 (same-origin / none / absent pass; the header token is unaffected;
+#                            /api/sessions answers the open form); GET /, /index.html, static files, the manifest and /api
+#                            carry CSP "frame-ancestors 'self'" + X-Frame-Options SAMEORIGIN; /api/file reads
 #                            with the header or the cookie, another port's cookie name is 401, a POST with only the cookie
-#                            401; .html / .svg served with CSP "sandbox allow-scripts …" (no allow-same-origin) + nosniff,
-#                            the HTML artifact iframe's sandbox has no allow-same-origin; marimo/jupyter proxies: no
+#                            401; .html / .svg served with CSP "sandbox allow-scripts …; frame-ancestors 'self'" (no
+#                            allow-same-origin) + nosniff on GET, HEAD and a 304, the HTML artifact iframe's sandbox has no
+#                            allow-same-origin; the open GET /api/sessions of an agent with every field set (task, notes,
+#                            cwd, artifacts, checkpoint, related, pinned, parked) is exactly {id, name, group, state,
+#                            tmuxSession, pinned, parked} (+ context {pct, source, level} when known), the token list
+#                            carries the rest; marimo/jupyter proxies: no
 #                            token 401, a port Hadron started no kernel on 404 over HTTP and WS upgrade, a throwaway
-#                            listener on that port sees zero connections; a forced-adopted session id is in no open or
+#                            listener on that port sees zero connections; the cookie on a proxy non-GET or WS upgrade passes
+#                            only with an Origin naming this very host and Sec-Fetch-Site absent / same-origin (no Origin,
+#                            another allowed host name, same-site, the raw token as cookie → 401); a fake marimo (a python3
+#                            script as the kernel env's bin/marimo) started through /api/marimo/start is reached by header
+#                            GET, cookie GET and cookie POST with no credential arriving upstream, and its port is 404 once
+#                            its process is killed; a forced-adopted session id is in no open or
 #                            token GET (sessions, whoami, archived — no `runtime` key); POST /api/file keeps 0750 / 0600
-#                            mode bits, writes through a symlink to its target with the link kept, leaves no temp file;
+#                            mode bits, writes through a symlink to its target with the link kept, leaves no temp file; a
+#                            file with two hard links is written in place (both names, one inode); a folder swapped for a
+#                            symlink between the check and the rename (HADRON_TEST_SWAP_PARENT_BEFORE_WRITE hook) → 409, a
+#                            log line naming the path, the original untouched;
 #                            /api/kernels PUT/PATCH reject a non-object / non-string map (400), write config.json atomically)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
 #                            bare-shell pane is refused 409 unless force — no paste into zsh)
@@ -158,7 +179,12 @@ npm test
 #   + test-artifacts.js     (browse + suggest jail (per-level realpath revalidation, hidden files, no
 #                            client cwd, suggest { base, files } contract), artifact validation on EVERY
 #                            write path (append, PATCH, session-create seed) + canonical path contract
-#                            incl. symlink escapes, DELETE 409, store-level lock FIFO barrier)
+#                            incl. symlink escapes, DELETE 409, store-level lock FIFO barrier; a url artifact must be an
+#                            absolute http(s) URL (a relative one → 400 saying so) and must not point at this server —
+#                            127.0.0.1 / localhost (any case) / 127.x / [::1] / *.localhost on Hadron's port → 400 "points
+#                            at this Hadron server" on POST, PATCH and session create, the same host on another port is
+#                            accepted; client/artifacts.js frames both url iframes through urlArtifactSandbox, which drops
+#                            allow-same-origin for a same-origin url)
 #   + test-agent-ops.js     (agent ops: pinned AND parked strict-boolean PATCH + absent-unless-true persistence;
 #                            coreDismissed PATCH = array of path strings (400 on any other shape, NUL/newline, > 4096
 #                            chars, > 200 entries), de-duplicated, replaced whole, absent on disk when empty, on the
@@ -187,7 +213,8 @@ npm test
 #                            with nothing touched, no value → exit 1), without it outside a pane the verb exits 1;
 #                            `hadron ls --all` walks HADRON_HOME/servers (default ~/.hadron/servers — each server writes
 #                            {workspace, port, pid} at boot, removes it on clean exit, prunes dead-pid siblings at boot;
-#                            the CLI lists only live hadron-server pids, --json marks the rest stale, no token needed)
+#                            the CLI lists only live hadron-server pids, --json marks the rest stale; it sends the token of
+#                            each record's workspace when readable — without it the open list names agents only)
 #                            with name→id resolution — ambiguous names exit 1 with candidates; custom
 #                            launchers incl. argv quoting; Bearer alias; bulk close; kernels CLI with
 #                            atomic PATCH merge; /api/file .hadron write jail; restart persistence; archive kills
@@ -406,7 +433,8 @@ npm test
 #                            own handoff {goal,next,blocked,outputs,at} — strings ≤ 500 chars, control chars rejected,
 #                            ≤ 20 output paths, `at` is the server clock, all-empty clears; POST /api/sessions/:id/checkpoint
 #                            404 unknown/archived, persisted on the record, sanitised again on the way out so a corrupt
-#                            on-disk value never reaches the wire; CLI set/show/clear, --goal/--next/--blocked merge over
+#                            on-disk value never reaches the wire; on the token GET /api/sessions only (the open GET has no
+#                            checkpoint key); CLI set/show/clear, --goal/--next/--blocked merge over
 #                            the existing checkpoint, positionals replace outputs, `--goal` without a value dies;
 #                            (B) POST /api/hook/session-start — the claim claude's SessionStart hook makes (session_id +
 #                            $TMUX_PANE + its own pid + transcript_path): the pane must be the agent's OWN conversation
@@ -1014,7 +1042,7 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #   + test/e2e/m29-checkpoint.js (checkpoint: `hadron checkpoint --goal … --next … -- <outputs>` typed INSIDE the agent's
 #                                 pane lands on the record (goal/next/outputs/at, no blocked key) and the CLI echoes it; the
 #                                 card's sub line shows "→ next" (.dk-cp) while idle, the tooltip lists goal/next/outputs under
-#                                 "checkpoint", the open GET carries it; `--blocked` merges (goal + next kept) and wins the sub
+#                                 "checkpoint", the token GET carries it and the open GET does not; `--blocked` merges (goal + next kept) and wins the sub
 #                                 line as "⚠ …"; survives a reload; `show` prints it, `clear` removes line, record and wire)
 #   + test/e2e/m30-pwa.js (installable web app: GET /manifest.webmanifest is an open, no-cache
 #                            application/manifest+json with EXACTLY the allowlisted fields, named "Hadron — <workspace>"

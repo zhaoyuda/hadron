@@ -520,7 +520,7 @@ async function main() {
   {
     const H = { "Content-Type": "application/json", "x-hadron-token": TOKEN, "Origin": BASE };
     const patch = (body) => fetch(`${BASE}/api/sessions/pty-a`, { method: "PATCH", headers: H, body: JSON.stringify(body) });
-    const get = async () => (await (await fetch(`${BASE}/api/sessions`)).json()).find((s) => s.id === "pty-a");
+    const get = async () => (await (await fetch(`${BASE}/api/sessions`, { headers: { "x-hadron-token": TOKEN } })).json()).find((s) => s.id === "pty-a");
     await patch({ state: "done" });
     let s = await get();
     ok(s.attentionRev >= 1 && (s.ackRev || 0) < s.attentionRev, `pty-a needs attention (rev ${s.attentionRev}, ack ${s.ackRev || 0})`);

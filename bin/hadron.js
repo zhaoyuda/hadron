@@ -321,8 +321,9 @@ function pidIsHadronServer(pid) {
 // workspace the shell is in. Each server registers itself under
 // ~/.hadron/servers/<hash>.json (server/index.js writeServerRecord); a record
 // whose pid is dead or not a hadron server is a crash leftover and is skipped.
-// Agents come from each server's own open GET /api/sessions on 127.0.0.1 (no
-// token needed for the list; a server bound elsewhere is still local).
+// Agents come from each server's GET /api/sessions on 127.0.0.1, with the token
+// of the record's workspace when it is readable (a server bound elsewhere is
+// still local).
 function serverRecords() {
   const dir = join(process.env.HADRON_HOME || join(homedir(), ".hadron"), "servers");
   let names = [];
@@ -348,7 +349,13 @@ async function lsAll(json) {
       const h = await fetch(`http://127.0.0.1:${r.port}/api/health`, { signal: AbortSignal.timeout(3000) });
       const hj = h.ok ? await h.json() : null;
       if (!hj || hj.pid !== r.pid) return { ...r, status: "stale" };
-      const res = await fetch(`http://127.0.0.1:${r.port}/api/sessions`, { signal: AbortSignal.timeout(3000) });
+      // The full list needs that server's token: read from its own workspace's
+      // .hadron/token (same user, local file) once /api/health proved the port
+      // is the server the record names. Without it the open list answers:
+      // names, group and state only.
+      let tok = null;
+      try { tok = readFileSync(join(r.workspace, ".hadron", "token"), "utf-8").trim() || null; } catch {}
+      const res = await fetch(`http://127.0.0.1:${r.port}/api/sessions`, { headers: tok ? { "x-hadron-token": tok } : {}, signal: AbortSignal.timeout(3000) });
       if (!res.ok) return { ...r, status: `http ${res.status}` };
       return { ...r, status: "ok", agents: await res.json() };
     } catch { return { ...r, status: "unreachable" }; }
