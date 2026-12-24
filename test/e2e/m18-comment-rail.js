@@ -72,7 +72,7 @@ try {
   const agentId = (await created.json()).id;
 
   const annBase = `${env.baseUrl}/api/sessions/${agentId}/annotations`;
-  const list = () => fetch(annBase).then((x) => x.json());
+  const list = () => fetch(annBase, { headers: authHeaders(env.token) }).then((x) => x.json());
   const byBody = async (b) => (await list()).comments.find((c) => c.body === b);
   const postAnchor = (anchor, body) => fetch(annBase, {
     method: "POST", headers: authHeaders(env.token),

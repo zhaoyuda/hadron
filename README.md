@@ -272,7 +272,9 @@ HADRON_HOST=0.0.0.0 node server/index.js ~/work &
 open http://<tailscale-ip>:3000
 ```
 
-The auto-generated token (`.hadron/token`) still gates every mutating request, but only expose the port on a trusted network (e.g. Tailscale), never the public internet.
+The auto-generated token (`.hadron/token`) still gates the API, but only expose the port on a trusted network (e.g. Tailscale), never the public internet.
+
+**Auth model.** Every request, static files included, must carry a `Host` on the allowlist (loopback names, the machine's own addresses when bound to all interfaces, and `HADRON_ALLOWED_HOSTS`); any other host gets 403 "host not allowed". Every `/api` route needs the token except `GET /api/health` and the stripped `GET /api/sessions`. The page gets the token two ways: injected into `index.html` for its own fetches, and as an HttpOnly, SameSite=Strict cookie `hadron_token_<port>` (Secure behind an https proxy) set by `GET /`, which authenticates the reads a page cannot add a header to — `<img>`, iframes, file links opened in a new tab, the notebook proxies. The cookie counts for GET/HEAD only; anything that changes state needs the `x-hadron-token` header, `Authorization: Bearer <token>` or `?token=`. From a shell: `curl -H "x-hadron-token: $(cat .hadron/token)" localhost:3000/api/file?path=…` (the `hadron` CLI does this for you). Agent-written HTML and SVG served by `/api/file` carry `Content-Security-Policy: sandbox …` without `allow-same-origin`, so their scripts run in an opaque origin and cannot reach Hadron's API; the HTML artifact iframe has the same sandbox. The notebook proxies forward only to ports of marimo/jupyter servers Hadron started, and strip the token cookie and headers before the request leaves.
 
 ### HTTPS on a tailnet (system notifications)
 
@@ -291,9 +293,9 @@ HADRON_HOST=0.0.0.0 HADRON_ALLOWED_HOSTS=<host>.<tailnet>.ts.net:8444 node serve
 # under systemd: a drop-in — sudo systemctl edit hadron → [Service] Environment=HADRON_ALLOWED_HOSTS=<host>.<tailnet>.ts.net:8444
 ```
 
-Open GETs and `/api/health` answer through the proxy without it; every mutating request and the terminal WebSocket check the host and answer 403 "host not allowed" until it is set (a page from any other origin stays 403 either way).
+Every request through the proxy answers 403 "host not allowed" until it is set — the page, static files and `/api/health` included.
 
-Then View → Notifications → System Notifications, allow the browser prompt once. Never `tailscale funnel` a Hadron server: the token gates writes, but the terminals are yours. Verify from another tailnet node (`curl -sI https://<host>.<tailnet>.ts.net:8444/api/health`) rather than from the host itself if something else holds `*:443` there.
+Then View → Notifications → System Notifications, allow the browser prompt once. Never `tailscale funnel` a Hadron server: the token gates the API, but the terminals are yours. Verify from another tailnet node (`curl -sI https://<host>.<tailnet>.ts.net:8444/api/health`) rather than from the host itself if something else holds `*:443` there.
 
 ### Install as a Mac app
 

@@ -95,13 +95,13 @@ function resetsIn(epochS) {
 
 // `tolerate`: statuses handed back as { status, error } instead of dying
 // (artifacts unpin collects its 404s per path).
+// The token goes on every request: every /api route but /api/health and the
+// open session list needs it, GETs included.
+function tokenHeaders() { return TOKEN ? { "x-hadron-token": TOKEN } : {}; }
 async function api(method, path, body, { tolerate = [] } = {}) {
-  const headers = {};
+  const headers = tokenHeaders();
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (method !== "GET" && method !== "HEAD") {
-    if (!TOKEN) die("No Hadron token found (.hadron/token). Are you inside a Hadron workspace?");
-    headers["x-hadron-token"] = TOKEN;
-  }
+  if (!TOKEN && method !== "GET" && method !== "HEAD") die("No Hadron token found (.hadron/token). Are you inside a Hadron workspace?");
   let res;
   try {
     res = await fetch(`${BASE}${path}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
@@ -114,6 +114,7 @@ async function api(method, path, body, { tolerate = [] } = {}) {
   if (!res.ok) {
     const detail = json && json.error ? json.error : res.statusText;
     if (tolerate.includes(res.status)) return { status: res.status, error: detail };
+    if (res.status === 401 && !TOKEN) die(`${method} ${path} → 401: no Hadron token found (.hadron/token or HADRON_TOKEN). Are you inside a Hadron workspace?`);
     die(`${method} ${path} → ${res.status}: ${detail}`);
   }
   return json;
@@ -142,7 +143,7 @@ async function whoamiSoft() {
   const sess = currentTmuxSession();
   if (!sess) return null;
   try {
-    const res = await fetch(`${BASE}/api/whoami?tmuxSession=${encodeURIComponent(sess)}`);
+    const res = await fetch(`${BASE}/api/whoami?tmuxSession=${encodeURIComponent(sess)}`, { headers: tokenHeaders() });
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -277,7 +278,7 @@ function printAgent(a) {
 // no record claims. Before, only the dashboard banner and GET /api/orphans
 // knew; from the CLI the agent simply did not exist.
 async function fetchOrphans() {
-  try { const r = await fetch(`${BASE}/api/orphans`); return r.ok ? await r.json() : []; } catch { return []; }
+  try { const r = await fetch(`${BASE}/api/orphans`, { headers: tokenHeaders() }); return r.ok ? await r.json() : []; } catch { return []; }
 }
 function printOrphan(o) {
   console.log(`⚠ orphan tmux session ${o.tmuxSession}  (agent id ${o.agentId}${o.hasRunningProcesses ? ", processes running" : ", idle"})  — no record claims it: hadron orphans adopt ${o.tmuxSession} | hadron orphans kill ${o.tmuxSession}`);
@@ -465,7 +466,7 @@ async function main() {
       // Surface unfinished review comments — best-effort, silent on any failure
       // (a whoami must never die because the annotations endpoint hiccuped).
       try {
-        const r = await fetch(`${BASE}/api/sessions/${me.id}/annotations?state=sent`);
+        const r = await fetch(`${BASE}/api/sessions/${me.id}/annotations?state=sent`, { headers: tokenHeaders() });
         if (r.ok) {
           const { comments } = await r.json();
           const n = (comments || []).length;

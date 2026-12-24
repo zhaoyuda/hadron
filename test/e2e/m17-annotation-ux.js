@@ -92,7 +92,7 @@ try {
   const agentId = (await created.json()).id;
 
   const annBase = `${env.baseUrl}/api/sessions/${agentId}/annotations`;
-  const list = (q = "") => fetch(`${annBase}${q}`).then((x) => x.json());
+  const list = (q = "") => fetch(`${annBase}${q}`, { headers: authHeaders(env.token) }).then((x) => x.json());
   const byBody = async (b) => (await list()).comments.find((c) => c.body === b);
   const sidecars = () => {
     const dir = join(env.ws, ".hadron", "annotations", agentId);

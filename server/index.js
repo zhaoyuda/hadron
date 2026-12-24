@@ -58,28 +58,77 @@ server.headersTimeout = 66_000; // must exceed keepAliveTimeout
 // Auth state — populated in the listen() callback once the workspace (.hadron) exists.
 let AUTH_TOKEN = null;
 
-// Notebook proxies sit in front of tokenless marimo/jupyter servers (jupyter runs with
-// XSRF off), so they MUST be defended like a mutating route. Token can't be required —
-// the notebook's own JS fetches subresources/WS without it — but host+origin checks stop
-// the real threats: CSRF from a page you visit and DNS-rebinding to a localhost notebook.
+// ═══ HOST GUARD ═══
+// Every request, every method, static files and `/` included, must name an
+// allowed Host (hostAllowlist: localhost/127.0.0.1 with and without the port,
+// this machine's addresses and hostname when bound beyond loopback, and
+// HADRON_ALLOWED_HOSTS). A foreign Host is a DNS-rebinding page or a client
+// that reached the port by a name the operator never configured → 403 before
+// any route runs. The WebSocket upgrades check the same list (server.on("upgrade")).
+app.use((req, res, next) => {
+  if (!isAllowedHost(req.headers.host)) return res.status(403).type("text/plain").send("host not allowed");
+  next();
+});
+
+// Notebook proxies sit in front of tokenless marimo/jupyter servers (jupyter runs
+// with XSRF off). They forward ONLY to a port Hadron itself started a kernel on
+// (kernelPortAllowed — anything else on 127.0.0.1 is 404), require the token
+// (the session cookie the notebook iframe carries, or the header), check
+// host + origin like a mutating route, and strip Hadron's credentials before
+// forwarding (upstreamHeaders): the notebook never sees the token.
+function proxyTokenOk(req) {
+  // Any method takes the cookie here: the notebook's own page (inside the
+  // iframe, same origin) POSTs to its server with nothing else to send, and
+  // proxyGuard checks Origin first.
+  return !!AUTH_TOKEN && (headerToken(req) || cookieToken(req)) === AUTH_TOKEN;
+}
+function kernelPortAllowed(port) {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return false;
+  for (const m of [marimoProcesses, jupyterProcesses]) for (const e of m.values()) if (e.port === port) return true;
+  return false;
+}
+// The request as the notebook server gets it: Hadron's token in none of its
+// forms (header, Bearer, the session cookie, ?token=).
+function upstreamHeaders(headers, port) {
+  const out = { ...headers, host: `127.0.0.1:${port}` };
+  delete out.authorization;
+  delete out["x-hadron-token"];
+  if (out.cookie) {
+    const want = cookieName();
+    const kept = String(out.cookie).split(";").filter((p) => p.split("=")[0].trim() !== want).join(";").trim();
+    if (kept) out.cookie = kept; else delete out.cookie;
+  }
+  return out;
+}
+function stripTokenQuery(url) {
+  const q = url.indexOf("?");
+  if (q < 0) return url;
+  const params = new URLSearchParams(url.slice(q + 1));
+  if (!params.has("token")) return url;
+  params.delete("token");
+  const rest = params.toString();
+  return url.slice(0, q) + (rest ? `?${rest}` : "");
+}
+
 function proxyGuard(req, res, next) {
-  if (!isAllowedHost(req.headers.host)) return res.status(403).send("host not allowed");
   if (!isAllowedOrigin(req.headers.origin)) return res.status(403).send("origin not allowed");
+  if (!proxyTokenOk(req)) return res.status(401).send("invalid or missing token");
+  const targetPort = Number(req.params.port);
+  if (!kernelPortAllowed(targetPort)) return res.status(404).send("no notebook kernel on that port");
   next();
 }
 
 // Marimo reverse proxy — must be before express.json() to preserve raw body stream
 app.use("/marimo-proxy/:port", proxyGuard, (req, res) => {
-  const targetPort = parseInt(req.params.port);
-  if (!targetPort) return res.status(400).send("invalid port");
+  const targetPort = Number(req.params.port);
 
-  const targetPath = req.url || "/";
+  const targetPath = stripTokenQuery(req.url || "/");
   const options = {
     hostname: "127.0.0.1",
     port: targetPort,
     path: targetPath,
     method: req.method,
-    headers: { ...req.headers, host: `127.0.0.1:${targetPort}` },
+    headers: upstreamHeaders(req.headers, targetPort),
   };
 
   const proxyReq = http.request(options, (proxyRes) => {
@@ -96,16 +145,15 @@ app.use("/marimo-proxy/:port", proxyGuard, (req, res) => {
 
 // Jupyter reverse proxy — must be before express.json() to preserve raw body stream
 app.use("/jupyter-proxy/:port", proxyGuard, (req, res) => {
-  const targetPort = parseInt(req.params.port);
-  if (!targetPort) return res.status(400).send("invalid port");
+  const targetPort = Number(req.params.port);
 
-  const targetPath = `/jupyter-proxy/${targetPort}${req.url || "/"}`;
+  const targetPath = `/jupyter-proxy/${targetPort}${stripTokenQuery(req.url || "/")}`;
   const options = {
     hostname: "127.0.0.1",
     port: targetPort,
     path: targetPath,
     method: req.method,
-    headers: { ...req.headers, host: `127.0.0.1:${targetPort}` },
+    headers: upstreamHeaders(req.headers, targetPort),
   };
 
   const proxyReq = http.request(options, (proxyRes) => {
@@ -140,9 +188,8 @@ const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", 
 // Web app manifest — Safari 17+ "Add to Dock" and Chrome's install use it to
 // make this instance its own Dock app, named after the workspace so several
 // Hadrons (one per workspace, one per port) stay apart. Generated, not static,
-// for that name; explicit fields only, token-free, so it can stay an open GET
-// like index.html (which is also served without the Host allowlist — the
-// allowlist gates mutating requests and the terminal WebSocket). `id: "/"`
+// for that name; explicit fields only, token-free, so it is an open GET like
+// index.html (the Host guard above still applies to both). `id: "/"`
 // means one app per origin: the same port re-pointed at another workspace
 // keeps the installed app (it follows the endpoint, renamed on next launch).
 // No service worker on purpose: a live terminal dashboard has no offline
@@ -173,6 +220,10 @@ app.get("/manifest.webmanifest", (req, res) => {
 // The workspace name goes in as the installed web app's title (Safari reads
 // apple-mobile-web-app-title before the manifest name) — HTML-escaped, it is
 // operator text, not markup.
+// The same load sets the session cookie (sessionCookie): HttpOnly,
+// SameSite=Strict, Path=/ (+ Secure behind an https proxy). It is what an
+// <img src>, an iframe navigation, a download link and the notebook proxies
+// authenticate with — requests that cannot carry the X-Hadron-Token header.
 app.get(["/", "/index.html"], (req, res, next) => {
   try {
     let html = readFileSync(join(__dirname, "..", "client", "index.html"), "utf-8");
@@ -183,6 +234,7 @@ app.get(["/", "/index.html"], (req, res, next) => {
     // Revalidate the shell on every load so a new app.js is picked up without a hard-refresh.
     // (app.js itself is served by express.static with max-age=0, which already revalidates.)
     res.set("Cache-Control", "no-cache");
+    if (AUTH_TOKEN) res.append("Set-Cookie", sessionCookie(req));
     res.type("html").send(html);
   } catch { next(); }
 });
@@ -205,8 +257,9 @@ app.use(
 // ═══ AUTH / ORIGIN GUARD ═══
 // Loopback bind + auto-generated token + Origin/Host allowlist. This raises the bar
 // from "any local process or any web page you visit can drive tmux send-keys (RCE)"
-// to "needs the workspace token AND a same-origin request." GET/render routes stay
-// open; mutating methods are guarded.
+// to "needs the workspace token AND a same-origin request." Every /api route needs
+// the token (header, Bearer, ?token= or the hadron_token cookie) except the
+// OPEN_API_GETS below; mutating methods also check Origin.
 function loadOrCreateToken() {
   const tokenPath = join(getWorkspaceDir(), ".hadron", "token");
   try {
@@ -325,16 +378,50 @@ function isAllowedOrigin(origin) {
   try { return isAllowedHost(new URL(origin).host); } catch { return false; }
 }
 
-function requireAuth(req, res, next) {
-  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
-  if (!isAllowedHost(req.headers.host)) return res.status(403).json({ error: "host not allowed" });
-  if (!isAllowedOrigin(req.headers.origin)) return res.status(403).json({ error: "origin not allowed" });
-  // `Authorization: Bearer <token>` accepted as an alias: it's the first header
-  // every hand-written client tries, and rejecting it costs a debugging session
-  // (same token, same check — no security delta).
+// The session cookie's name carries the port: cookies do not separate ports,
+// and two Hadron instances on one host (3000 + 3001) must not overwrite each
+// other's token.
+function cookieName() { return `hadron_token_${PORT}`; }
+function sessionCookie(req) {
+  const secure = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase() === "https";
+  return `${cookieName()}=${AUTH_TOKEN}; HttpOnly; SameSite=Strict; Path=/${secure ? "; Secure" : ""}`;
+}
+function cookieToken(req) {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  const want = cookieName();
+  for (const part of String(raw).split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0 && part.slice(0, i).trim() === want) return part.slice(i + 1).trim();
+  }
+  return null;
+}
+// The token as a script sends it: X-Hadron-Token, `Authorization: Bearer`
+// (the first header every hand-written client tries) or ?token=.
+function headerToken(req) {
   const bearer = (req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)?.[1];
-  const token = req.headers["x-hadron-token"] || bearer || req.query.token;
-  if (!AUTH_TOKEN || token !== AUTH_TOKEN) return res.status(401).json({ error: "invalid or missing token" });
+  return req.headers["x-hadron-token"] || bearer || req.query?.token || null;
+}
+// GET/HEAD also take the session cookie (an <img>, an iframe, a download link
+// cannot set a header). A mutating request needs the token itself: the cookie
+// rides every same-site request, and a page on another localhost port is the
+// same site.
+function requestToken(req) {
+  const t = headerToken(req);
+  if (t) return t;
+  return req.method === "GET" || req.method === "HEAD" ? cookieToken(req) : null;
+}
+// The /api GETs that answer without a token: liveness for probes and the
+// watchdog, and the session list in its open form (resolvedSession strips
+// everything but state and names; the CLI's `ls --all` walks instances with
+// no token). Everything else — file bytes, records, ids, config — needs it.
+const OPEN_API_GETS = new Set(["/api/health", "/api/sessions"]);
+
+function requireAuth(req, res, next) {
+  if (req.method === "OPTIONS") return next();
+  if ((req.method === "GET" || req.method === "HEAD") && OPEN_API_GETS.has(req.baseUrl + req.path)) return next();
+  if (!isAllowedOrigin(req.headers.origin)) return res.status(403).json({ error: "origin not allowed" });
+  if (!AUTH_TOKEN || requestToken(req) !== AUTH_TOKEN) return res.status(401).json({ error: "invalid or missing token" });
   next();
 }
 // Perf log (server/perf-log.js): API latency for every /api request, slow
@@ -740,14 +827,12 @@ app.get("/api/health", (req, res) => {
   res.json({ ok: true, pid: process.pid, livePtys: livePtys.size, earlyInputDropped, liveSessions: sessions.size, wsClients: wss.clients.size, ...(heartbeat ? heartbeat.status() : {}), ...(PROVENANCE || {}), tmux: tmuxReport(), guard: { uncaught: crashGuard.uncaught, unhandledRejections: crashGuard.unhandledRejections, lastAt: crashGuard.lastAt } });
 });
 
-// GET but AUTHENTICATED: requireAuth waves GET through, and this returns per-agent
-// operational internals (cwds, pane state, resume health), so it enforces the token
-// itself. The CLI's api() helper sends the token on this GET. The response carries
+// Token-gated like every /api GET outside OPEN_API_GETS (requireAuth); the
+// routes that also serve the open session list check tokenPresent themselves.
+// /api/doctor returns per-agent operational internals. The response carries
 // NO session ids and NO tokens — only names, cwd, pane command, and derived findings.
 function tokenPresent(req) {
-  const bearer = (req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)?.[1];
-  const token = req.headers["x-hadron-token"] || bearer || req.query.token;
-  return !!AUTH_TOKEN && token === AUTH_TOKEN;
+  return !!AUTH_TOKEN && requestToken(req) === AUTH_TOKEN;
 }
 
 // Checkpoint durability threshold: a healthy live agent's checkpoint is rewritten
@@ -1201,7 +1286,7 @@ app.patch("/api/workspace", (req, res) => {
     config.tmuxAlerts = { ntfy: tmuxAlerts.ntfy };
     ntfyStatusCache = { at: 0, value: null };   // /api/health must show the change at once
   }
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfigAtomic(configPath, config);
   res.json(withLanding({ ...config }));
 });
 
@@ -1493,8 +1578,11 @@ function piControlWire(id) {
   if (!info) return { connected: false };
   return { connected: true, models: info.models, model: info.model, thinking: info.thinking, levels: PI_THINKING_LEVELS };
 }
+// `runtime` (the resume checkpoint: the conversation's session id, the hook's
+// pid) is never on the wire, for any reader — `hadron doctor` reports resume
+// health without the id.
 function resolvedSession(s, { authenticated = false } = {}) {
-  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, ...rest } = s;
+  const { transcript, contextPct, files, coreDismissed, checkpoint, recoveredFrom, draft, outbox, dialog, piEvent, piEventMismatch, piEventsMissing, backendFollowError, runtime, ...rest } = s;
   const dr = authenticated ? draftOut(s) : null;
   if (recoveredFrom) rest.recoveredFrom = safeRecoveredFrom(recoveredFrom);
   const context = contextWire(s);
@@ -1563,16 +1651,18 @@ app.get("/api/whoami", (req, res) => {
   const id = agentIdFromSuffix(sessionName.slice(TMUX_PREFIX.length + 1));
   const session = sessions.get(id);
   if (!session) return res.status(404).json({ error: "agent not found", id });
-  const { transcript, ...rest } = session; // the agent's own conversation isn't whoami data (open GET)
-  res.json(rest);
+  // Token-gated (requireAuth); the same wire form as the token-bearing list.
+  res.json(resolvedSession(session, { authenticated: true }));
 });
 
 app.get("/api/sessions/archived", (req, res) => {
   const loaded = loadAgents();
   const archived = [];
-  for (const [id, agent] of loaded) {
-    if (agent.archived) archived.push(agent);
+  for (const [, agent] of loaded) {
+    if (agent.archived) archived.push(resolvedSession(agent, { authenticated: true }));
   }
+  // Token-gated (requireAuth) and in the list's wire form: no runtime, the
+  // draft and outbox in their short forms.
   res.json(archived);
 });
 
@@ -3476,6 +3566,12 @@ app.head("/api/file", (req, res) => {
 // minus svg: an svg artifact is an authored text file and opens in the editor,
 // while an svg referenced from markdown is still served as a picture.
 const IMAGE_MIMES = { svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", ico: "image/x-icon", bmp: "image/bmp", avif: "image/avif" };
+// Agent-written markup that a browser would run: served with a CSP sandbox
+// (no allow-same-origin), so its scripts run in an opaque origin — never on
+// Hadron's, where they could read the token and drive every pane. Applies to
+// the artifact iframe, a direct navigation and a new tab alike.
+const ACTIVE_MIMES = new Set(["text/html", "image/svg+xml"]);
+const FILE_SANDBOX_CSP = "sandbox allow-scripts allow-popups allow-forms allow-downloads";
 
 app.get("/api/file", (req, res) => {
   const filePath = resolveFilePath(req.query.path);
@@ -3492,13 +3588,14 @@ app.get("/api/file", (req, res) => {
     res.set("Last-Modified", stat.mtime.toUTCString());
     res.set("X-File-Mtime", String(stat.mtimeMs));
     res.set("X-File-Revision", fileRevision(stat));
+    res.set("X-Content-Type-Options", "nosniff");
+    const mime = IMAGE_MIMES[ext] || (ext === "html" || ext === "htm" ? "text/html" : "text/plain");
+    if (ACTIVE_MIMES.has(mime)) res.set("Content-Security-Policy", FILE_SANDBOX_CSP);
     if (IMAGE_MIMES[ext]) {
-      res.type(IMAGE_MIMES[ext]).send(readFileSync(filePath));
+      res.type(mime).send(readFileSync(filePath));
       return;
     }
-    const content = readFileSync(filePath, "utf-8");
-    const mime = ext === "html" || ext === "htm" ? "text/html" : "text/plain";
-    res.type(mime).send(content);
+    res.type(mime).send(readFileSync(filePath, "utf-8"));
   } catch (e) {
     res.status(404).json({ error: "file not found" });
   }
@@ -3542,15 +3639,24 @@ app.post("/api/file", (req, res) => {
       currentContent,
     });
   }
+  // The write lands on the file the path names after symlinks (the realpath
+  // checked above): a symlinked artifact keeps its link, and the target is
+  // replaced. The temp file is created beside the target with the target's
+  // mode bits, so an executable script or a 0600 file stays what it was.
+  let tmp = null;
   try {
-    const tmp = `${filePath}.hadron-write-${process.pid}-${Date.now()}`;
-    writeFileSync(tmp, content, "utf-8");
-    renameSync(tmp, filePath);
-    const newStat = statSync(filePath);
+    tmp = `${canonical}.hadron-write-${process.pid}-${Date.now()}`;
+    const mode = stat.mode & 0o7777;
+    writeFileSync(tmp, content, { encoding: "utf-8", mode, flag: "wx" });
+    chmodSync(tmp, mode); // the umask trimmed the create mode
+    renameSync(tmp, canonical);
+    tmp = null;
+    const newStat = statSync(canonical);
     res.set("X-File-Mtime", String(newStat.mtimeMs));
     res.set("X-File-Revision", fileRevision(newStat));
     res.json({ ok: true, mtime: newStat.mtimeMs, revision: fileRevision(newStat) });
   } catch (e) {
+    if (tmp) { try { unlinkSync(tmp); } catch {} }
     res.status(500).json({ error: "write failed" });
   }
 });
@@ -3760,12 +3866,31 @@ app.get("/api/kernels", (req, res) => {
   res.json(kernels);
 });
 
+// config.json is the workspace's launcher and kernel definition: written
+// through a temp file + rename, so a crash or a concurrent reader never sees
+// it torn (a torn config drops every launcher until it is repaired by hand).
+function writeConfigAtomic(configPath, config) {
+  const tmp = `${configPath}.${process.pid}-${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(config, null, 2));
+    renameSync(tmp, configPath);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch {}
+    throw e;
+  }
+}
+// The kernel map: runtime name → env directory (strings only).
+function validKernelMap(v) {
+  return !!v && typeof v === "object" && !Array.isArray(v) && Object.values(v).every((x) => typeof x === "string");
+}
+
 app.put("/api/kernels", (req, res) => {
+  if (!validKernelMap(req.body)) return res.status(400).json({ error: "kernels must be an object of runtime → env path strings" });
   const configPath = join(getWorkspaceDir(), ".hadron", "config.json");
   let config;
   try { config = JSON.parse(readFileSync(configPath, "utf-8")); } catch { config = { name: "workspace" }; }
   config.kernels = req.body;
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfigAtomic(configPath, config);
   res.json(config.kernels);
 });
 
@@ -3773,11 +3898,12 @@ app.put("/api/kernels", (req, res) => {
 // two callers race (each PUTs its own stale snapshot); merging HERE — inside one
 // synchronous handler on node's single thread — cannot interleave.
 app.patch("/api/kernels", (req, res) => {
+  if (!validKernelMap(req.body)) return res.status(400).json({ error: "kernels must be an object of runtime → env path strings" });
   const configPath = join(getWorkspaceDir(), ".hadron", "config.json");
   let config;
   try { config = JSON.parse(readFileSync(configPath, "utf-8")); } catch { config = { name: "workspace" }; }
   config.kernels = { ...(config.kernels || {}), ...req.body };
-  writeFileSync(configPath, JSON.stringify(config, null, 2));
+  writeConfigAtomic(configPath, config);
   res.json(config.kernels);
 });
 
@@ -4320,44 +4446,27 @@ server.on("upgrade", (request, socket, head) => {
   let url;
   try { url = new URL(request.url, `http://${request.headers.host}`); } catch { socket.destroy(); return; }
 
-  // Proxy WebSocket for marimo
+  // Proxy WebSocket for marimo / Jupyter: the same guard as the HTTP proxy —
+  // host + origin, the token (the cookie the notebook page carries), a port
+  // Hadron started a kernel on — and Hadron's credentials stripped upstream.
   const marimoMatch = url.pathname.match(/^\/marimo-proxy\/(\d+)(\/.*)?$/);
-  if (marimoMatch) {
-    if (!isAllowedHost(request.headers.host) || !isAllowedOrigin(request.headers.origin)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-    const targetPort = parseInt(marimoMatch[1]);
-    const targetPath = (marimoMatch[2] || "/") + (url.search || "");
+  const jupyterMatch = marimoMatch ? null : url.pathname.match(/^\/jupyter-proxy\/(\d+)(\/.*)?$/);
+  const nbMatch = marimoMatch || jupyterMatch;
+  if (nbMatch) {
+    const refuse = (line) => { socket.write(`HTTP/1.1 ${line}\r\n\r\n`); socket.destroy(); };
+    if (!isAllowedHost(request.headers.host) || !isAllowedOrigin(request.headers.origin)) return refuse("403 Forbidden");
+    const tok = url.searchParams.get("token") || request.headers["x-hadron-token"] || cookieToken(request);
+    if (!AUTH_TOKEN || tok !== AUTH_TOKEN) return refuse("401 Unauthorized");
+    const targetPort = Number(nbMatch[1]);
+    if (!kernelPortAllowed(targetPort)) return refuse("404 Not Found");
+    url.searchParams.delete("token");
+    const search = url.searchParams.toString() ? `?${url.searchParams}` : "";
+    const targetPath = marimoMatch
+      ? (nbMatch[2] || "/") + search
+      : `/jupyter-proxy/${targetPort}${nbMatch[2] || "/"}${search}`;
     // Rewrite the raw HTTP upgrade request to the target path/host
     const upstream = netConnect(targetPort, "127.0.0.1", () => {
-      const hdrs = { ...request.headers, host: `127.0.0.1:${targetPort}`, origin: `http://127.0.0.1:${targetPort}` };
-      let raw = `GET ${targetPath} HTTP/1.1\r\n`;
-      for (const [k, v] of Object.entries(hdrs)) raw += `${k}: ${v}\r\n`;
-      raw += "\r\n";
-      upstream.write(raw);
-      if (head.length) upstream.write(head);
-      upstream.pipe(socket);
-      socket.pipe(upstream);
-    });
-    upstream.on("error", () => socket.destroy());
-    socket.on("error", () => upstream.destroy());
-    return;
-  }
-
-  // Proxy WebSocket for Jupyter
-  const jupyterMatch = url.pathname.match(/^\/jupyter-proxy\/(\d+)(\/.*)?$/);
-  if (jupyterMatch) {
-    if (!isAllowedHost(request.headers.host) || !isAllowedOrigin(request.headers.origin)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-    const targetPort = parseInt(jupyterMatch[1]);
-    const targetPath = `/jupyter-proxy/${targetPort}${jupyterMatch[2] || "/"}${url.search || ""}`;
-    const upstream = netConnect(targetPort, "127.0.0.1", () => {
-      const hdrs = { ...request.headers, host: `127.0.0.1:${targetPort}`, origin: `http://127.0.0.1:${targetPort}` };
+      const hdrs = { ...upstreamHeaders(request.headers, targetPort), origin: `http://127.0.0.1:${targetPort}` };
       let raw = `GET ${targetPath} HTTP/1.1\r\n`;
       for (const [k, v] of Object.entries(hdrs)) raw += `${k}: ${v}\r\n`;
       raw += "\r\n";

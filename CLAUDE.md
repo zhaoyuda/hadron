@@ -69,6 +69,7 @@ test/
 - **State detection**: Every second the server reads the foreground command / alt-screen / cwd of ALL agent panes in one batched `tmux list-panes -a` (two spawns per tick total, not per agent; a third — `#{pane_title}` — only while a cursor-backend agent is live, Grok states its state in its terminal title), then `capture-pane`s each pane and pattern-matches Claude Code output to determine state (idle/working/blocked/done). Quiet panes (content unchanged for 3 captures, state not `working`) are captured only every 5th tick until the command, content, or input changes. See `server/state-detector.js`.
 - **Artifacts**: Files attached to an agent, rendered in the right panel. Paths can be absolute, `~/`-relative, or workspace-relative.
 - **Tmux namespacing**: Sessions are named `hadron-<workspace-basename>-<agent-id>` (the workspace *directory basename*, not the configurable display name) to prevent collisions between multiple Hadron instances.
+- **Auth**: a Host guard runs before every route (loopback, own addresses when bound to 0.0.0.0, `HADRON_ALLOWED_HOSTS`; else 403). Every `/api` route needs the token except GET/HEAD `/api/health` and `/api/sessions` (OPEN_API_GETS in server/index.js; the open list is the stripped `resolvedSession` form, no `runtime` ever). The token comes from `x-hadron-token`, `Authorization: Bearer`, `?token=`, or — for GET/HEAD only — the HttpOnly SameSite=Strict cookie `hadron_token_<port>` that `GET /` sets (port-scoped: two instances on one host keep their own). The page still gets `window.HADRON_TOKEN` for its fetch wrapper and WS URLs; the cookie covers `<img>`, iframes, new-tab file links and the notebook proxies. `/api/file` serves text/html and image/svg+xml with `Content-Security-Policy: sandbox allow-scripts allow-popups allow-forms allow-downloads` (opaque origin) and the HTML artifact iframe has no `allow-same-origin`. The marimo/jupyter proxies (HTTP + WS) require the cookie or token, forward only to ports in marimoProcesses/jupyterProcesses (else 404), and strip the token cookie, Authorization and X-Hadron-Token upstream.
 - **Session identity** (auto-resume): the id of the claude conversation in an agent's pane comes, in order, from claude's own session registry (`~/.claude/sessions/<pid>.json`, matched to the exact tmux pane and a live pid that is claude — `server/session-registry.js`, confidence `registry`), Hadron's own launch (`authoritative`), the operator (`hadron adopt`, `manual`), or a content-validated transcript scrape (`correlated`, refused in shared cwds). Identity and resumability are separate: a pinned id is never demoted by a scrape, but a missing transcript is refused by performResume and shown by `hadron doctor` — yellow while the transcript was never seen (claude has not written the first turn), red once it was seen and is gone (`runtime.transcriptSeen`). When the pid's start time cannot be verified (a record without `procStart`; on macOS when `ps -o lstart=` cannot be parsed; record and live start of different kinds) the match is `unverified`: it fills an empty checkpoint at scrape grade (`transcriptSeen: false`, so the missing-file drop waits for the file to have existed once) but never replaces a known id. `CLAUDE_CONFIG_DIR` relocates registry and transcripts together (`CLAUDE_CONFIG_DIR`/`CLAUDE_PROJECTS_ROOT` in session-registry.js).
 
 ## Running Hadron
@@ -122,7 +123,20 @@ npm test
 #                            changes (Usage limit → Model unavailable) refreshes blockReason after 2 snaps in a row —
 #                            { blockReason } decision, no new entry: attention not re-raised, state clock kept; a shell / non-agent /
 #                            alt-screen tick in between restarts the count, a manual override in force keeps the reason)
-#   + test-security.js      (auth, cwd policy, injection, concurrency over HTTP)
+#   + test-security.js      (auth, cwd policy, injection, concurrency over HTTP, on a private tmux socket: a foreign Host
+#                            → 403 on every route — GET /, static files, /api/file with the token — and the 0.0.0.0 bind
+#                            accepts its own IP for GET / too; every /api GET but /api/health and /api/sessions → 401
+#                            without the token (workspace, archived, whoami, orphans, kernels, browse, suggest,
+#                            resolve-path, file GET + HEAD, annotations); GET / sets hadron_token_<port>=<token>;
+#                            HttpOnly; SameSite=Strict; Path=/ (+ Secure under X-Forwarded-Proto https); /api/file reads
+#                            with the header or the cookie, another port's cookie name is 401, a POST with only the cookie
+#                            401; .html / .svg served with CSP "sandbox allow-scripts …" (no allow-same-origin) + nosniff,
+#                            the HTML artifact iframe's sandbox has no allow-same-origin; marimo/jupyter proxies: no
+#                            token 401, a port Hadron started no kernel on 404 over HTTP and WS upgrade, a throwaway
+#                            listener on that port sees zero connections; a forced-adopted session id is in no open or
+#                            token GET (sessions, whoami, archived — no `runtime` key); POST /api/file keeps 0750 / 0600
+#                            mode bits, writes through a symlink to its target with the link kept, leaves no temp file;
+#                            /api/kernels PUT/PATCH reject a non-object / non-string map (400), write config.json atomically)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
 #                            bare-shell pane is refused 409 unless force — no paste into zsh)
 #   + test-resume.js        (v0.9 auto-resume gate: checkpoint, tombstone, scrape validation; tracker

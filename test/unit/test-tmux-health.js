@@ -399,7 +399,7 @@ try {
 
   console.log("[PATCH /api/workspace landing]");
   {
-    const g0 = await (await fetch(`${BASE}/api/workspace`)).json();
+    const g0 = await (await fetch(`${BASE}/api/workspace`, { headers: { "x-hadron-token": TOKEN } })).json();
     ok(g0.landing === "chat", `a config without the key reads landing: chat — the chat view is the default landing (${g0.landing})`);
     for (const bad of [{ landing: "primary" }, { landing: true }, { landing: null }, { landing: "" }]) {
       const b = await fetch(`${BASE}/api/workspace`, { method: "PATCH", headers: H(), body: JSON.stringify(bad) });
@@ -410,7 +410,7 @@ try {
     ok(lp.status === 200 && lj.landing === "terminal", `PATCH { landing: "terminal" } → 200, echoed (${lj.landing})`);
     const disk = JSON.parse(readFileSync(join(WS, ".hadron", "config.json"), "utf-8"));
     ok(disk.landing === "terminal" && disk.groups[0] === "Workers", "persisted in .hadron/config.json, other keys kept");
-    ok((await (await fetch(`${BASE}/api/workspace`)).json()).landing === "terminal", "GET /api/workspace carries it (every browser lands on the terminal)");
+    ok((await (await fetch(`${BASE}/api/workspace`, { headers: { "x-hadron-token": TOKEN } })).json()).landing === "terminal", "GET /api/workspace carries it (every browser lands on the terminal)");
     lp = await fetch(`${BASE}/api/workspace`, { method: "PATCH", headers: H(), body: JSON.stringify({ landing: "chat" }) });
     ok(lp.status === 200 && (await lp.json()).landing === "chat", `back to chat → 200`);
   }
@@ -425,7 +425,7 @@ try {
   ok(p.status === 200 && pj.tmuxAlerts && pj.tmuxAlerts.ntfy === true, `PATCH { ntfy: true } → 200, echoed (${JSON.stringify(pj.tmuxAlerts)})`);
   const onDisk = JSON.parse(readFileSync(join(WS, ".hadron", "config.json"), "utf-8"));
   ok(onDisk.tmuxAlerts && onDisk.tmuxAlerts.ntfy === true && onDisk.groups[0] === "Workers", "persisted in .hadron/config.json, other keys kept");
-  const w = await (await fetch(`${BASE}/api/workspace`)).json();
+  const w = await (await fetch(`${BASE}/api/workspace`, { headers: { "x-hadron-token": TOKEN } })).json();
   ok(w.tmuxAlerts && w.tmuxAlerts.ntfy === true, "GET /api/workspace carries it (the View menu checkbox reads this)");
   h = await health();
   ok(h.tmux.ntfy.enabled === true, "health.tmux.ntfy.enabled follows the config");

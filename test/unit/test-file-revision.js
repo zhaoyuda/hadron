@@ -48,10 +48,10 @@ async function main() {
   writeFileSync(file, "v1");
 
   console.log("\n[revision exposure]");
-  const g1 = await fetch(`${BASE}/api/file?path=${encodeURIComponent(file)}`);
+  const g1 = await fetch(`${BASE}/api/file?path=${encodeURIComponent(file)}`, { headers: { "x-hadron-token": TOKEN } });
   const rev1 = g1.headers.get("X-File-Revision");
   ok(!!rev1, `GET exposes X-File-Revision (${rev1})`);
-  const h1 = await fetch(`${BASE}/api/file?path=${encodeURIComponent(file)}`, { method: "HEAD" });
+  const h1 = await fetch(`${BASE}/api/file?path=${encodeURIComponent(file)}`, { method: "HEAD", headers: { "x-hadron-token": TOKEN } });
   ok(h1.headers.get("X-File-Revision") === rev1, "HEAD exposes the same revision");
 
   console.log("\n[conditional write]");
