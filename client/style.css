@@ -3032,6 +3032,23 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .ci-out pre { margin: 4px 0 0; padding: 6px 8px; background: var(--bg2); border-radius: 4px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto; }
 .ci-boundary-line, .ci-turn-txt { text-align: center; color: var(--text3); font-size: 11px; }
 .ci-turn { margin: -8px 0 10px; }
+.ci-files { margin: 8px 0 4px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg2); font-size: 12px; }
+.ci-files-hd { display: flex; gap: 6px; align-items: baseline; color: var(--text2); margin-bottom: 4px; }
+.ci-files-changes { margin-left: auto; color: var(--blue); cursor: pointer; }
+.ci-files-changes:hover { text-decoration: underline; }
+.ci-files-sub { display: flex; gap: 6px; align-items: baseline; margin: 6px 0 2px; font-size: 12px; }
+.ci-files-row { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; line-height: 1.6; }
+.ci-files-st { color: var(--text3); font-size: 11px; }
+.ci-files-st.st-created { color: var(--green); }
+.ci-files-st.st-deleted { color: var(--red); }
+.ci-files-path { font-family: 'JetBrains Mono', Menlo, monospace; color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ci-files-path.ci-link { cursor: pointer; }
+.ci-files-path.ci-link:hover { color: var(--blue); text-decoration: underline; }
+.ci-files-n { font-family: 'JetBrains Mono', Menlo, monospace; font-size: 11px; white-space: nowrap; }
+.ci-files-n .ci-add { color: var(--green); }
+.ci-files-n .ci-del { color: var(--red); }
+.ci-files-more { color: var(--blue); cursor: pointer; margin-top: 2px; }
+.ci-files-note { margin-top: 2px; font-size: 11px; }
 .ci-boundary { font-size: 12px; text-align: center; }
 .ci-boundary .ci-md { text-align: left; margin-top: 6px; }
 .ci-code { margin: 8px 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--bg2); }

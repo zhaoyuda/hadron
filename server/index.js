@@ -1455,9 +1455,9 @@ function conversationFor(s) {
     : c && c.sid === sid && c.conv.dialect === dialect ? c.file
     : (dialect === "pi" ? piStore() : codexStore()).file(s.cwd, sid);
   // Pi and codex write the file with the first turn — until then, nothing to read.
-  if (!file) return { conv: createConversation({ dialect }), file: null, conversationId: conversationIdFor(sid), readable: false, missing: true };
+  if (!file) return { conv: createConversation({ dialect, cwd: s.cwd }), file: null, conversationId: conversationIdFor(sid), readable: false, missing: true };
   if (!c || c.file !== file) {
-    c = { file, sid, conv: createConversation({ dialect }) };
+    c = { file, sid, conv: createConversation({ dialect, cwd: s.cwd }) };
     c.conv.generation = Math.max(Date.now(), (conversationCaches.get(s.id)?.conv.generation ?? 0) + 1);
     conversationCaches.set(s.id, c);
     if (conversationCaches.size > CONVERSATION_CACHE_MAX) { // least recently used goes

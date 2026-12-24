@@ -67,7 +67,10 @@ const CHAT_RULES = {
   agentMessage: { compact: "line",   standard: "line",  verbose: "open" }, // `hadron message` from another agent
   longPrompt:   { compact: "clamp",  standard: "clamp", verbose: "open" }, // the operator's own long prompt / paste
   output:       { compact: "line",   standard: "line",  verbose: "open" }, // slash-command output over CHAT_INLINE_OUTPUT
+  turnFiles:    { compact: "clamp",  standard: "clamp", verbose: "clamp" }, // a "files changed" card's rows past CHAT_TURN_FILES_SHOWN
+  turnSubagents: { compact: "hidden", standard: "line", verbose: "line" }, // a finished turn whose only changes went through subagents
 };
+const CHAT_TURN_FILES_SHOWN = 8;     // rows of a files card drawn before "and N more"
 const CHAT_CLAMP_LINES = 12, CHAT_CLAMP_CHARS = 1500;
 const CHAT_AGENT_MSG_SHORT = 3;      // an agent message this short is drawn whole
 const CHAT_INLINE_OUTPUT = { lines: 2, chars: 300 }; // command output this small is one inline line
@@ -117,7 +120,7 @@ function renderChatView(el, s) {
   if (typeof perfMark === "function") perfMark("chat open");
   // Chat load: opened → first items drawn, when nothing was held for it yet.
   let loadT0 = m.items.size ? null : performance.now();
-  el.innerHTML = `<div class="chat">
+  el.innerHTML = `<div class="chat" data-chat-sid="${esc(sessionId)}">
     <div class="chat-hdr"><span class="chat-title"></span><span class="chat-note"></span><span class="chat-density" role="group" aria-label="How much of the work to show">${CHAT_DENSITIES.map((d) => `<span class="chat-dens${d === chatDensity ? " on" : ""}" data-d="${d}" role="button" tabindex="0" title="${esc(CHAT_DENSITY_TITLE[d])}">${CHAT_DENSITY_LABEL[d]}</span>`).join("")}</span></div>
     <div class="chat-banner" hidden></div>
     <div class="chat-scroll"><div class="chat-earlier" hidden></div><div class="chat-list"></div><div class="chat-live" hidden></div></div>
@@ -536,8 +539,14 @@ const CHAT_QUIET_TEXT = 600;
 // Items drawn as nothing never count: a turn without a long duration, a queue
 // dequeue, the second copy of a notification (claude records it twice: in its
 // queue and as the prompt it became).
+// A turn that changed files always draws (its files card); one whose only
+// changes went through subagents draws its line unless CHAT_RULES.turnSubagents hides it.
+function chatTurnFilesShown(it) {
+  return !!it.files && !(chatTurnSubagentsOnly(it.files) && chatRule("turnSubagents") === "hidden");
+}
+function chatTurnSubagentsOnly(f) { return !(Array.isArray(f.list) && f.list.length); }
 function chatHidden(it) {
-  return (it.kind === "turn" && !(it.durationMs >= CHAT_TURN_SHOWN_MS)) || (it.kind === "queue" && (it.op !== "enqueue" || it.dup)) || (it.kind === "notice" && it.dup);
+  return (it.kind === "turn" && !(it.durationMs >= CHAT_TURN_SHOWN_MS) && !chatTurnFilesShown(it)) || (it.kind === "queue" && (it.op !== "enqueue" || it.dup)) || (it.kind === "notice" && it.dup);
 }
 
 // Fold pass over the drawn list: an auto turn (a notification that arrives
@@ -645,14 +654,9 @@ const CHAT_KIND_WORDS = {
   agent: (n) => `ran ${n === 1 ? "a subagent" : `${n} subagents`}`,
   other: (n) => `used ${n === 1 ? "a tool" : `${n} tools`}`,
 };
-function chatLineCount(t) { return typeof t === "string" && t ? t.split("\n").length : 0; }
-// codex's FileChange diff: hunks only (no ---/+++ file headers), so every
-// line starting + or − is a changed line.
-function chatDiffCount(d) {
-  let add = 0, del = 0;
-  for (const l of String(d || "").split("\n")) { if (l[0] === "+") add++; else if (l[0] === "-") del++; }
-  return { add, del };
-}
+// Line counts come from client/tool-lines.js (shared with the server's
+// per-turn file list): one counter for every "+N −M" in the chat.
+const chatToolLines = globalThis.hadronToolLines;
 function chatGroupSummary(tools, sess) {
   const counts = new Map(), edited = new Set();
   let add = 0, del = 0, failed = 0;
@@ -660,10 +664,8 @@ function chatGroupSummary(tools, sess) {
     const k = CHAT_TOOL_KIND[b.name] || "other", i = b.input || {};
     if (k === "edit") {
       edited.add(i.file_path || i.notebook_path || b.id);
-      if (b.name === "Edit" && typeof i.unified_diff === "string") { const c = chatDiffCount(i.unified_diff); add += c.add; del += c.del; }
-      else if (b.name === "Edit") { add += chatLineCount(i.new_string); del += chatLineCount(i.old_string); }
-      else if (b.name === "Write") add += chatLineCount(i.content);
-      else if (b.name === "MultiEdit" && Array.isArray(i.edits)) for (const e of i.edits) { add += chatLineCount(e && e.new_string); del += chatLineCount(e && e.old_string); }
+      const c = chatToolLines.toolLineDelta(b.name, i);
+      if (c) { add += c.add; del += c.del; }
     } else counts.set(k, (counts.get(k) || 0) + 1);
     if (b.result && b.result.isError) failed++;
   }
@@ -817,8 +819,9 @@ function chatItemEl(m, it) {
       div.innerHTML = `<div class="ci-boundary-line">— context compacted${it.trigger ? ` (${esc(it.trigger)})` : ""}${it.preTokens ? ` · ${esc(String(Math.round(it.preTokens / 1000)))}k tokens before` : ""} —</div>`;
       break;
     case "turn":
-      div.innerHTML = chatHidden(it) ? "" : `<div class="ci-turn-txt">turn · ${esc(chatDuration(it.durationMs))}</div>`;
-      if (chatHidden(it)) div.hidden = true;
+      if (chatHidden(it)) { div.hidden = true; break; }
+      if (chatTurnFilesShown(it)) div.append(chatTurnFilesCard(m, it, sess));
+      if (it.durationMs >= CHAT_TURN_SHOWN_MS) div.insertAdjacentHTML("beforeend", `<div class="ci-turn-txt">turn · ${esc(chatDuration(it.durationMs))}</div>`);
       break;
     case "notice": {
       // A background task reporting back (claude's <task-notification>): one
@@ -958,6 +961,122 @@ function chatDuration(ms) { const s = Math.round(ms / 1000); return s >= 60 ? `$
 function chatMarkdown(text) {
   const plain = () => `<pre class="md-plain">${esc(text)}</pre>`;
   try { return typeof mdRender === "function" ? mdRender(text) : plain(); } catch { return plain(); }
+}
+
+// The "files changed" card at the end of a finished turn — `files` on the turn
+// item, computed by the server (conversation.js turnFiles): {list [{path,
+// status, add, del, from?, approx?}], total, truncated?, partial?, subagents?}.
+// An empty list (only subagent calls) is one dim line instead of a card.
+// Every value goes in through textContent.
+function chatTurnFilesCard(m, it, sess) {
+  const f = it.files, list = Array.isArray(f.list) ? f.list : [];
+  const changes = document.createElement("span");
+  changes.className = "ci-files-changes";
+  changes.textContent = "⎇ Changes";
+  changes.title = "Open the Changes view (git's picture of the agent's folder)";
+  changes.hidden = m.git !== true;
+  changes.addEventListener("click", () => { if (typeof switchTab === "function") switchTab("changes"); });
+  chatGitProbe(m);
+  if (!list.length) {
+    // Only subagent calls changed anything: one dim line, no "Files changed" header.
+    const line = document.createElement("div");
+    line.className = "ci-files-sub ci-dim";
+    const n = f.subagents || 0, txt = document.createElement("span");
+    txt.textContent = `${n} subagent ${n === 1 ? "call" : "calls"} — files they wrote are not listed `;
+    line.append(txt, changes);
+    return line;
+  }
+  const card = document.createElement("div");
+  card.className = "ci-files";
+  const hd = document.createElement("div");
+  hd.className = "ci-files-hd";
+  const title = document.createElement("span");
+  title.textContent = f.partial ? "Files changed in the loaded part of this turn" : "Files changed";
+  const n = document.createElement("span");
+  n.className = "ci-dim";
+  n.textContent = ` · ${f.total || list.length}`;
+  hd.append(title, n);
+  if (f.partial) hd.title = "The turn started before the part of the conversation read so far — Load earlier completes the list";
+  hd.append(changes);
+  card.append(hd);
+  const key = `${it.id}:files`, rule = chatRule("turnFiles");
+  const all = chatIsOpen(m, key, rule === "clamp" ? "line" : rule);
+  const long = list.length > CHAT_TURN_FILES_SHOWN;
+  const shown = all || !long ? list : list.slice(0, CHAT_TURN_FILES_SHOWN);
+  for (const r of shown) card.append(chatTurnFileRow(r, sess));
+  if (long) {
+    const more = document.createElement("div");
+    more.className = "ci-files-more";
+    more.setAttribute("role", "button");
+    more.tabIndex = 0;
+    more.textContent = all ? "Show less" : `and ${list.length - shown.length} more`;
+    // A hand action: the tail-follow does not snap the reader down for it.
+    const toggle = () => { chatHandSet(m, key, !all); m.handAt = Date.now(); card.replaceWith(chatTurnFilesCard(m, it, sess)); };
+    more.addEventListener("click", toggle);
+    more.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+    card.append(more);
+  }
+  const notes = [];
+  if (f.truncated && f.total > list.length) notes.push(`${f.total - list.length} more not listed`);
+  if (f.subagents) notes.push(`${f.subagents} subagent ${f.subagents === 1 ? "call" : "calls"} — their writes are not listed`);
+  if (notes.length) {
+    const nt = document.createElement("div");
+    nt.className = "ci-files-note ci-dim";
+    nt.textContent = notes.join(" · ");
+    card.append(nt);
+  }
+  return card;
+}
+const CHAT_FILE_STATUS = { edited: "edited", created: "created", deleted: "deleted", moved: "moved" };
+// A path as written (Pi writes paths relative to its folder) → absolute, when
+// it can be; a relative path climbing out with ".." stays unresolved.
+function chatAbsPath(p, sess) {
+  if (typeof p !== "string" || !p) return null;
+  if (p.startsWith("/")) return p;
+  if (!sess || !sess.cwd || p.split("/").includes("..")) return null;
+  return sess.cwd.replace(/\/+$/, "") + "/" + p.replace(/^\.\//, "");
+}
+function chatTurnFileRow(r, sess) {
+  const row = document.createElement("div");
+  row.className = "ci-files-row";
+  const st = document.createElement("span");
+  st.className = `ci-files-st${r.status ? ` st-${CHAT_FILE_STATUS[r.status] || "x"}` : ""}`;
+  st.textContent = CHAT_FILE_STATUS[r.status] || "";
+  const abs = chatAbsPath(r.path, sess);
+  const path = document.createElement("span");
+  path.className = "ci-files-path";
+  path.textContent = abs ? chatRelPath(abs, sess) : String(r.path || "");
+  if (r.from) path.title = `moved from ${r.from}`;
+  if (abs && r.status !== "deleted" && chatPathLinkable(abs, sess)) {
+    path.classList.add("ci-link");
+    path.dataset.openPath = abs;
+    path.title = `Open ${abs}${r.from ? ` (moved from ${r.from})` : ""}`;
+    path.addEventListener("click", () => { if (typeof switchTab === "function") switchTab(`file:${abs}`); });
+  }
+  const nums = document.createElement("span");
+  nums.className = "ci-files-n";
+  const add = Number(r.add) || 0, del = Number(r.del) || 0;
+  if (add || del) {
+    const a = document.createElement("span"); a.className = "ci-add"; a.textContent = `${r.approx ? "≈" : ""}+${add}`;
+    const d = document.createElement("span"); d.className = "ci-del"; d.textContent = ` −${del}`;
+    nums.append(a, d);
+  }
+  row.append(st, path, nums);
+  return row;
+}
+// Whether the agent's folder is a git repo (the Changes view has something to
+// show), asked when a card is built: a yes is kept for the chat model, a no or
+// a failed request is asked again after CHAT_GIT_RETRY_MS (a later `git init`
+// shows "⎇ Changes"), never more often.
+const CHAT_GIT_RETRY_MS = 60000;
+function chatGitProbe(m) {
+  if (m.git === true || m.gitAsking || Date.now() - (m.gitAt || 0) < CHAT_GIT_RETRY_MS) return;
+  m.gitAsking = true;
+  m.gitAt = Date.now();
+  fetch(`/api/sessions/${encodeURIComponent(m.sessionId)}/changes`).then((r) => (r.ok ? r.json() : null)).then((j) => {
+    m.git = !!(j && j.root);
+    if (m.git) document.querySelectorAll(".ci-files-changes").forEach((el) => { if (el.closest(`[data-chat-sid]`)?.dataset.chatSid === m.sessionId) el.hidden = false; });
+  }).catch(() => { m.git = false; }).finally(() => { m.gitAsking = false; });
 }
 
 const CHAT_PATH_TOOLS = new Set(["Edit", "Write", "Read", "MultiEdit", "NotebookEdit", "Delete"]);
