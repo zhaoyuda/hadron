@@ -1017,6 +1017,7 @@ function chatToolHtml(m, b, it, sess) {
 }
 
 // Code blocks in assistant markdown get a sticky header: language + Copy.
+const CHAT_RUN_REFUSED = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
 function chatDecorateCode(root) {
   root.querySelectorAll("pre").forEach((pre) => {
     if (!pre.closest(".ci-md")) return;
@@ -1031,8 +1032,12 @@ function chatDecorateCode(root) {
     // it in this session: ▷ Run sends it through the outbox exactly as typed —
     // when claude is at its prompt. Claude's bash mode gives the command no
     // input, so a password prompt cannot be answered there (Primary can).
+    // mdSanitize rebuilds every <pre> as plain text, so the text drawn is the
+    // text Copy and Run read; Run is offered only for one printable line — no
+    // control, bidi-override or zero-width character that would make the
+    // command typed differ from the command seen.
     const raw = (code || pre).textContent.trim();
-    const bang = /^![^\n]+$/.test(raw) ? raw : null;
+    const bang = /^![^\n]+$/.test(raw) && !CHAT_RUN_REFUSED.test(raw) ? raw : null;
     hd.innerHTML = `<span class="ci-code-lang">${esc(lang || "text")}</span><span class="ci-code-acts">${bang ? `<span class="ci-code-run" title="${esc(`Run in this session: ${bang}`)}">▷ Run</span>` : ""}<span class="ci-code-copy" title="Copy code">Copy</span></span>`;
     if (bang) hd.querySelector(".ci-code-run").addEventListener("click", (e) => {
       const comp = chatComposerOf.get(e.target.closest(".chat"));
@@ -1755,7 +1760,7 @@ function chatComposer(el, m, sessionId, { list }) {
           + (pc.connected && !list.length ? `<div class="chat-menu-note">Pi lists no models it has credentials for.</div>` : "")
           + `<div class="chat-menu-note">Switches Pi's model for this session.</div>`;
       } else {
-        rows = (pc.levels || []).map((e) => `<div class="chat-menu-row${pc.thinking === e ? " chat-menu-cur" : ""}" data-v="${esc(e)}">${chatCap(e)}</div>`).join("")
+        rows = (pc.levels || []).map((e) => `<div class="chat-menu-row${pc.thinking === e ? " chat-menu-cur" : ""}" data-v="${esc(e)}">${esc(chatCap(e))}</div>`).join("")
           + `<div class="chat-menu-note">Pi's thinking level for this session (clamped to what the model supports).</div>`;
       }
     } else if (sess()?.backend === "codex") {

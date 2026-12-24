@@ -97,7 +97,9 @@ PORT=3001 node server/index.js ~/work &    # port 3001
 # failure and hid the rest); exit non-zero if any suite failed. New suites go in
 # its SUITES list and here.
 npm test
-#   = test-state-eval.js   (detectState snapshot fixtures; a background shell at an empty prompt is idle
+#   = test-state-eval.js   (detectState snapshot fixtures; substatus durations carry only the spinner's time shape
+#                            (durationShape: "8s", "1m 30s", ≤ 16 chars — anything else in the parentheses, e.g. a quoted
+#                            "Compacting … (<img onerror>)", is null; every fixture's duration is a time); a background shell at an empty prompt is idle
 #                            with substatus {type:"shell",count} — not working — and a permission dialog
 #                            with a shell in the chrome is blocked; an API error's blockReason names what to DO —
 #                            "Login needed" / "Usage limit" / "Model unavailable" / "Context full" (claude's own
@@ -1070,9 +1072,14 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            new conversation, never a blank one); a server-side cache rebuild (HADRON_CONVERSATION_IDLE_MS=1500
 #                            in the test, prod 2 h; a fresh cache's generation is seeded from the clock, index.js
 #                            conversationFor) is a new generation → fresh last page + "Load earlier", nothing silently extended
-#                            past a hole; markdown goes through markdown.js mdRender = marked + mdSanitize (DOMParser walk:
-#                            script/iframe/object/style/form dropped, on* handlers and javascript:/data: URLs stripped, data:image/
-#                            on <img> kept) for the chat AND the .md artifact preview — a reply quoting <img onerror> / <script> /
+#                            past a hole; markdown goes through markdown.js mdRender = marked + mdSanitize (an ALLOWLIST: parsed
+#                            in an inert DOMParser document, a new tree built in a second one from MD_ALLOW elements/attributes only,
+#                            serialised once; SVG/MathML and MD_DROP_SUBTREE (script, style, iframe, form fields, media…) go with their
+#                            subtree, other unknown elements are unwrapped; no on*, id, name, style, hidden, srcset; href/src only
+#                            http/https/relative/#, mailto on links, data:image/(png|jpeg|gif|webp) on <img>; class only
+#                            language-X on code and "dataframe" on a table; every <pre> rebuilt as <pre><code> plain text, then
+#                            hljs-highlighted — what a block draws is what Copy and ▷ Run read) for the chat, the .md artifact
+#                            preview and notebook markdown cells / text/html outputs (M39) — a reply quoting <img onerror> / <script> /
 #                            [x](javascript:) renders inert; an open Thinking survives its message's rev moving (m.open keyed
 #                            `<id>:think:<i>`); an unchanged tick never scrolls; Standard after Verbose closes the hand-opened card too; the density persists
 #                            in the ui state; chatModels is an LRU of 6 pictures; a path is offered as a link only under the
@@ -1173,6 +1180,22 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            the bar shows "gpt-6.1-sol" / "High", pickers off with "switch … in its terminal", the menu has no
 #                            rows, the composer says "Message codex"; a codex agent whose rollout is not there yet says "waiting
 #                            for codex's first turn")
+#   + test/e2e/m39-hostile-content.js (hostile content drawn as text: a transcript, an .md artifact and an .ipynb seeded with
+#                            SVG set/animate href, <img name=getElementById> clobbering, on* handlers, javascript:/vbscript:/data:text
+#                            links (case, entity, whitespace, newline forms), <noscript>/<math> mutation shapes, hidden/styled text,
+#                            a <pre> with a hidden span, a bidi `!` line → window.__pwned never set, no dialog, every hostile link
+#                            clicked; no svg/math/script/style/form, on*, id/name/style/hidden/srcset or script URL in the chat or the
+#                            preview; a hidden-span <pre> draws all its text and ▷ Run names exactly it, a bidi line gets no Run;
+#                            legit markdown still renders (table, task list, ```js with language-js + hljs spans, https/mailto/
+#                            relative links — a relative link still opens its tab —, a data:image/png image, details); the pinned CDN
+#                            scripts load with their SRI hashes; notebook: a markdown cell renders through mdRender with its <script>
+#                            inert, a text/html DataFrame shows as table.dataframe, image/svg+xml (onload + <script>) is an
+#                            <img src=data:image/svg+xml…>, application/javascript shows its text/plain; deck card: icon /
+#                            blockReason PATCHed as markup show as text, a state PATCHed as an attribute break-out builds none
+#                            (knownState), a pane printing "✢ Compacting conversation… (<img onerror>)" under node reads
+#                            "compacting" with no element on the card; the dashboard paints after a reload; vim on a file named
+#                            `x$(touch PWNED).md` opens it (shellQuote: one single-quoted word, a control char in the path → the
+#                            text editor) and no PWNED file appears)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

@@ -3,50 +3,113 @@
 // openTextEditor) and opt-in vim (openVimEditor/closeVimEditor/activeEditors), routed by the
 // "hadron-editor" localStorage pref (editorPref). Reads app.js helpers (esc, getLanguageFromPath,
 // activeSessionId, wsTokenParam) and CDN globals (marked, hljs, Terminal, FitAddon) at call time.
-// Configure marked with highlight.js integration
-if (typeof marked !== 'undefined') {
-  marked.setOptions({
-    breaks: true,
-    gfm: true,
-    highlight: function(code, lang) {
-      if (typeof hljs !== 'undefined' && lang && hljs.getLanguage(lang)) {
-        return hljs.highlight(code, { language: lang }).value;
-      }
-      return code;
-    },
+// marked: GitHub-flavoured, single newlines as <br>. Code highlighting is done
+// by mdSanitize on the sanitised tree (marked has no highlight hook).
+if (typeof marked !== 'undefined') marked.setOptions({ breaks: true, gfm: true });
+
+// Markdown and notebook HTML → HTML through an ALLOWLIST sanitizer. marked
+// ships none, and the dashboard origin holds the API token: a transcript (chat
+// view), a .md artifact or a notebook output quoting fetched/hostile content
+// must never run script, clobber `document`/`window` properties (no `id`/`name`
+// survives) or hide text from the reader (no `style`/`hidden`). The input is
+// parsed into an inert DOMParser document (nothing executes or loads there) and
+// a NEW tree is built in a second inert document from the allowed elements and
+// attributes only; it is serialised once. Elements outside the allowlist are
+// unwrapped (their text stays), except the ones in MD_DROP_SUBTREE and every
+// non-HTML namespace (SVG, MathML), which go with their whole subtree. URLs:
+// http, https, mailto, relative and #fragment on links and images, plus
+// data:image/(png|jpeg|gif|webp) on an <img>. Every <pre> is rebuilt as
+// <pre><code> holding its plain text (the language class kept): what a code
+// block shows is exactly what Copy and ▷ Run read. Code with a known language
+// is highlighted afterwards from that text (hljs escapes it).
+const MD_ALLOW = {
+  H1: [], H2: [], H3: [], H4: [], H5: [], H6: [], P: [], BR: [], HR: [], DIV: [], SPAN: [],
+  EM: [], STRONG: [], B: [], I: [], U: [], S: [], DEL: [], INS: [], MARK: [], SMALL: [], Q: [], ABBR: ["title"],
+  CODE: [], KBD: [], SAMP: [], VAR: [], SUB: [], SUP: [], BLOCKQUOTE: [],
+  UL: [], OL: ["start"], LI: [], DL: [], DT: [], DD: [],
+  TABLE: ["class"], CAPTION: [], THEAD: [], TBODY: [], TFOOT: [], TR: [],
+  TH: ["align", "colspan", "rowspan"], TD: ["align", "colspan", "rowspan"],
+  A: ["href", "title"], IMG: ["src", "alt", "title", "width", "height"],
+  DETAILS: ["open"], SUMMARY: [], INPUT: [],
+};
+const MD_DROP_SUBTREE = new Set(["SCRIPT", "STYLE", "TEMPLATE", "IFRAME", "FRAME", "FRAMESET", "OBJECT", "EMBED", "APPLET",
+  "NOSCRIPT", "NOEMBED", "NOFRAMES", "XMP", "PLAINTEXT", "TEXTAREA", "SELECT", "OPTION", "TITLE", "HEAD", "META", "LINK", "BASE",
+  "AUDIO", "VIDEO", "SOURCE", "TRACK", "CANVAS", "MAP", "AREA", "PORTAL", "DIALOG", "SLOT"]);
+const MD_HTML_NS = "http://www.w3.org/1999/xhtml";
+function mdUrlOk(value, isImg) {
+  const v = String(value).replace(/[\u0000-\u0020\u007f-\u009f\u00ad\u200b-\u200f\u2028\u2029\u2060\ufeff]/g, "").toLowerCase();
+  const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v);
+  if (!scheme) return true; // relative, #fragment, //host
+  if (["http", "https"].includes(scheme[1])) return true;
+  if (!isImg) return scheme[1] === "mailto";
+  return /^data:image\/(png|jpeg|gif|webp)[;,]/.test(v);
+}
+function mdCleanAttrs(src, out, tag) {
+  for (const name of MD_ALLOW[tag]) {
+    if (!src.hasAttribute(name)) continue;
+    const v = src.getAttribute(name);
+    if (name === "href" || name === "src") { if (!mdUrlOk(v, tag === "IMG")) continue; }
+    else if (name === "class") { if (v.trim() !== "dataframe") continue; } // pandas' DataFrame tables
+    else if (name === "align") { if (!/^(left|right|center)$/i.test(v)) continue; }
+    else if (name === "start" || name === "colspan" || name === "rowspan" || name === "width" || name === "height") { if (!/^\d{1,5}$/.test(v)) continue; }
+    out.setAttribute(name, v);
+  }
+}
+function mdCleanPre(src, doc) {
+  const pre = doc.createElement("pre");
+  const code = doc.createElement("code");
+  const first = src.querySelector("code");
+  const lang = first && (first.getAttribute("class") || "").match(/(?:^|\s)language-([\w+#.-]{1,40})(?=\s|$)/);
+  if (lang) code.setAttribute("class", `language-${lang[1]}`);
+  code.textContent = src.textContent;
+  pre.appendChild(code);
+  return pre;
+}
+// Nesting past MD_MAX_DEPTH is kept as its text (a hostile 100k-deep tree must
+// not overflow the stack and take the whole preview down).
+const MD_MAX_DEPTH = 200;
+function mdCleanChildren(src, out, doc, depth = 0) {
+  if (depth > MD_MAX_DEPTH) { out.appendChild(doc.createTextNode(src.textContent)); return; }
+  for (const n of src.childNodes) {
+    if (n.nodeType === 3) { out.appendChild(doc.createTextNode(n.data)); continue; }
+    if (n.nodeType !== 1) continue; // comments, processing instructions
+    if (n.namespaceURI !== MD_HTML_NS) continue; // SVG / MathML: the whole subtree goes
+    const tag = n.tagName.toUpperCase();
+    if (MD_DROP_SUBTREE.has(tag)) continue;
+    if (tag === "PRE") { out.appendChild(mdCleanPre(n, doc)); continue; }
+    if (tag === "INPUT") {
+      // GFM task lists: a disabled checkbox, nothing else.
+      if ((n.getAttribute("type") || "").toLowerCase() !== "checkbox") continue;
+      const box = doc.createElement("input");
+      box.setAttribute("type", "checkbox");
+      box.setAttribute("disabled", "");
+      if (n.hasAttribute("checked")) box.setAttribute("checked", "");
+      out.appendChild(box);
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(MD_ALLOW, tag)) { mdCleanChildren(n, out, doc, depth + 1); continue; } // unwrap
+    const el = doc.createElement(tag.toLowerCase());
+    mdCleanAttrs(n, el, tag);
+    mdCleanChildren(n, el, doc, depth + 1);
+    out.appendChild(el);
+  }
+}
+function mdHighlight(root) {
+  if (typeof hljs === "undefined") return;
+  root.querySelectorAll("pre > code[class^='language-']").forEach((code) => {
+    const lang = code.getAttribute("class").slice(9);
+    const text = code.textContent;
+    if (text.length > 200000 || !hljs.getLanguage(lang)) return;
+    try { code.innerHTML = hljs.highlight(text, { language: lang, ignoreIllegals: true }).value; } catch {}
   });
 }
-
-// Markdown → HTML through a DOM sanitizer. marked ships none, and the dashboard
-// origin holds the API token: a transcript (chat view) or a .md artifact quoting
-// fetched/hostile content must never run script here. Active elements are
-// dropped, on* handlers and javascript:/data: URLs stripped (data:image/ on an
-// <img> stays — markdown previews embed images that way). Parsing happens in an
-// inert DOMParser document, so nothing executes on the way through.
-const MD_DROP_TAGS = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED", "FRAME", "FRAMESET", "LINK", "META", "BASE", "STYLE", "FORM", "TEMPLATE", "APPLET", "NOSCRIPT"]);
-const MD_URL_ATTRS = new Set(["href", "src", "xlink:href", "action", "formaction", "poster", "data", "background", "cite", "longdesc", "usemap"]);
 function mdSanitize(html) {
-  const doc = new DOMParser().parseFromString(String(html), "text/html");
-  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT);
-  const drop = [];
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    const tag = n.tagName.toUpperCase();
-    if (MD_DROP_TAGS.has(tag)) { drop.push(n); continue; }
-    for (const a of [...n.attributes]) {
-      const name = a.name.toLowerCase();
-      // style= is dropped whole: a fixed full-viewport layer from transcript or
-      // artifact text would cover the dashboard (clickjacking, no script needed).
-      if (name.startsWith("on") || name === "srcdoc" || name === "style") { n.removeAttribute(a.name); continue; }
-      if (!MD_URL_ATTRS.has(name)) continue;
-      const v = a.value.replace(/[\u0000-\u0020\u007f-\u009f\u200b-\u200f\u2028\u2029\ufeff]/g, "").toLowerCase();
-      const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v);
-      if (!scheme) continue;
-      const okImage = name === "src" && tag === "IMG" && /^data:image\/(png|jpe?g|gif|webp|bmp|avif)[;,]/.test(v);
-      if (!["http", "https", "mailto", "tel"].includes(scheme[1]) && !okImage) n.removeAttribute(a.name);
-    }
-  }
-  for (const n of drop) n.remove();
-  return doc.body.innerHTML;
+  const parsed = new DOMParser().parseFromString(String(html), "text/html");
+  const doc = document.implementation.createHTMLDocument("");
+  const root = doc.createElement("div");
+  mdCleanChildren(parsed.body, root, doc);
+  mdHighlight(root);
+  return root.innerHTML;
 }
 function mdRender(text) {
   const src = String(text == null ? "" : text);
@@ -315,7 +378,21 @@ function toggleEditMode(container) {
   }
 }
 
+// One POSIX shell word for the vim command typed into the editor's shell: the
+// whole value in single quotes, an embedded ' as '\'' — no $( ), backquote or
+// variable expands inside. A path holding a control character (a newline would
+// be an Enter keystroke) never reaches the shell: openVimEditor refuses it.
+function shellQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+const VIM_PATH_REFUSED = /[\u0000-\u001f\u007f]/;
+
 function openVimEditor(container, filePath, showToggle = true) {
+  if (VIM_PATH_REFUSED.test(String(filePath))) {
+    openTextEditor(container, filePath, showToggle);
+    editorHint(container, "This file name holds a control character — opened in the text editor (vim is typed into a shell).", 6000);
+    return;
+  }
   const shellName = `vim-${Date.now()}`;
 
   if (showToggle) {
@@ -366,7 +443,7 @@ function openVimEditor(container, filePath, showToggle = true) {
         editorWs.send(JSON.stringify({ type: "resize", cols: editorTerm.cols, rows: editorTerm.rows }));
         // Send vim command after a short delay for shell to be ready
         setTimeout(() => {
-          editorWs.send(JSON.stringify({ type: "input", data: `while true; do vim -n "${filePath}"; done\r` }));
+          editorWs.send(JSON.stringify({ type: "input", data: `while true; do vim -n -- ${shellQuote(filePath)}; done\r` }));
         }, 300);
       }
     });

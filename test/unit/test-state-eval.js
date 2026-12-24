@@ -416,6 +416,36 @@ for (const [line, want] of [
   else { console.log(`  ✗ FAIL: wrapped-later tail → ${JSON.stringify(w)}`); failed++; }
 }
 
+// Substatus fields are pane text drawn on the dashboard: a duration is carried
+// only in the spinner's time shape ("8s", "1m 30s", ≤ 16 chars), anything else
+// in the parentheses is null — "Compacting … (<img onerror=…>)" printed by any
+// program's output never reaches a card.
+console.log("\n[substatus shape]");
+for (const [line, type, want, label] of [
+  ["✢ Compacting conversation… (8s)", "compacting", "8s"],
+  ["✢ Compacting conversation… (1m 30s · ↓ 2.1k tokens)", "compacting", "1m 30s"],
+  ["✢ Compacting conversation… (<img src=x onerror=window.__pwned=1>)", "compacting", null, "hostile compacting parentheses → null"],
+  ["✢ Compacting conversation… (8s<script>)", "compacting", null, "time + markup → null"],
+  ["✢ Compacting conversation…", "compacting", null],
+  ["✻ Propagating… (12s · ↓ 3.4k tokens)", "streaming", "12s"],
+  ["✻ Propagating… (<b>x</b> · ↓ 3.4k tokens)", "streaming", null, "hostile propagating → null"],
+  ["✻ Pondering… (2m 5s · ↓ 1.2k tokens)", "thinking", "2m 5s"],
+]) {
+  const got = detectState(["● working", line, "", "  ⏵⏵ bypass permissions on"], {});
+  const sub = got.substatus || {};
+  if (got.state === "working" && sub.type === type && (sub.duration ?? null) === want) { console.log(`  ✓ ${label || line} → ${JSON.stringify(sub.duration ?? null)}`); passed++; }
+  else { console.log(`  ✗ FAIL: ${label || line} → ${JSON.stringify(got)} (want ${type} duration ${JSON.stringify(want)})`); failed++; }
+}
+{
+  let bad = 0;
+  for (const f of readdirSync(FIXTURES_DIR).filter((x) => x.endsWith(".txt"))) {
+    const sub = detectState(readFileSync(join(FIXTURES_DIR, f), "utf-8").split("\n"), {}).substatus;
+    const d = sub && sub.duration;
+    if (d != null && !/^\d+[smh](?: ?\d+[smh]){0,2}$/.test(d)) { bad++; console.log(`  ✗ FAIL: fixture ${f} duration ${JSON.stringify(d)}`); }
+  }
+  if (!bad) { console.log("  ✓ every state fixture: a duration, when read, is a time"); passed++; } else failed += bad;
+}
+
 // contextFromPane — claude's own meter, printed only near the limit in each of
 // its three phrasings, always BELOW the input box: only the bottom 16 rows are
 // read and only those under the last `❯` prompt line, so a reply that quotes

@@ -465,8 +465,8 @@ function renderWorkHeader() {
       const artCls = isArtifact ? " wh-tab-art" : "";
       const artData = isArtifact ? ` data-art-type="${esc(tab.type || 'file')}" data-art-value="${esc(tab.value || '')}"` : "";
       // The landing tab has no ×: closing it would only land on itself.
-      const xHtml = tab.id === landingTab() && layoutMode === "tabs" ? "" : `<span class="wh-tab-x" data-close-tab="${tab.id}">×</span>`;
-      tabsHtml += `<div class="wh-tab${artCls}${isActive}${hasDraft}" data-tab="${tab.id}"${artData} title="${esc(tab.label)}">${iconHtml}<span class="wh-tab-label">${esc(tab.label)}</span>${xHtml}</div>`;
+      const xHtml = tab.id === landingTab() && layoutMode === "tabs" ? "" : `<span class="wh-tab-x" data-close-tab="${esc(tab.id)}">×</span>`;
+      tabsHtml += `<div class="wh-tab${artCls}${isActive}${hasDraft}" data-tab="${esc(tab.id)}"${artData} title="${esc(tab.label)}">${iconHtml}<span class="wh-tab-label">${esc(tab.label)}</span>${xHtml}</div>`;
     });
   }
 
@@ -478,7 +478,7 @@ function renderWorkHeader() {
   el.innerHTML = `
     <div class="wh-left">
       ${closeBtn}
-      <div class="wh-av" style="background:${avBg}">${isExplorationTheme() ? renderThemeAvatar(s, "wh") : `<span>${code}</span>`}</div>
+      <div class="wh-av" style="background:${avBg}">${isExplorationTheme() ? renderThemeAvatar(s, "wh") : `<span>${esc(code)}</span>`}</div>
       <div class="wh-label"><span class="wh-name">${esc(name)}</span></div>
     </div>
     <div class="wh-mid">${cwdHtml}</div>
@@ -992,6 +992,10 @@ function mkIcon(state, size) {
 }
 
 // ═══ AGENT DECK (Zone A) ═══
+// The four states the detector produces. A PATCH can store any string in
+// `state`; markup (class names, sprites) is built from this name only.
+const AGENT_STATES = new Set(["idle", "working", "blocked", "done"]);
+function knownState(v) { return AGENT_STATES.has(v) ? v : "idle"; }
 function getAgentIcon(s) {
   if (s.icon) return s.icon;
   const name = s.name || s.id;
@@ -1181,7 +1185,7 @@ function renderDeck() {
 }
 
 function mkDeckCard(s, idx, allowDrag = true) {
-  const state = s.state || "idle";
+  const state = knownState(s.state);
   const isActive = s.id === activeSessionId;
   const name = (s.name || s.id).toUpperCase();
   const code = getAgentIcon(s);
@@ -1202,18 +1206,20 @@ function mkDeckCard(s, idx, allowDrag = true) {
   if (isExplorationTheme()) {
     avatarInner = renderThemeAvatar(s, "dk");
   } else {
-    avatarInner = `${ring}<span class="dk-code">${code}</span>${dot}`;
+    avatarInner = `${ring}<span class="dk-code">${esc(code)}</span>${dot}`;
   }
   const avatar = `<div class="dk-av" style="background:${avBg}">${avatarInner}</div>`;
 
   let sub, subClass;
-  if (state === "done") { sub = (needs ? "needs review" : "done") + formatBackgroundSuffix(s); subClass = "dk-sub-done"; }
+  // `sub` is HTML: every piece of it is plain text escaped here (the substatus
+  // carries words read off the pane).
+  if (state === "done") { sub = esc((needs ? "needs review" : "done") + formatBackgroundSuffix(s)); subClass = "dk-sub-done"; }
   else if (state === "blocked") {
-    sub = isExplorationTheme() ? rpgBlockedLine(s) : esc(s.blockReason || "blocked");
+    sub = esc(isExplorationTheme() ? rpgBlockedLine(s) : (s.blockReason || "blocked"));
     subClass = "dk-sub-blocked";
   }
-  else if (state === "working") { sub = formatWorkingSubstatus(s); subClass = "dk-sub-working"; }
-  else { sub = "idle" + formatBackgroundSuffix(s); subClass = "dk-sub-idle"; }
+  else if (state === "working") { sub = esc(formatWorkingSubstatus(s)); subClass = "dk-sub-working"; }
+  else { sub = esc("idle" + formatBackgroundSuffix(s)); subClass = "dk-sub-idle"; }
 
   // One age on the line: how long it has been waiting for me (attentionAt)
   // while it needs me, else the last transcript activity (claude's own record,
@@ -1221,11 +1227,11 @@ function mkDeckCard(s, idx, allowDrag = true) {
   // agent's substatus already says what it is doing right now. All three
   // timestamps are spelled out in the tooltip.
   const age = state === "working" ? "" : needs ? (timeAgo(s.attentionAt) || timeAgo(s.transcript?.lastActivityAt)) : timeAgo(s.transcript?.lastActivityAt);
-  if (age) sub += ` · ${age}`;
+  if (age) sub += ` · ${esc(age)}`;
   // The agent's own handoff (`hadron checkpoint`): while it is idle or done,
   // "→ next" (or "⚠ blocked") is more useful than the bare state word.
   const cpLine = checkpointLine(s);
-  if (cpLine && (state === "idle" || state === "done")) sub = `<span class="dk-cp">${esc(cpLine)}</span>${age ? ` · ${age}` : ""}`;
+  if (cpLine && (state === "idle" || state === "done")) sub = `<span class="dk-cp">${esc(cpLine)}</span>${age ? ` · ${esc(age)}` : ""}`;
 
   const draggable = allowDrag ? ` draggable="true"` : "";
   const pin = (s.pinned ? `<span class="dk-pin" title="Pinned">📌</span>` : "") + (s.parked ? `<span class="dk-pin dk-parked" title="${s.pinned ? "Parked — folds into the stale row once unpinned (still running)" : "Parked — folded into the stale row until you unpark it (still running)"}">⏸</span>` : "")
@@ -1704,7 +1710,7 @@ function renderChangesView(el, s) {
     for (const f of data.files) {
       const nums = f.add === null && f.del === null ? `<span class="chg-bin">binary</span>` : `${f.add ? `<span class="chg-add">+${f.add}</span>` : ""}${f.del ? `<span class="chg-del">−${f.del}</span>` : ""}`;
       const name = f.path.split("/").pop(), dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/") + 1) : "";
-      html += `<div class="chg-row${sel === f.path ? " sel" : ""}" data-chg-path="${esc(f.path)}" title="${esc(f.path)}${f.from ? ` (was ${esc(f.from)})` : ""} — ${f.status}${f.touched ? ", written by this session" : ""}"><span class="chg-st chg-st-${f.status}">${esc(f.status[0].toUpperCase())}</span><span class="chg-path"><span class="chg-dir">${esc(dir)}</span>${esc(name)}</span>${f.touched ? `<span class="chg-touched" title="This session wrote it">●</span>` : ""}<span class="chg-nums">${nums}</span></div>`;
+      html += `<div class="chg-row${sel === f.path ? " sel" : ""}" data-chg-path="${esc(f.path)}" title="${esc(f.path)}${f.from ? ` (was ${esc(f.from)})` : ""} — ${esc(f.status)}${f.touched ? ", written by this session" : ""}"><span class="chg-st chg-st-${esc(f.status)}">${esc(f.status[0].toUpperCase())}</span><span class="chg-path"><span class="chg-dir">${esc(dir)}</span>${esc(name)}</span>${f.touched ? `<span class="chg-touched" title="This session wrote it">●</span>` : ""}<span class="chg-nums">${nums}</span></div>`;
     }
     list.innerHTML = html;
     list.querySelectorAll(".chg-row").forEach((row) => row.addEventListener("click", () => { changesSel[sessionId] = row.dataset.chgPath; list.querySelectorAll(".chg-row").forEach((r) => r.classList.toggle("sel", r === row)); showDiff(row.dataset.chgPath); }));
@@ -2185,7 +2191,7 @@ function formatWorkingSubstatus(s) {
 
 function esc(str) {
   if (!str) return "";
-  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 // ═══ JUPYTER NOTEBOOK ═══ — moved to artifacts.js.

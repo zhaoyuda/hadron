@@ -285,6 +285,13 @@ const PROPAGATING_RE = /Propagating…\s*\(([^)]+)\)/;
 
 // Compacting conversation… (with or without duration — /compact shows progress bar, no parens)
 const COMPACTING_RE = /Compacting\s+\w+…/;
+// A substatus duration is a time read off the spinner ("42s", "1m 30s", "2h 3m"):
+// only that shape is carried — the pane is text anyone's output can draw.
+const DURATION_SHAPE_RE = /^\d+[smh](?: ?\d+[smh]){0,2}$/;
+function durationShape(v) {
+  const t = typeof v === "string" ? v.trim() : "";
+  return t.length <= 16 && DURATION_SHAPE_RE.test(t) ? t : null;
+}
 
 // API retry in progress: "Retrying in 3s · attempt 2/10" — a transient API
 // failure the agent is auto-recovering from. Real-time work, and crucially the
@@ -636,14 +643,15 @@ export function detectState(rawLines, opts = {}) {
       const tokMatch = info.match(/↓?\s*([\d.]+k?)\s*tokens?/);
       return {
         state: "working", promptVisible: hasPrompt, stale: true,
-        substatus: { type: "streaming", duration: durMatch?.[1]?.trim() || null, tokens: tokMatch?.[1] || null },
+        substatus: { type: "streaming", duration: durationShape(durMatch?.[1]), tokens: tokMatch?.[1] || null },
       };
     }
     if (COMPACTING_RE.test(line)) {
       const durM = line.match(/\(([^)]+)\)/);
+      // "(42s)" or "(42s · ↓ 1.2k tokens)": the leading time only.
       return {
         state: "working", promptVisible: hasPrompt, stale: true,
-        substatus: { type: "compacting", duration: durM?.[1]?.trim() || null },
+        substatus: { type: "compacting", duration: durationShape(durM?.[1]?.split("·")[0]) },
       };
     }
   }
@@ -674,7 +682,7 @@ export function detectState(rawLines, opts = {}) {
     if (m) {
       return {
         state: "working", promptVisible: hasPrompt, stale: true,
-        substatus: { type: "thinking", duration: m[1].trim(), tokens: m[2] || null },
+        substatus: { type: "thinking", duration: durationShape(m[1]), tokens: m[2] || null },
       };
     }
   }
