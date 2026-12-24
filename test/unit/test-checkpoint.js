@@ -329,8 +329,9 @@ async function main() {
   j = await res.json();
   ok(res.status === 200 && j.checkpoint.at !== "1999-01-01T00:00:00.000Z" && Date.parse(j.checkpoint.at) >= Date.parse(at1) && j.checkpoint.next === undefined, "a client-supplied `at` is ignored; whole-object replace drops unmentioned fields");
   ok(onDisk(aId).checkpoint?.goal === "ship it" && onDisk(aId).checkpoint.next === undefined, "persisted in the agent's JSON");
-  let list = await (await fetch(`${BASE}/api/sessions`)).json();
-  ok(list.find((s) => s.id === aId)?.checkpoint?.goal === "ship it" && list.find((s) => s.id === bId)?.checkpoint === undefined, "open GET carries the checkpoint (absent when none)");
+  let list = await (await fetch(`${BASE}/api/sessions`, { headers: { "x-hadron-token": TOKEN } })).json();
+  ok(list.find((s) => s.id === aId)?.checkpoint?.goal === "ship it" && list.find((s) => s.id === bId)?.checkpoint === undefined, "the token GET carries the checkpoint (absent when none)");
+  ok(!("checkpoint" in ((await (await fetch(`${BASE}/api/sessions`)).json()).find((s) => s.id === aId) || {})), "the open GET does not");
   res = await POST(`/api/sessions/${aId}/checkpoint`, {});
   j = await res.json();
   ok(res.status === 200 && j.checkpoint === null && !("checkpoint" in onDisk(aId)), "empty body clears it on the wire and on disk");
@@ -367,7 +368,7 @@ async function main() {
   bootServer();
   await waitForServer();
   await sleep(800);
-  list = await (await fetch(`${BASE}/api/sessions`)).json();
+  list = await (await fetch(`${BASE}/api/sessions`, { headers: { "x-hadron-token": TOKEN } })).json();
   const wa = list.find((s) => s.id === aId), wb = list.find((s) => s.id === bId);
   ok(wa?.checkpoint?.goal === "persist me" && wa.checkpoint.next === "after restart", "survives a restart");
   ok(wb?.checkpoint?.goal === "b" && !("token" in wb.checkpoint) && wb.checkpoint.next === undefined && wb.checkpoint.outputs.join() === "ok" && wb.checkpoint.at === undefined && !JSON.stringify(list).includes("LEAK"), "corrupt on-disk checkpoint is typed on the wire, unknown keys dropped");

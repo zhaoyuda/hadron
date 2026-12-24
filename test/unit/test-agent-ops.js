@@ -61,8 +61,9 @@ async function createAgent(name) {
 
 const agentFile = (id) => join(WS, ".hadron", "agents", `${id}.json`);
 const readAgentFile = (id) => JSON.parse(readFileSync(agentFile(id), "utf-8"));
-const liveList = async () => (await (await fetch(`${BASE}/api/sessions`)).json());
-const archivedList = async () => (await (await fetch(`${BASE}/api/sessions/archived`)).json());
+const liveList = async () => (await (await fetch(`${BASE}/api/sessions`, { headers: { "x-hadron-token": TOKEN } })).json());
+const openList = async () => (await (await fetch(`${BASE}/api/sessions`)).json());
+const archivedList = async () => (await (await fetch(`${BASE}/api/sessions/archived`, { headers: { "x-hadron-token": TOKEN } })).json());
 
 function tmuxAlive(agentId) {
   try {
@@ -133,7 +134,7 @@ async function main() {
     const r = await req("PATCH", `/api/sessions/${A}`, { coreDismissed: ["/tmp/a.js", "/tmp/a.js", "~/b.md"] });
     ok(r.status === 200, "PATCH {coreDismissed:[…]} → 200");
     ok(JSON.stringify((await (await req("GET", "/api/sessions")).json()).find((s) => s.id === A)?.coreDismissed) === JSON.stringify(["/tmp/a.js", "~/b.md"]), "the token-bearing list carries it, de-duplicated (the single-session response is the reduced form, like files)");
-    ok(!("coreDismissed" in ((await liveList()).find((s) => s.id === A) || {})), "…the open GET does not (paths the transcript named)");
+    ok(!("coreDismissed" in ((await openList()).find((s) => s.id === A) || {})), "…the open GET does not (paths the transcript named)");
     ok(JSON.stringify(readAgentFile(A).coreDismissed) === JSON.stringify(["/tmp/a.js", "~/b.md"]), "coreDismissed persisted to disk");
     const r2 = await req("PATCH", `/api/sessions/${A}`, { coreDismissed: ["/tmp/c.py"] });
     ok(r2.status === 200 && JSON.stringify(readAgentFile(A).coreDismissed) === JSON.stringify(["/tmp/c.py"]), "a second PATCH replaces the list whole (the client sends the full list)");
@@ -660,11 +661,11 @@ async function main() {
     // not to the shorter id its name happens to extend (foo-sh1 → foo, and,
     // now that -vim-N is stripped too, foo-vim-3 → foo).
     const F3 = await createAgent("Foo vim 3");
-    const who1 = await (await fetch(`${BASE}/api/whoami?tmuxSession=${tmuxName(F1)}`)).json();
-    const who3 = await (await fetch(`${BASE}/api/whoami?tmuxSession=${tmuxName(F3)}`)).json();
+    const who1 = await (await fetch(`${BASE}/api/whoami?tmuxSession=${tmuxName(F1)}`, { headers: { "x-hadron-token": TOKEN } })).json();
+    const who3 = await (await fetch(`${BASE}/api/whoami?tmuxSession=${tmuxName(F3)}`, { headers: { "x-hadron-token": TOKEN } })).json();
     ok(F3 === "foo-vim-3" && who1.id === F1 && who3.id === F3,
       `whoami keeps a real agent id that ends in a sub-session suffix (${who1.id}, ${who3.id})`);
-    const whoTab = await (await fetch(`${BASE}/api/whoami?tmuxSession=${tmuxName(F3)}-vim-1758000000001`)).json();
+    const whoTab = await (await fetch(`${BASE}/api/whoami?tmuxSession=${tmuxName(F3)}-vim-1758000000001`, { headers: { "x-hadron-token": TOKEN } })).json();
     ok(whoTab.id === F3, "…and a real vim pane of that agent still maps back to it");
     // …also when that agent is archived and its own main session outlived the
     // archive: adopting it must restore foo-vim-3, not mint/restore foo.
@@ -693,7 +694,7 @@ async function main() {
       stdio: ["ignore", "pipe", "pipe"],
     }));
     await waitForServer();
-    const orphans = await (await fetch(`${BASE}/api/orphans`)).json();
+    const orphans = await (await fetch(`${BASE}/api/orphans`, { headers: { "x-hadron-token": TOKEN } })).json();
     const names = orphans.map((o) => o.tmuxSession);
     ok([`${tmuxName(P)}-sh1`, `${tmuxName(V)}-vim-1758000000000`, tmuxName(O), tmuxName("nobody")].every((n) => names.includes(n)),
       `boot lists all four as orphans (${orphans.length} pending)`);
@@ -735,7 +736,7 @@ async function main() {
       "adopt-all restored Orphan Owl's record (name/group/task) and un-archived it");
     const nj = readAgentFile("nobody");
     ok(nj.name === "nobody" && nj.group === "Workers", "an id with no record still gets a fresh blank one (name = id, Workers)");
-    ok((await (await fetch(`${BASE}/api/orphans`)).json()).length === 0, "no orphans pending afterwards");
+    ok((await (await fetch(`${BASE}/api/orphans`, { headers: { "x-hadron-token": TOKEN } })).json()).length === 0, "no orphans pending afterwards");
   }
 
   console.log("\n[atomic record writes; an unreadable record is recovered, never dropped; orphans in the CLI; server.log]");
@@ -783,7 +784,7 @@ async function main() {
     ok(aside && existsSync(aside) && statSync(aside).size === 0, "the unreadable file is kept aside, untouched (0 bytes)");
     ok(readAgentFile(R).recoveredFrom && readAgentFile(R).recoveredFrom.file === rec.recoveredFrom.file, "a valid placeholder record is on disk (a second restart keeps the agent too)");
     ok(tmuxAlive(R) && rec.tmuxSession === tmuxName(R), "its tmux session is the agent's own again — not an orphan, not killed");
-    const orphans1 = await (await fetch(`${BASE}/api/orphans`)).json();
+    const orphans1 = await (await fetch(`${BASE}/api/orphans`, { headers: { "x-hadron-token": TOKEN } })).json();
     ok(!orphans1.some((o) => o.tmuxSession === tmuxName(R)) && orphans1.some((o) => o.tmuxSession === tmuxName("ghost")),
       `orphans after boot: ghost only (${orphans1.map((o) => o.agentId).join(",")})`);
     await restart();
@@ -814,7 +815,7 @@ async function main() {
     tmuxNew(tmuxName("phoenix"));
     tmuxNew(tmuxName("vanish"));
     await restart();
-    const o2 = (await (await fetch(`${BASE}/api/orphans`)).json()).map((o) => o.agentId);
+    const o2 = (await (await fetch(`${BASE}/api/orphans`, { headers: { "x-hadron-token": TOKEN } })).json()).map((o) => o.agentId);
     ok(o2.includes("phoenix") && o2.includes("vanish"), `fixture: both listed as orphans (${o2.join(",")})`);
     tmuxKill(tmuxName("phoenix"));            // what the operator did: killed it by hand…
     const PX = await createAgent("Phoenix");   // …and re-spawned the same name → same tmux session name
@@ -823,7 +824,7 @@ async function main() {
     // GET /api/orphans re-validates against tmux at most once per second; the
     // async create answers in well under that now, so wait the window out.
     await sleep(1100);
-    const o3 = (await (await fetch(`${BASE}/api/orphans`)).json()).map((o) => o.agentId);
+    const o3 = (await (await fetch(`${BASE}/api/orphans`, { headers: { "x-hadron-token": TOKEN } })).json()).map((o) => o.agentId);
     ok(!o3.includes("phoenix") && !o3.includes("vanish"), `GET /api/orphans drops the re-spawned id and the vanished session (${o3.join(",") || "empty"})`);
     const k1 = await req("POST", `/api/orphans/${tmuxName("phoenix")}/kill`);
     ok(k1.status === 409 && (await k1.json()).agentId === "phoenix", "kill on a session a live agent now owns → 409 naming the agent");

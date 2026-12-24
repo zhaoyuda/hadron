@@ -40,6 +40,7 @@ function capturePane(id) {
 }
 const agentJson = (id) => JSON.parse(readFileSync(join(env.ws, ".hadron", "agents", `${id}.json`), "utf-8"));
 const openGet = async () => (await (await fetch(`${env.baseUrl}/api/sessions`)).json());
+const tokenGet = async () => (await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json());
 
 try {
   const res = await fetch(`${env.baseUrl}/api/sessions`, {
@@ -75,8 +76,9 @@ try {
     `tooltip lists goal / next / outputs under "checkpoint" (${JSON.stringify(tip)})`);
   await shot("next-line");
 
-  const wire = (await openGet()).find((s) => s.id === A);
-  r.ok(wire?.checkpoint?.next === "run the e2e gate" && wire.checkpoint.goal === "wire the M29 module", "open GET /api/sessions carries the checkpoint");
+  const wire = (await tokenGet()).find((s) => s.id === A);
+  r.ok(wire?.checkpoint?.next === "run the e2e gate" && wire.checkpoint.goal === "wire the M29 module", "the token GET /api/sessions carries the checkpoint");
+  r.ok(!("checkpoint" in ((await openGet()).find((s) => s.id === A) || {})), "the open GET /api/sessions does not");
 
   // ── blocked wins the sub line; merge keeps goal + next ──
   typeInPane(A, `node ${CLI} checkpoint --blocked "waiting on the gate"`);
@@ -100,7 +102,7 @@ try {
   typeInPane(A, `node ${CLI} checkpoint clear`);
   r.ok(await until(() => !("checkpoint" in agentJson(A))), "`hadron checkpoint clear` removes it from the record");
   r.ok(await until(async () => (await card.locator(".dk-cp").count()) === 0), "card line gone after clear");
-  r.ok(!((await openGet()).find((s) => s.id === A) || {}).checkpoint, "open GET no longer carries a checkpoint");
+  r.ok(!((await tokenGet()).find((s) => s.id === A) || {}).checkpoint, "the token GET no longer carries a checkpoint");
   await shot("cleared");
 
   r.ok(pageErrors.length === 0, `zero page errors${pageErrors.length ? ` (got: ${pageErrors.join(" | ")})` : ""}`);

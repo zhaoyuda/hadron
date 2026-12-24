@@ -37,7 +37,7 @@ async function until(fn, timeout = 9000) {
 const api = (method, path, body) => fetch(`${env.baseUrl}${path}`, {
   method, headers: authHeaders(env.token), ...(body ? { body: JSON.stringify(body) } : {}),
 });
-const live = async (id) => (await (await fetch(`${env.baseUrl}/api/sessions`)).json()).find((s) => s.id === id);
+const live = async (id) => (await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json()).find((s) => s.id === id);
 const agentJson = (id) => JSON.parse(readFileSync(join(env.ws, ".hadron", "agents", `${id}.json`), "utf-8"));
 const NAMES = ["Ant", "Bee", "Cat", "Dog", "Eel", "Fox", "Gnu", "Hen", "Ibis", "Jay"];
 const ids = NAMES.map((n) => n.toLowerCase());

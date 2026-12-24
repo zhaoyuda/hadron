@@ -112,12 +112,12 @@ async function main() {
   console.log("\n[browse: start dir + rel contract]");
   {
     // No path param → the agent's cwd, with its workspace-relative prefix as `rel`.
-    let r = await fetch(`${BASE}/api/files/browse?agentId=arty`);
+    let r = await fetch(`${BASE}/api/files/browse?agentId=arty`, { headers: authHeaders() });
     let j = await r.json();
     ok(r.status === 200 && j.rel === "sub", `omitting path starts at the agent cwd (rel="${j.rel}")`);
     ok(j.entries.some((e) => e.name === "a.md" && e.type === "file"), "start listing shows the agent cwd contents");
     // Unknown agent (or none) → workspace root.
-    r = await fetch(`${BASE}/api/files/browse`);
+    r = await fetch(`${BASE}/api/files/browse`, { headers: authHeaders() });
     j = await r.json();
     ok(r.status === 200 && j.rel === "", "no agentId falls back to the workspace root (rel=\"\")");
     const dirEntry = j.entries.find((e) => e.name === "sub");
@@ -127,25 +127,25 @@ async function main() {
   console.log("\n[browse: jail]");
   {
     // Symlink inside the workspace pointing outside: canonical containment rejects it.
-    let r = await fetch(`${BASE}/api/files/browse?path=${encodeURIComponent("esc")}`);
+    let r = await fetch(`${BASE}/api/files/browse?path=${encodeURIComponent("esc")}`, { headers: authHeaders() });
     ok(r.status === 403, "symlinked dir escaping the workspace rejected (403)");
     // ".." above the root rejected; down-and-up to the root allowed.
-    r = await fetch(`${BASE}/api/files/browse?path=${encodeURIComponent("..")}`);
+    r = await fetch(`${BASE}/api/files/browse?path=${encodeURIComponent("..")}`, { headers: authHeaders() });
     ok(r.status === 403, "\"..\" above the workspace root rejected (403)");
-    r = await fetch(`${BASE}/api/files/browse?path=${encodeURIComponent("sub/..")}`);
+    r = await fetch(`${BASE}/api/files/browse?path=${encodeURIComponent("sub/..")}`, { headers: authHeaders() });
     const j = await r.json();
     ok(r.status === 200 && j.rel === "", "\"sub/..\" lands on the workspace root (allowed)");
-    r = await fetch(`${BASE}/api/files/browse?path=${encodeURIComponent("/etc")}`);
+    r = await fetch(`${BASE}/api/files/browse?path=${encodeURIComponent("/etc")}`, { headers: authHeaders() });
     ok(r.status === 403 || r.status === 404, "absolute path outside the workspace rejected");
   }
 
   console.log("\n[browse: hidden files]");
   {
-    let r = await fetch(`${BASE}/api/files/browse?path=`);
+    let r = await fetch(`${BASE}/api/files/browse?path=`, { headers: authHeaders() });
     let names = (await r.json()).entries.map((e) => e.name);
     ok(!names.includes(".secret.md"), "default mode hides dotfiles");
     ok(!names.includes(".git") && !names.includes("node_modules"), "default mode applies the IGNORE list");
-    r = await fetch(`${BASE}/api/files/browse?path=&hidden=1`);
+    r = await fetch(`${BASE}/api/files/browse?path=&hidden=1`, { headers: authHeaders() });
     names = (await r.json()).entries.map((e) => e.name);
     ok(names.includes(".secret.md"), "hidden=1 includes dotfiles");
     ok(!names.includes(".git") && !names.includes(".hadron"), "hidden=1 never shows .git/.hadron");
@@ -160,6 +160,26 @@ async function main() {
     ok(r.status === 400, "non-http(s) protocol rejected (400)");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: "https://example.com/ok" }) });
     ok(r.status === 200, "valid https URL accepted");
+    // A url artifact pointed at this Hadron server is refused: the panel frames
+    // url artifacts with allow-same-origin, so it would run as Hadron.
+    for (const u of [`http://127.0.0.1:${PORT}/`, `http://localhost:${PORT}/api/file?path=x`, `http://LOCALHOST:${PORT}/x`, `http://127.0.0.2:${PORT}/`, `http://[::1]:${PORT}/`, `http://app.localhost:${PORT}/`]) {
+      r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: u }) });
+      const e = r.status === 400 ? (await r.json()).error : "";
+      ok(r.status === 400 && /points at this Hadron server/.test(e), `url artifact ${u} → 400 "${e}"`);
+    }
+    r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: "/relative/path" }) });
+    ok(r.status === 400 && /absolute http\(s\) URL/.test((await r.json()).error), "a relative url → 400 saying it must be an absolute http(s) URL");
+    r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "url", value: `http://127.0.0.1:${PORT + 1}/` }) });
+    ok(r.status === 200, "the same host on another port is accepted (another local service)");
+    r = await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "seed-own-url", launchCommand: "shell", artifacts: [{ type: "url", value: `http://localhost:${PORT}/` }] }) });
+    ok(r.status === 400, `a session created with an own-origin url artifact → 400 (${r.status})`);
+    r = await fetch(`${BASE}/api/sessions/arty`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ artifacts: [{ type: "url", value: `http://localhost:${PORT}/` }] }) });
+    ok(r.status === 400, `a PATCH adding an own-origin url artifact → 400 (${r.status})`);
+    // The client frames a same-origin url without allow-same-origin (a url
+    // stored before this check).
+    const artsJs = readFileSync(join(__dirname, "..", "..", "client", "artifacts.js"), "utf-8");
+    ok((artsJs.match(/sandbox="\$\{urlArtifactSandbox\(/g) || []).length === 2 && /function urlArtifactSandbox[\s\S]{0,400}origin === location\.origin[\s\S]{0,200}"allow-scripts allow-forms allow-popups"/.test(artsJs),
+      "client: both url iframes take their sandbox from urlArtifactSandbox, which drops allow-same-origin for a same-origin url");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "dir", value: "does-not-exist" }) });
     ok(r.status === 400, "dir artifact must exist (400)");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "dir", value: "plain.md" }) });
@@ -430,10 +450,10 @@ async function main() {
     let liveCwd = null;
     for (let i = 0; i < 50 && liveCwd !== join(wsReal, "sub"); i++) {
       await new Promise((r) => setTimeout(r, 200));
-      try { liveCwd = (await (await fetch(`${BASE}/api/sessions`)).json()).find((s) => s.id === "arty")?.cwd ?? null; } catch {}
+      try { liveCwd = (await (await fetch(`${BASE}/api/sessions`, { headers: { "x-hadron-token": TOKEN } })).json()).find((s) => s.id === "arty")?.cwd ?? null; } catch {}
     }
     ok(liveCwd === join(wsReal, "sub"), `detector rewrote agent cwd to the pane's canonical path (got ${liveCwd})`);
-    let r = await fetch(`${BASE}/api/files/suggest?agentId=arty`);
+    let r = await fetch(`${BASE}/api/files/suggest?agentId=arty`, { headers: authHeaders() });
     let j = await r.json();
     ok(j.base === join(wsReal, "sub"), `base reports the resolved scan root (got ${j.base})`);
     ok(j.files.some((f) => f.path === "a.md"), "suggest scans from the agent cwd (agentId-derived)");
@@ -441,11 +461,11 @@ async function main() {
     ok(j.files.every((f) => existsSync(join(j.base, f.path))), "every path joins against base to a real file");
     // The old client-supplied cwd param must be dead: pointing it outside the
     // workspace changes nothing.
-    const r2 = await fetch(`${BASE}/api/files/suggest?agentId=arty&cwd=${encodeURIComponent("/etc")}`);
+    const r2 = await fetch(`${BASE}/api/files/suggest?agentId=arty&cwd=${encodeURIComponent("/etc")}`, { headers: authHeaders() });
     const j2 = await r2.json();
     ok(JSON.stringify(j2) === JSON.stringify(j), "client cwd param is ignored (no arbitrary enumeration root)");
     ok(!j2.files.some((f) => /passwd|hosts/.test(f.path)), "nothing outside the workspace enumerated");
-    r = await fetch(`${BASE}/api/files/suggest`);
+    r = await fetch(`${BASE}/api/files/suggest`, { headers: authHeaders() });
     j = await r.json();
     ok(j.base === wsReal && j.files.some((f) => f.path === "plain.md"), "no agentId falls back to the workspace root (base = root)");
     // The escaping dir symlink (esc -> /etc) must not contribute results even if

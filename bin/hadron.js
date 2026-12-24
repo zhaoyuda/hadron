@@ -95,13 +95,13 @@ function resetsIn(epochS) {
 
 // `tolerate`: statuses handed back as { status, error } instead of dying
 // (artifacts unpin collects its 404s per path).
+// The token goes on every request: every /api route but /api/health and the
+// open session list needs it, GETs included.
+function tokenHeaders() { return TOKEN ? { "x-hadron-token": TOKEN } : {}; }
 async function api(method, path, body, { tolerate = [] } = {}) {
-  const headers = {};
+  const headers = tokenHeaders();
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (method !== "GET" && method !== "HEAD") {
-    if (!TOKEN) die("No Hadron token found (.hadron/token). Are you inside a Hadron workspace?");
-    headers["x-hadron-token"] = TOKEN;
-  }
+  if (!TOKEN && method !== "GET" && method !== "HEAD") die("No Hadron token found (.hadron/token). Are you inside a Hadron workspace?");
   let res;
   try {
     res = await fetch(`${BASE}${path}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
@@ -114,6 +114,7 @@ async function api(method, path, body, { tolerate = [] } = {}) {
   if (!res.ok) {
     const detail = json && json.error ? json.error : res.statusText;
     if (tolerate.includes(res.status)) return { status: res.status, error: detail };
+    if (res.status === 401 && !TOKEN) die(`${method} ${path} → 401: no Hadron token found (.hadron/token or HADRON_TOKEN). Are you inside a Hadron workspace?`);
     die(`${method} ${path} → ${res.status}: ${detail}`);
   }
   return json;
@@ -142,7 +143,7 @@ async function whoamiSoft() {
   const sess = currentTmuxSession();
   if (!sess) return null;
   try {
-    const res = await fetch(`${BASE}/api/whoami?tmuxSession=${encodeURIComponent(sess)}`);
+    const res = await fetch(`${BASE}/api/whoami?tmuxSession=${encodeURIComponent(sess)}`, { headers: tokenHeaders() });
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -277,7 +278,7 @@ function printAgent(a) {
 // no record claims. Before, only the dashboard banner and GET /api/orphans
 // knew; from the CLI the agent simply did not exist.
 async function fetchOrphans() {
-  try { const r = await fetch(`${BASE}/api/orphans`); return r.ok ? await r.json() : []; } catch { return []; }
+  try { const r = await fetch(`${BASE}/api/orphans`, { headers: tokenHeaders() }); return r.ok ? await r.json() : []; } catch { return []; }
 }
 function printOrphan(o) {
   console.log(`⚠ orphan tmux session ${o.tmuxSession}  (agent id ${o.agentId}${o.hasRunningProcesses ? ", processes running" : ", idle"})  — no record claims it: hadron orphans adopt ${o.tmuxSession} | hadron orphans kill ${o.tmuxSession}`);
@@ -320,8 +321,9 @@ function pidIsHadronServer(pid) {
 // workspace the shell is in. Each server registers itself under
 // ~/.hadron/servers/<hash>.json (server/index.js writeServerRecord); a record
 // whose pid is dead or not a hadron server is a crash leftover and is skipped.
-// Agents come from each server's own open GET /api/sessions on 127.0.0.1 (no
-// token needed for the list; a server bound elsewhere is still local).
+// Agents come from each server's GET /api/sessions on 127.0.0.1, with the token
+// of the record's workspace when it is readable (a server bound elsewhere is
+// still local).
 function serverRecords() {
   const dir = join(process.env.HADRON_HOME || join(homedir(), ".hadron"), "servers");
   let names = [];
@@ -347,7 +349,13 @@ async function lsAll(json) {
       const h = await fetch(`http://127.0.0.1:${r.port}/api/health`, { signal: AbortSignal.timeout(3000) });
       const hj = h.ok ? await h.json() : null;
       if (!hj || hj.pid !== r.pid) return { ...r, status: "stale" };
-      const res = await fetch(`http://127.0.0.1:${r.port}/api/sessions`, { signal: AbortSignal.timeout(3000) });
+      // The full list needs that server's token: read from its own workspace's
+      // .hadron/token (same user, local file) once /api/health proved the port
+      // is the server the record names. Without it the open list answers:
+      // names, group and state only.
+      let tok = null;
+      try { tok = readFileSync(join(r.workspace, ".hadron", "token"), "utf-8").trim() || null; } catch {}
+      const res = await fetch(`http://127.0.0.1:${r.port}/api/sessions`, { headers: tok ? { "x-hadron-token": tok } : {}, signal: AbortSignal.timeout(3000) });
       if (!res.ok) return { ...r, status: `http ${res.status}` };
       return { ...r, status: "ok", agents: await res.json() };
     } catch { return { ...r, status: "unreachable" }; }
@@ -465,7 +473,7 @@ async function main() {
       // Surface unfinished review comments — best-effort, silent on any failure
       // (a whoami must never die because the annotations endpoint hiccuped).
       try {
-        const r = await fetch(`${BASE}/api/sessions/${me.id}/annotations?state=sent`);
+        const r = await fetch(`${BASE}/api/sessions/${me.id}/annotations?state=sent`, { headers: tokenHeaders() });
         if (r.ok) {
           const { comments } = await r.json();
           const n = (comments || []).length;

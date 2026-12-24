@@ -34,7 +34,7 @@ let browser;
 
 try {
   const agentsDir = join(env.ws, ".hadron", "agents");
-  const listed = await (await fetch(`${env.baseUrl}/api/sessions`)).json();
+  const listed = await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json();
   const broken = listed.find((s) => s.id === "broken");
   r.ok(!!broken && broken.name === "broken" && broken.recoveredFrom && broken.recoveredFrom.bytes === 0, `the 0-byte record boots as a placeholder (${listed.map((s) => s.id).join(",")})`);
   r.ok(listed.find((s) => s.id === "fine")?.task === "still here", "the healthy sibling loads unchanged");

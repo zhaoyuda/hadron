@@ -37,7 +37,7 @@ let server, TOKEN;
 function authHeaders(extra = {}) {
   return { "Content-Type": "application/json", "x-hadron-token": TOKEN, "Origin": ORIGIN, ...extra };
 }
-const GET = (p) => fetch(`${BASE}${p}`).then((r) => r.json());
+const GET = (p) => fetch(`${BASE}${p}`, { headers: authHeaders() }).then((r) => r.json());
 const POST = (p, body) => fetch(`${BASE}${p}`, { method: "POST", headers: authHeaders(), body: JSON.stringify(body ?? {}) });
 const PATCH = (p, body) => fetch(`${BASE}${p}`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify(body ?? {}) });
 const DEL = (p) => fetch(`${BASE}${p}`, { method: "DELETE", headers: authHeaders() });
@@ -366,7 +366,7 @@ async function main() {
   console.log("\n[corrupted sidecar]");
   {
     writeFileSync(join(WS, ".hadron", "annotations", A, "deadbeef.json"), "{{{ not json");
-    const r = await fetch(`${BASE}${annUrl(A, "?state=all")}`);
+    const r = await fetch(`${BASE}${annUrl(A, "?state=all")}`, { headers: authHeaders() });
     const j = await r.json();
     ok(r.status === 200, "list with a corrupted sidecar still 200");
     ok(j.errors.length === 1 && j.errors[0].sidecar === "deadbeef.json", "corrupted sidecar reported in errors array");

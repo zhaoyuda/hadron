@@ -69,7 +69,7 @@ try {
     const res = await api("POST", "/api/sessions", { name, launchCommand: "shell" });
     r.ok(res.status === 201, `agent "${name}" created`);
   }
-  const listed = await (await fetch(`${env.baseUrl}/api/sessions`)).json();
+  const listed = await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json();
   r.ok(listed.some((s) => s.id === "old") && listed.find((s) => s.id === "old").ackAt, "seeded agent loaded with its ackAt");
 
   browser = await chromium.launch();
@@ -157,7 +157,7 @@ try {
   r.ok(await until(async () => (await visible("bee")) && !(await inStale("bee"))), "PATCH state done → the parked card comes back out");
   r.ok(await card("bee").evaluate((el) => el.classList.contains("dk-needs")), "…lit (dk-needs)");
   r.ok((await card("bee").locator(".dk-parked").count()) === 1, "…still marked parked");
-  const live = (await (await fetch(`${env.baseUrl}/api/sessions`)).json()).find((s) => s.id === "bee");
+  const live = (await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json()).find((s) => s.id === "bee");
   await api("PATCH", "/api/sessions/bee", { ackRev: live.attentionRev });
   r.ok(await until(() => inStale("bee")), "acking it folds it again (parked still set)");
   await api("PATCH", "/api/sessions/bee", { state: "idle" });

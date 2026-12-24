@@ -9,7 +9,9 @@
  */
 import "./hadron-home.js"; // private HADRON_HOME before any server spawns
 import { spawn, execFileSync } from "child_process";
-import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync } from "fs";
+import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync, writeFileSync, chmodSync, statSync, lstatSync, symlinkSync, readdirSync, linkSync } from "fs";
+import { createServer as netServer } from "net";
+import { request as httpRequest } from "http";
 import { tmpdir, networkInterfaces } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -27,13 +29,13 @@ function ok(cond, msg) {
 }
 
 const WS = mkdtempSync(join(tmpdir(), "hadron-test-"));
-// Private tmux server for this suite's Hadron (and every tmux call it makes) — never the shared one.
-const PT = privateTmux(WS);
-let server, TOKEN;
+let server, TOKEN, CV = "";
 
 function authHeaders(extra = {}) {
   return { "Content-Type": "application/json", "x-hadron-token": TOKEN, "Origin": ORIGIN, ...extra };
 }
+
+const tmpLeft = (dir) => readdirSync(dir).some((f) => f.includes(".hadron-write-"));
 
 async function waitForServer() {
   for (let i = 0; i < 50; i++) {
@@ -43,15 +45,73 @@ async function waitForServer() {
   throw new Error("server did not start");
 }
 
-// Called after the Hadron server is killed: the private tmux server goes whole.
-function killTmux() { PT.kill(); }
+// Private tmux server per test server (HADRON_TMUX_SOCKET, TMUX unset): the
+// agents' sessions never land on the shared tmux server.
+const SOCK = privateTmux(WS).sock; // registered: torn down on every way out
+function killTmux(sock = SOCK) {
+  try { execFileSync("tmux", ["-S", sock, "kill-server"], { env: { ...process.env, TMUX: "" }, stdio: "ignore" }); } catch {}
+}
+// A raw HTTP request (fetch may not send an arbitrary Host header, nor
+// Sec-Fetch-Site).
+function rawReq(method, path, headers = {}, body = null, port = PORT) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path, method, headers }, (res) => {
+      let text = "";
+      res.on("data", (d) => { text += d; });
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: text }));
+    });
+    req.on("error", reject);
+    if (body != null) req.write(body);
+    req.end();
+  });
+}
+const rawGet = (path, headers = {}, port = PORT) => rawReq("GET", path, headers, null, port);
+// The value of this instance's session cookie in a response, or "".
+const cookieIn = (r) => (([].concat(r.headers["set-cookie"] || []).find((c) => c.startsWith(`hadron_token_${PORT}=`)) || "").match(/^[^=]+=([^;]*)/) || [])[1] || "";
 
-async function main() {
+// A stand-in for marimo (a kernel env's bin/marimo): serves HTTP on the --port
+// it is given, writes its pid to $VIRTUAL_ENV/pid, and answers every request
+// with its method and whether a Hadron credential reached it.
+const FAKE_MARIMO = `#!/usr/bin/env python3
+import http.server, os, sys
+sys.stderr = open(os.path.join(os.environ["VIRTUAL_ENV"], "err"), "w", buffering=1)
+port = int(sys.argv[sys.argv.index("--port") + 1])
+open(os.path.join(os.environ["VIRTUAL_ENV"], "pid"), "w").write(str(os.getpid()))
+class H(http.server.BaseHTTPRequestHandler):
+    def answer(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n: self.rfile.read(n)
+        leak = "hadron_token_" in (self.headers.get("Cookie") or "") or bool(self.headers.get("X-Hadron-Token"))
+        body = ("fake-marimo " + self.command + " leak=" + ("yes" if leak else "no")).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    do_GET = do_POST = answer
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+`;
+// A raw WebSocket upgrade; resolves with the status line the server answered.
+function rawUpgrade(path, headers = {}) {
+  return new Promise((resolve) => {
+    const req = httpRequest({ host: "127.0.0.1", port: PORT, path, headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", ...headers } });
+    req.on("response", (res) => { resolve(res.statusCode); res.resume(); });
+    req.on("upgrade", (res, sock) => { sock.destroy(); resolve(101); });
+    req.on("error", () => resolve(0));
+    req.end();
+  });
+}
+
+let serverOut = "";
+function startServer() {
   server = trackChild(spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
-    env: { ...process.env, ...PT.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1" },
+    env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", TMUX: "", HADRON_TMUX_SOCKET: SOCK, HADRON_TEST_SWAP_PARENT_BEFORE_WRITE: "1" },
     stdio: ["ignore", "pipe", "pipe"],
   }));
-  server.stderr.on("data", (d) => process.env.DEBUG && console.error(`[server] ${d}`));
+  server.stdout.on("data", (d) => { serverOut += d; });
+  server.stderr.on("data", (d) => { serverOut += d; if (process.env.DEBUG) console.error(`[server] ${d}`); });
+}
+let fakeMarimoPid = null;
+
+async function main() {
+  startServer();
   await waitForServer();
 
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();
@@ -64,9 +124,140 @@ async function main() {
     ok(r.status === 401, "POST without token rejected (401)");
   }
   {
-    // GET stays open (no token)
+    // The session list stays open in its stripped form (probes, `hadron ls --all`).
     const r = await fetch(`${BASE}/api/sessions`);
-    ok(r.status === 200, "GET without token allowed (200)");
+    ok(r.status === 200, "GET /api/sessions without token allowed (200, open form)");
+    const h = await fetch(`${BASE}/api/health`);
+    ok(h.status === 200, "GET /api/health without token allowed (200)");
+  }
+  {
+    // Every other /api GET needs the token.
+    for (const path of ["/api/workspace", "/api/sessions/archived", "/api/whoami?tmuxSession=x", "/api/orphans", "/api/kernels", "/api/files/browse", "/api/files/suggest", "/api/resolve-path?path=x", "/api/file?path=x", "/api/sessions/x/annotations"]) {
+      const r = await fetch(`${BASE}${path}`);
+      ok(r.status === 401, `GET ${path.split("?")[0]} without token → 401 (${r.status})`);
+    }
+  }
+  {
+    // Every GET/HEAD route under /api registered in server/index.js, walked from
+    // the source: outside OPEN_API_GETS each answers 401 with no credentials.
+    const src = readFileSync(join(__dirname, "..", "..", "server", "index.js"), "utf-8");
+    const open = new Set(["/api/health", "/api/sessions"]);
+    const routes = [...src.matchAll(/app\.(get|head)\(\s*"(\/api\/[^"]+)"/g)].map((m) => [m[1].toUpperCase(), m[2]]);
+    ok(routes.length >= 20, `found ${routes.length} GET/HEAD routes under /api in the source`);
+    const bad = [];
+    for (const [method, route] of routes) {
+      if (open.has(route)) continue;
+      const r = await rawReq(method, route.replace(/:[A-Za-z]+/g, "x"));
+      if (r.status !== 401) bad.push(`${method} ${route} → ${r.status}`);
+    }
+    ok(bad.length === 0, `every one outside OPEN_API_GETS answers 401 without credentials${bad.length ? ` (${bad.join(", ")})` : ""}`);
+  }
+
+  console.log("\n[host guard + session cookie]");
+  {
+    const secretFile = join(WS, "secret.txt");
+    writeFileSync(secretFile, "top secret\n");
+    let r = await rawGet("/", { Host: "evil.example.com" });
+    ok(r.status === 403 && !r.body.includes(TOKEN), `GET / with a foreign Host → 403, no token in the body (${r.status})`);
+    r = await rawGet(`/api/file?path=${encodeURIComponent(secretFile)}`, { Host: "evil.example.com", "x-hadron-token": TOKEN });
+    ok(r.status === 403 && !r.body.includes("top secret"), `GET /api/file with a foreign Host → 403 even with the token (${r.status})`);
+    r = await rawGet("/app.js", { Host: `evil.example.com:${PORT}` });
+    ok(r.status === 403, `static file with a foreign Host → 403 (${r.status})`);
+    r = await rawGet("/", { Host: `localhost:${PORT}` });
+    const cookie = [].concat(r.headers["set-cookie"] || []).find((c) => c.startsWith(`hadron_token_${PORT}=`)) || "";
+    CV = cookieIn(r);
+    ok(r.status === 200, "GET / on an allowed Host → 200");
+    ok(/;\s*HttpOnly/i.test(cookie) && /;\s*SameSite=Strict/i.test(cookie) && /;\s*Path=\//.test(cookie) && !/Secure/i.test(cookie) && /;\s*Max-Age=604800\b/.test(cookie),
+      "GET / sets hadron_token_<port>: Max-Age=604800 (7 days); HttpOnly; SameSite=Strict; Path=/ (no Secure over http)");
+    ok(/^[0-9a-f]{64}$/.test(CV) && CV !== TOKEN && !cookie.includes(TOKEN), "the cookie holds a derived 64-hex value, never the token");
+    ok(r.headers["content-security-policy"] === "frame-ancestors 'self'" && r.headers["x-frame-options"] === "SAMEORIGIN", `GET / carries CSP frame-ancestors 'self' + X-Frame-Options SAMEORIGIN (${r.headers["content-security-policy"]} / ${r.headers["x-frame-options"]})`);
+    for (const p of ["/index.html", "/app.js", "/manifest.webmanifest", "/api/health"]) {
+      const h = await rawGet(p);
+      ok(h.status === 200 && h.headers["content-security-policy"] === "frame-ancestors 'self'" && h.headers["x-frame-options"] === "SAMEORIGIN", `${p} carries the same framing headers (${h.status})`);
+    }
+    r = await rawGet("/", { Host: `localhost:${PORT}`, "X-Forwarded-Proto": "https" });
+    ok([].concat(r.headers["set-cookie"] || []).some((c) => /;\s*Secure/i.test(c)), "behind an https proxy the cookie is Secure");
+    const ck = `other=1; hadron_token_${PORT}=${CV}`;
+    r = await rawGet(`/api/file?path=${encodeURIComponent(secretFile)}`);
+    ok(r.status === 401, `GET /api/file without token → 401 (${r.status})`);
+    r = await rawGet(`/api/file?path=${encodeURIComponent(secretFile)}`, { "x-hadron-token": TOKEN });
+    ok(r.status === 200 && r.body === "top secret\n", "GET /api/file with the header → 200");
+    r = await rawGet(`/api/file?path=${encodeURIComponent(secretFile)}`, { Cookie: ck });
+    ok(r.status === 200 && r.body === "top secret\n", "GET /api/file with the session cookie → 200");
+    r = await rawGet(`/api/file?path=${encodeURIComponent(secretFile)}`, { Cookie: `hadron_token_${PORT + 7}=${CV}` });
+    ok(r.status === 401, "another port's cookie name is not this instance's cookie (401)");
+    const hd = await fetch(`${BASE}/api/file?path=${encodeURIComponent(secretFile)}`, { method: "HEAD" });
+    ok(hd.status === 401, `HEAD /api/file without token → 401 (${hd.status})`);
+    const hd2 = await fetch(`${BASE}/api/file?path=${encodeURIComponent(secretFile)}`, { method: "HEAD", headers: { Cookie: ck } });
+    ok(hd2.status === 200 && hd2.headers.get("x-file-mtime"), "HEAD /api/file with the cookie → 200 + X-File-Mtime");
+    // The cookie authenticates reads only: a mutating request needs the token itself.
+    const w = await fetch(`${BASE}/api/file`, { method: "POST", headers: { "Content-Type": "application/json", Origin: ORIGIN, Cookie: ck }, body: JSON.stringify({ path: secretFile, content: "x" }) });
+    ok(w.status === 401 && readFileSync(secretFile, "utf-8") === "top secret\n", `POST /api/file with only the cookie → 401, file untouched (${w.status})`);
+    // The cookie's value is a read credential only: never the token itself.
+    const fp = `/api/file?path=${encodeURIComponent(secretFile)}`;
+    r = await rawGet(fp, { "x-hadron-token": CV });
+    ok(r.status === 401, `the cookie's value as X-Hadron-Token → 401 (${r.status})`);
+    r = await rawGet(fp, { Authorization: `Bearer ${CV}` });
+    ok(r.status === 401, `the cookie's value as Bearer → 401 (${r.status})`);
+    r = await rawGet(`${fp}&token=${CV}`);
+    ok(r.status === 401, `the cookie's value as ?token= → 401 (${r.status})`);
+    const wsCv = await rawUpgrade(`/ws?session=t1-worker&token=${CV}`, { Origin: ORIGIN });
+    ok(wsCv === 401, `the cookie's value as the terminal WebSocket token → 401 (${wsCv})`);
+    const wsCk = await rawUpgrade(`/ws?session=t1-worker`, { Origin: ORIGIN, Cookie: ck });
+    ok(wsCk === 401, `the terminal WebSocket with only the cookie → 401 (${wsCk})`);
+    r = await rawReq("POST", "/api/sessions", { "Content-Type": "application/json", Origin: ORIGIN, "x-hadron-token": CV }, JSON.stringify({ name: "cv", launchCommand: "shell" }));
+    ok(r.status === 401, `a POST with the cookie's value as the header → 401 (${r.status})`);
+    // Fetch metadata: a cookie-carried read only from Hadron's own pages or a
+    // direct navigation; the header token is not affected.
+    for (const [site, want] of [["same-origin", 200], ["none", 200], ["same-site", 401], ["cross-site", 401]]) {
+      r = await rawGet(fp, { Cookie: ck, "Sec-Fetch-Site": site });
+      ok(r.status === want, `cookie GET with Sec-Fetch-Site: ${site} → ${want} (${r.status})`);
+    }
+    r = await rawGet(fp, { "x-hadron-token": TOKEN, "Sec-Fetch-Site": "cross-site" });
+    ok(r.status === 200, `header-token GET with Sec-Fetch-Site: cross-site → 200 (${r.status})`);
+    const wsTok = await rawUpgrade(`/ws?session=no-such-agent&token=${TOKEN}`, { Origin: ORIGIN });
+    ok(wsTok === 101, `control: the real token upgrades the terminal WebSocket (${wsTok}; the unknown id is closed 4404 after it)`);
+    // A request with the real token gets the current cookie when it has none
+    // or a stale one; with the current one it gets none.
+    r = await rawGet(fp, { "x-hadron-token": TOKEN });
+    ok(cookieIn(r) === CV && /Max-Age=604800/.test(String(r.headers["set-cookie"])), "a header-token GET with no cookie gets the current cookie");
+    r = await rawGet(fp, { "x-hadron-token": TOKEN, Cookie: `hadron_token_${PORT}=${"0".repeat(64)}` });
+    ok(cookieIn(r) === CV, "…and with a stale cookie");
+    r = await rawGet(fp, { "x-hadron-token": TOKEN, Cookie: ck });
+    ok(cookieIn(r) === "", "…and none when its cookie is current");
+    r = await rawGet("/api/sessions", { "x-hadron-token": TOKEN });
+    ok(cookieIn(r) === CV, "the open-list route refreshes it for a header-token request too");
+  }
+
+  console.log("\n[agent markup runs sandboxed]");
+  {
+    writeFileSync(join(WS, "page.html"), "<script>parent.document.title='pwned'</script>");
+    writeFileSync(join(WS, "pic.svg"), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    writeFileSync(join(WS, "notes.txt"), "<script>x</script>");
+    for (const [f, type] of [["page.html", "text/html"], ["pic.svg", "image/svg+xml"]]) {
+      const r = await fetch(`${BASE}/api/file?path=${f}`, { headers: { "x-hadron-token": TOKEN } });
+      const csp = r.headers.get("content-security-policy") || "";
+      ok(r.status === 200 && (r.headers.get("content-type") || "").startsWith(type) && /^sandbox\b/.test(csp) && csp.includes("allow-scripts") && !csp.includes("allow-same-origin"),
+        `${f} served as ${type} with CSP "${csp}" (sandbox, no allow-same-origin)`);
+      ok(r.headers.get("x-content-type-options") === "nosniff", `${f} carries nosniff`);
+    }
+    for (const f of ["page.html", "pic.svg"]) {
+      const h = await fetch(`${BASE}/api/file?path=${f}`, { method: "HEAD", headers: { "x-hadron-token": TOKEN } });
+      const csp = h.headers.get("content-security-policy") || "";
+      ok(h.status === 200 && /^sandbox\b/.test(csp) && csp.includes("frame-ancestors 'self'") && h.headers.get("x-content-type-options") === "nosniff", `HEAD ${f}: sandbox CSP + frame-ancestors + nosniff ("${csp}")`);
+    }
+    {
+      const g = await rawGet("/api/file?path=pic.svg", { "x-hadron-token": TOKEN });
+      const etag = g.headers.etag;
+      const c = etag ? await rawGet("/api/file?path=pic.svg", { "x-hadron-token": TOKEN, "If-None-Match": etag }) : { status: 0, headers: {} };
+      const csp = c.headers["content-security-policy"] || "";
+      ok(!!etag && c.status === 304 && /^sandbox\b/.test(csp) && !csp.includes("allow-same-origin"), `a 304 for the .svg keeps the sandbox CSP (${c.status}, "${csp}")`);
+    }
+    const t = await fetch(`${BASE}/api/file?path=notes.txt`, { headers: { "x-hadron-token": TOKEN } });
+    ok((t.headers.get("content-type") || "").startsWith("text/plain") && t.headers.get("x-content-type-options") === "nosniff", "a .txt file is text/plain + nosniff");
+    const mdjs = readFileSync(join(__dirname, "..", "..", "client", "markdown.js"), "utf-8");
+    const sb = (mdjs.match(/iframe\.sandbox = "([^"]*)"/) || [])[1] || "";
+    ok(sb.includes("allow-scripts") && !sb.includes("allow-same-origin"), `the HTML artifact iframe's sandbox has no allow-same-origin ("${sb}")`);
   }
   {
     // bad Origin → 403
@@ -96,9 +287,59 @@ async function main() {
     ok(r.status === 403, "jupyter-proxy from disallowed Origin rejected (403)");
     const r2 = await fetch(`${BASE}/marimo-proxy/9999/`, { headers: { Origin: "http://evil.example.com" } });
     ok(r2.status === 403, "marimo-proxy from disallowed Origin rejected (403)");
-    // Same-origin passes the guard, then 502s because nothing is listening on 9999.
-    const r3 = await fetch(`${BASE}/jupyter-proxy/9999/api`, { headers: { Origin: ORIGIN } });
-    ok(r3.status === 502, "jupyter-proxy with allowed Origin passes guard (502, no upstream)");
+    // A listener Hadron did not start: the proxy must never reach it.
+    let hits = 0;
+    const bait = netServer((sock) => { hits++; sock.destroy(); });
+    await new Promise((r) => bait.listen(0, "127.0.0.1", r));
+    const bp = bait.address().port;
+    try {
+      let r = await fetch(`${BASE}/marimo-proxy/${bp}/`, { headers: { Origin: ORIGIN } });
+      ok(r.status === 401, `marimo-proxy without token → 401 (${r.status})`);
+      r = await fetch(`${BASE}/marimo-proxy/${bp}/`, { headers: { Origin: ORIGIN, "x-hadron-token": TOKEN } });
+      ok(r.status === 404, `marimo-proxy to a port Hadron started no kernel on → 404 (${r.status})`);
+      r = await fetch(`${BASE}/jupyter-proxy/${bp}/api`, { headers: { Cookie: `hadron_token_${PORT}=${CV}` } });
+      ok(r.status === 404, `jupyter-proxy (cookie) to that port → 404 (${r.status})`);
+      r = await fetch(`${BASE}/jupyter-proxy/${bp}/api`, { method: "POST", headers: { Origin: ORIGIN, "x-hadron-token": TOKEN }, body: "{}" });
+      ok(r.status === 404, `jupyter-proxy POST to that port → 404 (${r.status})`);
+      const u1 = await rawUpgrade(`/marimo-proxy/${bp}/ws?token=${TOKEN}`, { Origin: ORIGIN });
+      ok(u1 === 404, `marimo WS upgrade to that port → 404 (${u1})`);
+      const u2 = await rawUpgrade(`/jupyter-proxy/${bp}/api/kernels/x/channels`, { Origin: ORIGIN });
+      ok(u2 === 401, `jupyter WS upgrade without token → 401 (${u2})`);
+      const u3 = await rawUpgrade(`/jupyter-proxy/${bp}/api/kernels/x/channels`, { Origin: ORIGIN, Cookie: `hadron_token_${PORT}=${CV}` });
+      ok(u3 === 404, `jupyter WS upgrade (cookie + own Origin) to that port → 404 (${u3})`);
+      const u4 = await rawUpgrade(`/jupyter-proxy/${bp}/api/kernels/x/channels`, { Cookie: `hadron_token_${PORT}=${CV}` });
+      ok(u4 === 401, `jupyter WS upgrade with the cookie and no Origin → 401 (${u4})`);
+      const u5 = await rawUpgrade(`/jupyter-proxy/${bp}/api/kernels/x/channels`, { Origin: ORIGIN, Cookie: `hadron_token_${PORT}=${CV}`, "Sec-Fetch-Site": "same-site" });
+      ok(u5 === 401, `jupyter WS upgrade with the cookie from a same-site page → 401 (${u5})`);
+      const u6 = await rawUpgrade(`/jupyter-proxy/${bp}/api/kernels/x/channels`, { Origin: ORIGIN, Cookie: `hadron_token_${PORT}=${TOKEN}` });
+      ok(u6 === 401, `jupyter WS upgrade with the raw token as the cookie → 401 (${u6})`);
+      // The cookie on a non-GET: only with an Origin naming this host and
+      // Sec-Fetch-Site absent or same-origin.
+      const pck = { Cookie: `hadron_token_${PORT}=${CV}`, "Content-Type": "application/json" };
+      const pp = `/jupyter-proxy/${bp}/api/contents`;
+      let q = await rawReq("POST", pp, { ...pck, Origin: ORIGIN }, "{}");
+      ok(q.status === 404, `proxy POST with the cookie + own Origin passes auth (404: no kernel there) (${q.status})`);
+      q = await rawReq("POST", pp, { ...pck, Origin: ORIGIN, "Sec-Fetch-Site": "same-origin" }, "{}");
+      ok(q.status === 404, `…with Sec-Fetch-Site: same-origin too (${q.status})`);
+      q = await rawReq("POST", pp, pck, "{}");
+      ok(q.status === 401, `proxy POST with the cookie and no Origin → 401 (${q.status})`);
+      q = await rawReq("POST", pp, { ...pck, Origin: `http://localhost:${PORT}` }, "{}");
+      ok(q.status === 401, `proxy POST with the cookie and an allowed Origin of another host name → 401 (${q.status})`);
+      q = await rawReq("POST", pp, { ...pck, Origin: ORIGIN, "Sec-Fetch-Site": "same-site" }, "{}");
+      ok(q.status === 401, `proxy POST with the cookie, own Origin, Sec-Fetch-Site: same-site → 401 (${q.status})`);
+      q = await rawReq("POST", pp, { Cookie: `hadron_token_${PORT}=${TOKEN}`, Origin: ORIGIN }, "{}");
+      ok(q.status === 401, `proxy POST with the raw token as the cookie → 401 (${q.status})`);
+      for (const [site, want] of [["same-origin", 404], ["none", 404], ["same-site", 401], ["cross-site", 401]]) {
+        q = await rawGet(`/jupyter-proxy/${bp}/api`, { Cookie: `hadron_token_${PORT}=${CV}`, "Sec-Fetch-Site": site });
+        ok(q.status === want, `proxy GET with the cookie, Sec-Fetch-Site: ${site} → ${want} (${q.status})`);
+      }
+      q = await rawGet(`/jupyter-proxy/${bp}/api`, { "x-hadron-token": TOKEN, "Sec-Fetch-Site": "cross-site" });
+      ok(q.status === 404, `proxy GET with the header token, Sec-Fetch-Site: cross-site → past auth (404) (${q.status})`);
+      await new Promise((r) => setTimeout(r, 200));
+      ok(hits === 0, `no request reached the unstarted listener (${hits} connections)`);
+    } finally {
+      bait.close();
+    }
   }
 
   console.log("\n[remote bind host allowlist]");
@@ -113,8 +354,9 @@ async function main() {
     } else {
       const RPORT = PORT + 1;
       const RWS = trackDir(mkdtempSync(join(tmpdir(), "hadron-rtest-")));
+      privateTmux(RWS);
       const rsrv = trackChild(spawn("node", [join(__dirname, "..", "..", "server", "index.js"), RWS], {
-        env: { ...process.env, ...PT.env, PORT: String(RPORT), HADRON_HOST: "0.0.0.0" },
+        env: { ...process.env, PORT: String(RPORT), HADRON_HOST: "0.0.0.0", TMUX: "", HADRON_TMUX_SOCKET: join(RWS, "tmux.sock") },
         stdio: ["ignore", "pipe", "pipe"],
       }));
       try {
@@ -144,13 +386,13 @@ async function main() {
         ok(byMixedCase.status === 409 || byMixedCase.status === 201, `mixed-case hostname ${swapped}:${RPORT} accepted (not 403) — case-insensitive allowlist`);
         const bad = await mk(`evil.example.com:${RPORT}`);
         ok(bad.status === 403, "foreign Host header still rejected (403) when bound 0.0.0.0");
+        const ownGet = await rawGet("/", { Host: `${ownIp}:${RPORT}` }, RPORT);
+        ok(ownGet.status === 200, `GET / by own IP accepted when bound 0.0.0.0 (${ownGet.status})`);
+        const badGet = await rawGet("/", { Host: `evil.example.com:${RPORT}` }, RPORT);
+        ok(badGet.status === 403, `GET / with a foreign Host rejected when bound 0.0.0.0 (${badGet.status})`);
       } finally {
         try { rsrv.kill("SIGKILL"); } catch {}
-        try {
-          const names = PT.tmux(["ls", "-F", "#{session_name}"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
-            .trim().split("\n").filter((n) => n.includes(`hadron-${RWS.split("/").pop()}`));
-          for (const n of names) try { PT.tmux(["kill-session", "-t", n]); } catch {}
-        } catch {}
+        killTmux(join(RWS, "tmux.sock"));
         try { rmSync(RWS, { recursive: true, force: true }); } catch {}
       }
     }
@@ -202,6 +444,25 @@ async function main() {
     // Non-string content rejected.
     r = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "edit-me.csv", content: 42 }) });
     ok(r.status === 400, "non-string content rejected (400)");
+    // Mode bits survive the temp + rename.
+    const sh = join(WS, "run.sh");
+    writeFileSync(sh, "#!/bin/sh\necho a\n");
+    chmodSync(sh, 0o750);
+    r = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "run.sh", content: "#!/bin/sh\necho b\n" }) });
+    ok(r.ok && (statSync(sh).mode & 0o7777) === 0o750 && readFileSync(sh, "utf-8").includes("echo b"), `an executable keeps its mode after a save (${(statSync(sh).mode & 0o7777).toString(8)})`);
+    const priv = join(WS, "private.md");
+    writeFileSync(priv, "a\n");
+    chmodSync(priv, 0o600);
+    r = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "private.md", content: "b\n" }) });
+    ok(r.ok && (statSync(priv).mode & 0o7777) === 0o600, `a 0600 file stays 0600 after a save (${(statSync(priv).mode & 0o7777).toString(8)})`);
+    // A symlinked artifact: the link stays, its target gets the content.
+    mkdirSync(join(WS, "real"), { recursive: true });
+    const target = join(WS, "real", "doc.md");
+    writeFileSync(target, "old\n");
+    symlinkSync(target, join(WS, "link.md"));
+    r = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "link.md", content: "new\n" }) });
+    ok(r.ok && lstatSync(join(WS, "link.md")).isSymbolicLink() && readFileSync(target, "utf-8") === "new\n", "a save through a symlink writes the target and keeps the link");
+    ok(!tmpLeft(WS) && !tmpLeft(join(WS, "real")), "no .hadron-write temp file left behind");
   }
 
   console.log("\n[resolve-path API (clickable terminal paths)]");
@@ -210,21 +471,21 @@ async function main() {
     writeFileSync(md, "# hi\n");
     // Existing workspace-relative file → canonical absolute path. No session id
     // (no live pane) falls back to the workspace root as the resolution base.
-    let r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("resolve-me.md")}`);
+    let r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("resolve-me.md")}`, { headers: authHeaders() });
     let j = await r.json();
     ok(r.status === 200 && j.path === md, "existing relative file resolves to canonical abs path");
     // Nonexistent path → 404 (link stays dark).
-    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("does-not-exist-xyz.md")}`);
+    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("does-not-exist-xyz.md")}`, { headers: authHeaders() });
     ok(r.status === 404, "nonexistent path → 404 (not lit)");
     // A directory is not a regular file → 404 (we only open files).
     mkdirSync(join(WS, "somedir"), { recursive: true });
-    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("somedir")}`);
+    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("somedir")}`, { headers: authHeaders() });
     ok(r.status === 404, "directory → 404 (not a regular file)");
     // A URL is not a file path → 400.
-    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("https://example.com/x.md")}`);
+    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("https://example.com/x.md")}`, { headers: authHeaders() });
     ok(r.status === 400, "URL token → 400 (not a file path)");
     // Missing path → 400.
-    r = await fetch(`${BASE}/api/resolve-path`);
+    r = await fetch(`${BASE}/api/resolve-path`, { headers: authHeaders() });
     ok(r.status === 400, "missing path → 400");
   }
 
@@ -248,7 +509,7 @@ async function main() {
     // also fire a duplicate to test dedupe
     adds.push(fetch(`${BASE}/api/sessions/appendee/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: "file0.md" }) }));
     await Promise.all(adds);
-    const r = await fetch(`${BASE}/api/sessions`);
+    const r = await fetch(`${BASE}/api/sessions`, { headers: authHeaders() });
     const list = await r.json();
     const me = list.find((s) => s.id === "appendee");
     ok(me.artifacts.length === 8, `concurrent appends all landed + deduped (got ${me.artifacts.length}, want 8)`);
@@ -269,11 +530,51 @@ async function main() {
   console.log("\n[whoami]");
   {
     const wsName = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
-    const r = await fetch(`${BASE}/api/whoami?tmuxSession=hadron-${wsName}-t1-worker`);
+    const r = await fetch(`${BASE}/api/whoami?tmuxSession=hadron-${wsName}-t1-worker`, { headers: authHeaders() });
     const j = await r.json();
     ok(r.status === 200 && j.id === "t1-worker", "whoami resolves tmux session name → agent");
-    const r2 = await fetch(`${BASE}/api/whoami?tmuxSession=some-other-session`);
+    const r2 = await fetch(`${BASE}/api/whoami?tmuxSession=some-other-session`, { headers: authHeaders() });
     ok(r2.status === 404, "whoami rejects non-hadron session");
+  }
+
+  console.log("\n[no session id on the wire]");
+  {
+    const sid = "0d5e1a7c-1111-4222-8333-944455556666"; // synthetic
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "sid-live", launchCommand: "shell" }) });
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "sid-gone", launchCommand: "shell" }) });
+    for (const id of ["sid-live", "sid-gone"]) {
+      const a = await fetch(`${BASE}/api/sessions/${id}/adopt`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ sessionId: sid, force: true }) });
+      ok(a.status === 200 && !(await a.text()).includes(sid), `adopt ${id} (forced) → 200, the reply carries no session id`);
+    }
+    ok(JSON.parse(readFileSync(join(WS, ".hadron", "agents", "sid-gone.json"), "utf-8")).runtime?.sessionId === sid, "the id is on the record on disk");
+    await fetch(`${BASE}/api/sessions/sid-gone`, { method: "DELETE", headers: authHeaders() });
+    const wsName = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
+    const reads = [
+      ["open GET /api/sessions", `${BASE}/api/sessions`, {}],
+      ["token GET /api/sessions", `${BASE}/api/sessions`, authHeaders()],
+      ["token GET /api/whoami", `${BASE}/api/whoami?tmuxSession=hadron-${wsName}-sid-live`, authHeaders()],
+      ["token GET /api/sessions/archived", `${BASE}/api/sessions/archived`, authHeaders()],
+    ];
+    for (const [label, url, headers] of reads) {
+      const r = await fetch(url, { headers });
+      const text = await r.text();
+      ok(r.status === 200 && text.includes("sid-") && !text.includes(sid) && !text.includes('"runtime"'), `${label}: no session id, no runtime (${r.status})`);
+    }
+    const arch = await (await fetch(`${BASE}/api/sessions/archived`, { headers: authHeaders() })).json();
+    ok(arch.some((a) => a.id === "sid-gone"), "the archived list still lists the archived agent");
+  }
+
+  console.log("\n[kernels config]");
+  {
+    let r = await fetch(`${BASE}/api/kernels`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ marimo: "/opt/env" }) });
+    ok(r.ok && JSON.parse(readFileSync(join(WS, ".hadron", "config.json"), "utf-8")).kernels?.marimo === "/opt/env", "PATCH /api/kernels lands in config.json");
+    ok(!readdirSync(join(WS, ".hadron")).some((f) => f.endsWith(".tmp")), "no temp file left beside config.json");
+    r = await fetch(`${BASE}/api/kernels`, { method: "PUT", headers: authHeaders(), body: JSON.stringify(["x"]) });
+    ok(r.status === 400, `PUT /api/kernels with a non-object → 400 (${r.status})`);
+    r = await fetch(`${BASE}/api/kernels`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ marimo: 5 }) });
+    ok(r.status === 400, `PATCH /api/kernels with a non-string path → 400 (${r.status})`);
+    r = await fetch(`${BASE}/api/kernels`, { headers: authHeaders() });
+    ok(r.ok && (await r.json()).marimo === "/opt/env", "GET /api/kernels with the token → the map");
   }
 
   console.log("\n[duplicate spawn]");
@@ -286,6 +587,105 @@ async function main() {
     ok(codes[0] === 201 && codes[1] === 409, "concurrent same-name create → one 201, one 409");
   }
 
+  console.log("\n[open session list: an allowlist]");
+  {
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "full-wire", group: "Ops", cwd: "sub", task: "secret task", launchCommand: "shell", artifacts: [{ type: "url", value: "https://example.com/a" }] }) });
+    await fetch(`${BASE}/api/sessions/full-wire`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ notes: "secret notes", pinned: true, parked: true, coreDismissed: ["/tmp/x"] }) });
+    await fetch(`${BASE}/api/sessions/full-wire/checkpoint`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ goal: "secret goal", next: "n" }) });
+    await fetch(`${BASE}/api/sessions/full-wire/related`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ related: "t1-worker" }) });
+    const open = await (await fetch(`${BASE}/api/sessions`)).json();
+    const fw = open.find((a) => a.id === "full-wire");
+    ok(fw && JSON.stringify(Object.keys(fw).sort()) === JSON.stringify(["group", "id", "name", "parked", "pinned", "state", "tmuxSession"]),
+      `the open form of an agent with every field set is exactly id, name, group, state, tmuxSession, pinned, parked (${fw && Object.keys(fw).sort().join(",")})`);
+    const allowed = new Set(["id", "name", "group", "state", "tmuxSession", "pinned", "parked", "context"]);
+    ok(open.every((a) => Object.keys(a).every((k) => allowed.has(k)) && (!a.context || Object.keys(a.context).every((k) => ["pct", "source", "level"].includes(k)))), "no agent on the open list carries a key outside the allowlist (context: pct/source/level)");
+    ok(!JSON.stringify(open).includes("secret"), "task, notes and checkpoint text are not on the open list");
+    const full = (await (await fetch(`${BASE}/api/sessions`, { headers: authHeaders() })).json()).find((a) => a.id === "full-wire");
+    ok(full && full.task === "secret task" && full.notes === "secret notes" && full.checkpoint?.goal === "secret goal" && full.artifacts?.length === 1 && full.cwd === join(WS, "sub") && full.relatedAgents?.includes("t1-worker"), "the token list carries them");
+    const ck = `hadron_token_${PORT}=${CV}`;
+    const listX = JSON.parse((await rawGet("/api/sessions", { Cookie: ck, "Sec-Fetch-Site": "cross-site" })).body).find((a) => a.id === "full-wire");
+    const listS = JSON.parse((await rawGet("/api/sessions", { Cookie: ck, "Sec-Fetch-Site": "same-origin" })).body).find((a) => a.id === "full-wire");
+    ok(listX && !("task" in listX) && listS?.task === "secret task", "GET /api/sessions with the cookie: cross-site → the open form, same-origin → the full one");
+    await fetch(`${BASE}/api/sessions/full-wire?force=true`, { method: "DELETE", headers: authHeaders() });
+  }
+
+  console.log("\n[file write: hard links, a folder swapped during the write]");
+  {
+    const a = join(WS, "hl-a.md"), b = join(WS, "hl-b.md");
+    writeFileSync(a, "one\n");
+    linkSync(a, b);
+    const r = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "hl-a.md", content: "two\n" }) });
+    ok(r.ok && readFileSync(a, "utf-8") === "two\n" && readFileSync(b, "utf-8") === "two\n" && statSync(a).ino === statSync(b).ino && statSync(a).nlink === 2,
+      "a file with two hard links is written in place: both names show the new content, one inode");
+    ok(!tmpLeft(WS), "no temp file left beside it");
+    const dir = join(WS, "swapdir");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "x.swap-me.md"), "orig\n");
+    const before = serverOut.length;
+    const w = await fetch(`${BASE}/api/file`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ path: "swapdir/x.swap-me.md", content: "moved\n" }) });
+    const wj = await w.json().catch(() => ({}));
+    await new Promise((res) => setTimeout(res, 200));
+    const logged = serverOut.slice(before);
+    ok(w.status === 409 && /folder changed/.test(wj.error || ""), `the folder swapped for a symlink between the check and the rename → 409 (${w.status} ${wj.error})`);
+    const moved = join(WS, "swapdir.moved", "x.swap-me.md");
+    ok(existsSync(moved) && readFileSync(moved, "utf-8") === "orig\n", "the original file is untouched");
+    ok(/\[file\] write to .*swapdir\/x\.swap-me\.md: its folder resolved to .*swapdir\.elsewhere after the rename — answered 409/.test(logged) && !logged.includes(TOKEN), "the server logs the path and where its folder went (no token)");
+  }
+
+  console.log("\n[kernel proxy: a live kernel, then the same port after its process exited]");
+  {
+    const env = mkdtempSync(join(tmpdir(), "hadron-fake-marimo-"));
+    mkdirSync(join(env, "bin"));
+    writeFileSync(join(env, "bin", "marimo"), FAKE_MARIMO);
+    chmodSync(join(env, "bin", "marimo"), 0o755);
+    // resolveKernelEnv takes an env only when it has bin/python3.
+    symlinkSync(execFileSync("/bin/sh", ["-c", "command -v python3"], { encoding: "utf-8" }).trim(), join(env, "bin", "python3"));
+    writeFileSync(join(WS, "nb.py"), "# notebook\n");
+    try {
+      await fetch(`${BASE}/api/kernels`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ marimo: env }) });
+      const st = await (await fetch(`${BASE}/api/marimo/start`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ filePath: "nb.py" }) })).json();
+      fakeMarimoPid = Number(readFileSync(join(env, "pid"), "utf-8"));
+      const pb = st.proxyBase;
+      ok(pb === `/marimo-proxy/${st.port}` && fakeMarimoPid > 0, `marimo start answers proxyBase ${pb}`);
+      let q = await rawGet(`${pb}/`, { "x-hadron-token": TOKEN });
+      ok(q.status === 200 && q.body === "fake-marimo GET leak=no", `proxy GET with the header token reaches the kernel, which sees no credential (${q.status} ${q.body})`);
+      if (q.status !== 200) console.log(`    fake marimo stderr: ${existsSync(join(env, "err")) ? readFileSync(join(env, "err"), "utf-8").slice(-800) : "(none)"}\n    server: ${serverOut.split("\n").filter((l) => /arimo/.test(l)).slice(-5).join(" | ")}`);
+      q = await rawGet(`${pb}/`, { Cookie: `hadron_token_${PORT}=${CV}` });
+      ok(q.status === 200 && q.body === "fake-marimo GET leak=no", `proxy GET with the cookie reaches it, cookie stripped (${q.body})`);
+      q = await rawReq("POST", `${pb}/api/kernel/run`, { Cookie: `hadron_token_${PORT}=${CV}`, Origin: ORIGIN, "Content-Type": "application/json" }, "{}");
+      ok(q.status === 200 && q.body === "fake-marimo POST leak=no", `proxy POST with the cookie + own Origin reaches it (${q.status} ${q.body})`);
+      q = await rawReq("POST", `${pb}/api/kernel/run`, { Cookie: `hadron_token_${PORT}=${CV}`, "Content-Type": "application/json" }, "{}");
+      ok(q.status === 401, `proxy POST with the cookie and no Origin → 401 (${q.status})`);
+      try { process.kill(fakeMarimoPid); } catch {}
+      let gone = false;
+      for (let i = 0; i < 30 && !gone; i++) { await new Promise((res) => setTimeout(res, 100)); gone = (await rawGet(`${pb}/`, { "x-hadron-token": TOKEN })).status === 404; }
+      fakeMarimoPid = null;
+      ok(gone, "after the kernel's process exited, its port is refused (404)");
+    } finally {
+      if (fakeMarimoPid) try { process.kill(fakeMarimoPid); } catch {}
+      fakeMarimoPid = null;
+      rmSync(env, { recursive: true, force: true });
+    }
+  }
+
+  console.log("\n[the cookie rotates on restart]");
+  {
+    const fp = "/api/file?path=notes.txt";
+    const oldCv = CV;
+    ok((await rawGet(fp, { Cookie: `hadron_token_${PORT}=${oldCv}` })).status === 200, "before the restart the cookie reads a file");
+    server.kill("SIGKILL");
+    await new Promise((res) => server.once("exit", res));
+    startServer();
+    await waitForServer();
+    let r = await rawGet(fp, { Cookie: `hadron_token_${PORT}=${oldCv}` });
+    ok(r.status === 401, `after the restart the old cookie → 401 on GET /api/file (${r.status})`);
+    r = await rawGet(fp, { "x-hadron-token": TOKEN, Cookie: `hadron_token_${PORT}=${oldCv}` });
+    CV = cookieIn(r);
+    ok(r.status === 200 && /^[0-9a-f]{64}$/.test(CV) && CV !== oldCv, "one header-token GET → 200 + Set-Cookie with a new value");
+    r = await rawGet(fp, { Cookie: `hadron_token_${PORT}=${CV}` });
+    ok(r.status === 200, `then a cookie GET → 200 (${r.status})`);
+  }
+
   console.log(`\n${failed === 0 ? "PASS" : "FAIL"}: ${passed} passed, ${failed} failed`);
 }
 
@@ -293,6 +693,7 @@ main()
   .catch((e) => { console.error(e); failed++; })
   .finally(() => {
     if (server) try { server.kill("SIGKILL"); } catch {}
+    if (fakeMarimoPid) try { process.kill(fakeMarimoPid); } catch {}
     killTmux();
     try { rmSync(WS, { recursive: true, force: true }); } catch {}
     process.exit(failed === 0 ? 0 : 1);

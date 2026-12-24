@@ -239,7 +239,11 @@ function renderHTMLArtifact(container, filePath, mtime) {
   const bust = mtime ? `&_=${encodeURIComponent(mtime)}` : "";
   iframe.src = `/api/file?path=${encodeURIComponent(filePath)}${bust}`;
   iframe.style.cssText = "position:absolute;top:0;left:0;width:100%;height:100%;border:none;background:#fff;border-radius:4px;";
-  iframe.sandbox = "allow-scripts allow-same-origin";
+  // No allow-same-origin: the page is agent-written and runs in an opaque
+  // origin, so it cannot reach this window, the token or the API (the server
+  // sends the same sandbox as a CSP header for direct navigations). Relative
+  // sub-resources (<img src="x.png">) resolve against /api/ and do not load.
+  iframe.sandbox = "allow-scripts allow-forms allow-popups allow-downloads";
   iframe.dataset.htmlIframe = "1";
   container.appendChild(iframe);
 }

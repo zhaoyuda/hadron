@@ -44,7 +44,7 @@ const BADGE_STUB = `
   navigator.clearAppBadge = () => { window.__badge.push(0); return window.__badgeReject ? Promise.reject(new Error("no")) : Promise.resolve(); };
 `;
 const badge = (page) => page.evaluate(() => window.__badge.slice());
-const live = async (id) => (await (await fetch(`${env.baseUrl}/api/sessions`)).json()).find((s) => s.id === id);
+const live = async (id) => (await (await fetch(`${env.baseUrl}/api/sessions`, { headers: { "x-hadron-token": env.token } })).json()).find((s) => s.id === id);
 
 try {
   // ── 1. manifest: open GET, explicit fields, named after the workspace ──
