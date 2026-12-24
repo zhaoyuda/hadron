@@ -263,6 +263,19 @@ console.log("attention revision (no tmux needed)");
   const answered = { id: "boot4", state: "idle", attentionRev: 2, ackRev: 1, attentionState: "done" };
   new StateDetector("boot4", answered, { poll: false })._setState("working");
   ok(answered.attentionRev === 2 && answered.ackRev === 2 && !needsAttention(answered), "a first verdict of working on an unread agent acks it (the operator answered while the server was down)");
+
+  // The rule holds once per server boot per agent: a monitor rebuilt mid-run
+  // (backend follow, restore → stopMonitor + startMonitor) is no boot.
+  const rebuilt = { id: "boot5", state: "idle", attentionRev: 3, ackRev: 3, attentionState: "done" };
+  new StateDetector("boot5", rebuilt, { poll: false })._setState("done");
+  ok(rebuilt.attentionRev === 3 && !needsAttention(rebuilt), "boot5's first detector: first verdict == attentionState → no raise");
+  rebuilt.state = "idle"; // what the restarted monitor starts from
+  rebuilt.attentionState = "done";
+  new StateDetector("boot5", rebuilt, { poll: false })._setState("done");
+  ok(rebuilt.attentionRev === 4 && needsAttention(rebuilt), "a second detector for the same agent in the same boot: done is an entry, raised (4 > 3)");
+  const fresh = { id: "boot6", state: "idle", attentionRev: 3, ackRev: 3, attentionState: "done" };
+  new StateDetector("boot6", fresh, { poll: false })._setState("done");
+  ok(fresh.attentionRev === 3, "…another agent's first detector still gets the boot rule");
 }
 
 if (!haveTmux) {

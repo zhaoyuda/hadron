@@ -20,6 +20,8 @@
  * test/unit/fixtures/state-detector/blocked-dialog-*.txt.
  */
 
+import { clipRows } from "./pane-rows.js";
+
 export const DIALOG_MAX_BODY_LINES = 40;
 export const DIALOG_MAX_LINE = 240;
 export const DIALOG_MAX_BYTES = 8192;
@@ -114,7 +116,7 @@ function findOptions(lines) {
  */
 export function parseDialog(rawLines) {
   if (!Array.isArray(rawLines) || !rawLines.length) return null;
-  const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.replace(/\s+$/, ""));
   while (lines.length && !lines[lines.length - 1]) lines.pop();
   const opt = findOptions(lines);
   if (!opt) return null;

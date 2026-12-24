@@ -26,7 +26,7 @@ const FIXTURES_DIR = join(__dirname, "fixtures", "state-detector");
 
 const EXPECTED = {
   // ── Thinking / streaming (no prompt visible) ──
-  "thinking-high-effort":          { state: "working", substatus: { type: "thinking" } },
+  "thinking-high-effort":          { state: "working", substatus: { type: "thinking", duration: "2m 31s", tokens: "2.3k" } },
   "thinking-basic":                { state: "working", substatus: { type: "thinking" } },
   "thinking-with-tokens":          { state: "working", substatus: { type: "thinking", tokens: "1.2k" } },
   "thinking-thought-for":          { state: "working", substatus: { type: "thinking", tokens: "832" } },
@@ -239,6 +239,21 @@ const EXPECTED = {
   "altscreen-vim-edit":     { input: { altScreen: true }, state: "working", substatus: { type: "editor" } },
   // Claude's own prompt editor (vi on claude-prompt-*.md) → waiting for the user.
   "altscreen-prompt-editor": { input: { altScreen: true }, state: "blocked", blockReason: "Needs input" },
+
+  // ── Reply text that quotes claude's status rows (synthetic screens) ──
+  // Footer forms ("· 2 local agents", "◯ … N/M agents done") count only below
+  // the input box's lower rule; "N shells / local agents still running" only as
+  // the run of rows right above the box; thinking / compacting / propagating
+  // only as a row starting with claude's spinner glyph (compacting/propagating
+  // also bare at column 0). substatus: null = no shell substatus either.
+  "idle-reply-mentions-local-agents":   { state: null, promptVisible: true, substatus: null },
+  "idle-reply-still-running":           { state: null, promptVisible: true, substatus: null },
+  "idle-reply-task-line":               { state: null, promptVisible: true, substatus: null },
+  "idle-reply-bullet-ellipsis-cjk":     { state: null, promptVisible: true, substatus: null },
+  "idle-reply-tool-ellipsis":           { state: null, promptVisible: true, substatus: null },
+  "idle-reply-compacting-prose":        { state: null, promptVisible: true, substatus: null },
+  "idle-reply-local-agents-narrow-40":  { state: null, promptVisible: true, substatus: null },
+  "idle-reply-cjk-narrow-40":           { state: null, promptVisible: true, substatus: null },
 };
 
 let passed = 0;
@@ -282,7 +297,11 @@ for (const file of files) {
     errors.push(`blockReason: expected "${expected.blockReason}", got "${result.blockReason}"`);
   }
 
-  // Check substatus fields if specified
+  // Check substatus fields if specified (null = none at all)
+  if (expected.substatus === null && result.substatus) {
+    ok = false;
+    errors.push(`substatus: expected null, got ${JSON.stringify(result.substatus)}`);
+  }
   if (expected.substatus) {
     if (!result.substatus) {
       ok = false;
@@ -453,6 +472,34 @@ for (const [lines, want, label] of [
     if ((got ? got.pct : null) !== want) { bad++; console.log(`  ✗ FAIL: fixture ${f} → ${JSON.stringify(got)} (want ${want})`); }
   }
   if (!bad) { console.log("  ✓ every state fixture: null except idle-100pct-context (100)"); passed++; } else failed += bad;
+}
+
+// A hostile row (a tool printing 5000 digits, spaces or dashes) costs every
+// reader a few milliseconds: rows are clipped to MAX_ROW (server/pane-rows.js)
+// and no pattern backtracks over a whole row more than linearly.
+console.log("\n[adversarial 5000-char rows]");
+{
+  const { detectCursorState } = await import("../../server/cursor-state.js");
+  const { detectCodexState } = await import("../../server/codex-state.js");
+  const { detectPiState } = await import("../../server/pi.js");
+  const { parseDialog } = await import("../../server/dialog.js");
+  const R = "─".repeat(60);
+  const rows = {
+    "◯ + digits": "◯ " + "1".repeat(4998), "digits": "1".repeat(5000), "✻ + spaces": "✻ " + " ".repeat(4997) + "x",
+    "tabs": "  " + "\t".repeat(4998), "· 1 + digits": "· 1 " + "1".repeat(4996), "rule": "─".repeat(5000),
+  };
+  const readers = { detectState, contextFromPane, apiErrorReason: (l) => l.forEach(apiErrorReason), detectCursorState, detectCodexState, detectPiState, parseDialog };
+  let bad = 0, worst = 0, at = "";
+  for (const [rname, x] of Object.entries(rows)) {
+    const screens = { above: ["● hi", x, "", R, "❯ ", R, "  ⏵⏵ bypass permissions on"], below: ["● hi", "", R, "❯ ", R, x], alone: [x] };
+    for (const [where, lines] of Object.entries(screens)) for (const [name, fn] of Object.entries(readers)) {
+      let ms = Infinity;
+      for (let k = 0; k < 3; k++) { const t = performance.now(); fn(lines); ms = Math.min(ms, performance.now() - t); }
+      if (ms > worst) { worst = ms; at = `${name} · ${rname} ${where}`; }
+      if (ms >= 50) { bad++; console.log(`  ✗ ${name} · ${rname} ${where}: ${ms.toFixed(1)} ms (limit 50)`); }
+    }
+  }
+  if (!bad) { console.log(`  ✓ every reader under 50 ms on every row (worst ${worst.toFixed(1)} ms: ${at})`); passed++; } else failed += bad;
 }
 
 console.log(`\n  ${passed} passed, ${failed} failed, ${skipped} skipped\n`);

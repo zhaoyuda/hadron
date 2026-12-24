@@ -29,6 +29,7 @@ import { homedir } from "os";
 import { execFileSync } from "child_process";
 import { fileURLToPath } from "url";
 import { verifyHookClaim } from "./checkpoint.js";
+import { clipRows } from "./pane-rows.js";
 
 const RULE_RE = /^─{20,}$/;
 const STATUS_BORDER_RE = /^─{1,4} (\S) (\S.*?)\s*─*$/;
@@ -74,7 +75,7 @@ function readDialog(rows) {
 }
 
 export function detectPiState(rawLines, opts = {}) {
-  const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.replace(/\s+$/, ""));
   if (opts.altScreen) return { state: "working", substatus: { type: "editor" }, stale: false, altScreen: true };
   const end = lastDrawn(lines);
   if (end < 0) return { state: "unknown" };

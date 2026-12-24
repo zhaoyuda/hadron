@@ -116,12 +116,30 @@ npm test
 #                            from the last DRAWN row, a pane not yet full no longer hides an API error or a ❯ 1. selection;
 #                            only text below the composer's ❯ line can block on a dialog phrase, and only text below the
 #                            operator's previous ❯ prompt can be the API error — an error above a later prompt, or a reply
-#                            quoting "Do you want to proceed?", is superseded and reads null)
+#                            quoting "Do you want to proceed?", is superseded and reads null; claude's status rows count only
+#                            where claude draws them (synthetic idle-reply-* screens, CJK and 40-col: a reply quoting them is at
+#                            the prompt with no substatus) — footer forms ("· N local agents" / "· N shells", "◯ … N/M agents
+#                            done") only below the input box's lower rule, "N shells / local agents still running" only as the
+#                            run of such rows right above the box, thinking / compacting / propagating only on a row starting
+#                            with claude's spinner glyph [·✢✳✶✻✽*] at column 0 (compacting/propagating also bare there) —
+#                            "  - 下一步：…" or "  ⎿  Building…" is reply text; every stale working verdict carries `evidence`
+#                            (the row it was read from); every reader (state-detector, dialog, cursor-state, codex-state, pi)
+#                            clips each row to MAX_ROW 1000 chars (server/pane-rows.js — a capture-pane row is at most the pane
+#                            width) and a 5000-char hostile row (digits after "◯ ", spaces after "✻ ", tabs, a rule) costs each
+#                            reader under 50 ms on screens with it above, below and alone)
 #   + test-state-machine.js (nextState reducer — temporal transitions; idle/done refresh a shell substatus
 #                            in place, a turn ending with a shell still running settles to done; a block whose reason
 #                            changes (Usage limit → Model unavailable) refreshes blockReason after 2 snaps in a row —
 #                            { blockReason } decision, no new entry: attention not re-raised, state clock kept; a shell / non-agent /
-#                            alt-screen tick in between restarts the count, a manual override in force keeps the reason)
+#                            alt-screen tick in between restarts the count, a manual override in force keeps the reason;
+#                            a stale working verdict at the prompt holds working only while it moves — its `evidence` row (a
+#                            spinner's timer) or the pane content changes; staleSettleThreshold (30) polls with neither
+#                            moving settle to done (staleEvidence on the machine, kept by the detector): a ticking spinner
+#                            over 120 unchanged polls stays working; a "Waiting for N background agents" verdict (substatus
+#                            agents — claude never animates that line) is exempt and stays working until the agents' report
+#                            under it (test-state-eval), and holds idle at idle; each idle-reply-* screen
+#                            keeps an idle agent idle for 40 polls with attention untouched and ends a real turn in done
+#                            after 8 polls with attention raised)
 #   + test-security.js      (auth, cwd policy, injection, concurrency over HTTP)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
 #                            bare-shell pane is refused 409 unless force — no paste into zsh)
@@ -195,7 +213,9 @@ npm test
 #                            context meter's sticky rule at the tmux boundary (agent-process pane with the footer → contextPct,
 #                            a shell foreground keeps the reading while working and drops it otherwise, read before _applySnap); it
 #                            covers the boot rule: a first post-boot verdict equal to the persisted attentionState is a
-#                            re-recognition, not an entry — a read agent stays read across a restart;
+#                            re-recognition, not an entry — a read agent stays read across a restart; it holds once per server
+#                            boot per agent (module-level set by agent id): a second detector for the same agent (backend
+#                            follow, restore) raises on done like any entry;
 #                            record durability (prod 2026-10-01: a 0-byte <id>.json made the agent vanish from the dashboard
 #                            while its tmux session ran on for 15 h): writeAgentFile goes through <id>.json.<pid>.tmp + rename
 #                            (21 saves → no temp file, every record parses); an unreadable record at boot is moved aside to

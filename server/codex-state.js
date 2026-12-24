@@ -18,6 +18,7 @@
 import { readdirSync, statSync, openSync, readSync, closeSync, realpathSync, accessSync, constants } from "fs";
 import { join, isAbsolute, delimiter } from "path";
 import { homedir } from "os";
+import { clipRow, clipRows } from "./pane-rows.js";
 
 const RULE_RE = /^─{8,}$/;
 const PROMPT_RE = /^›(?:\s(.*))?$/;
@@ -39,7 +40,7 @@ const lastDrawn = (lines) => { for (let i = lines.length - 1; i >= 0; i--) if (l
 // "[ ! ] Action Required | thread | project" (either blink frame) → approval;
 // a braille spinner first → working; any other title → no signal.
 export function codexTitle(title) {
-  const t = String(title ?? "").trim();
+  const t = clipRow(title).trim();
   if (!t) return null;
   if (/^\[\s*[!.]\s*\]\s*Action Required\b/.test(t)) return "approval";
   if (SPINNER_RE.test(t)) return "working";
@@ -90,7 +91,7 @@ function readDialog(lines, end, kind) {
 }
 
 export function detectCodexState(rawLines, opts = {}) {
-  const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.replace(/\s+$/, ""));
   const title = codexTitle(opts.title);
   const end = lastDrawn(lines);
   if (end < 0) return { state: "unknown" };

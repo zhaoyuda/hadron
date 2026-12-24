@@ -10,6 +10,7 @@
 import { parseDialog } from "./dialog.js";
 import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
+import { clipRow, clipRows } from "./pane-rows.js";
 import { detectCursorState, grokTitleHold, grokHoldApplies, CURSOR_CMD_RE, CURSOR_ARGS_RE, cursorCmdCandidate, cursorUnderPid, psTable } from "./cursor-state.js";
 import { detectPiState, PI_CMD_RE, PI_ARGS_RE, piCmdCandidate, reconcilePiEvent } from "./pi.js";
 import { detectCodexState, CODEX_CMD_RE, CODEX_ARGS_RE, codexCmdCandidate } from "./codex-state.js";
@@ -233,13 +234,20 @@ const AUTOCOMPLETE_RE = /^\s*\/\w+\s{2,}\S/;
 
 // ── Working indicators ──
 
-// Thinking/streaming indicator — spinner animates through ✢✽✶·+※ etc.
-// Match: <any-char> <description>… (<duration> · <tokens> tokens [· extra info])
-// Description can be multi-word (e.g. "Landing ds 2026-05-26 scoring…")
-const THINKING_RE = /^.\s+\S.*…\s*\((\d+[smh][\dsmh ]*)\s*(?:·\s*[↓↑]?\s*([\d.]+k?)\s*tokens?)?[^)]*\)/;
+// claude's spinner: one frame of "·✢✳✶✻✽" (darwin) / "·✢*✶✻✽" (elsewhere) drawn
+// at column 0. Every spinner-shaped indicator below is anchored to it, so a
+// reply line ("  - next: deploy…", "  ⎿  Building project…") is never one.
+const SPIN = "[·✢✳✶✻✽*]";
 
-// Same spinner but without duration yet (just started): <any-char> <description>…
-const THINKING_BARE_RE = /^.\s+\S.*…\s*$/;
+// Thinking/streaming indicator: <spinner> <description>… (<duration> · <tokens> tokens [· extra info])
+// Description can be multi-word (e.g. "Landing ds 2026-05-26 scoring…")
+const THINKING_RE = new RegExp("^" + SPIN + "\\s+\\S.*…\\s*\\((\\d+[smh][\\dsmh ]*)\\s*(?:·\\s*[↓↑]?\\s*([\\d.]+k?)\\s*tokens?)?[^)]*\\)");
+
+// Same spinner but without duration yet (just started): <spinner> <description>…
+const THINKING_BARE_RE = new RegExp("^" + SPIN + "\\s+\\S.*…$");
+
+// Broad fallback: any "<spinner> <description>… (" row
+const THINKING_ANY_RE = new RegExp("^" + SPIN + "\\s+\\S.*…\\s*\\(");
 
 // ⎿  Waiting… = tool currently executing
 const TOOL_WAITING_RE = /⎿\s+Waiting…/;
@@ -265,26 +273,29 @@ const BACKGROUND_AGENTS_RE = /Waiting for \d+ (?:background agents?|dynamic work
 // canary to recapture at the next claude bump.
 const AGENT_FINISHED_RE = /^[⏺●]\s+(?:Agent|Workflow) ".+" finished ·|^›\s+Message from @\S+ \(ctrl\+o to expand\)/;
 
-// Background shell(s) still running
-const SHELL_RUNNING_RE = /(\d+) shells? still running/;
+// Background shell(s) still running — claude's own row, near the left edge,
+// right above the input box (see stillRunningRows)
+const SHELL_RUNNING_RE = /^\s{0,4}(\d{1,4}) shells? still running\b/;
 
 // Chrome status bar: "· 2 shells" (persistent indicator after message scrolls away)
 const SHELL_CHROME_RE = /·\s*(\d+)\s+shells?\b/;
 
-// Local agent(s) still running
-const LOCAL_AGENT_RE = /(\d+) local agents? still running/;
+// Local agent(s) still running — same place as the shell row
+const LOCAL_AGENT_RE = /^\s{0,4}(\d{1,4}) local agents? still running\b/;
 
 // Chrome status bar: "· 1 local agent"
 const LOCAL_AGENT_CHROME_RE = /·\s*(\d+)\s+local agents?\b/;
 
-// Task progress line: ◯ task-name ... N/M agents done · time · ↓ tokens
-const TASK_PROGRESS_RE = /◯\s+\S+.*\d+\/\d+\s+agents?\s+done\b/;
+// Task progress row under the input box: "◯ task-name ... N/M agents done · time · ↓ tokens".
+// Two linear tests (the row's head, then the count anywhere in it).
+const TASK_ROW_RE = /^\s{0,4}◯\s+\S/;
+const TASK_DONE_RE = /(?<!\d)\d{1,6}\/\d{1,6}\s+agents?\s+done\b/;
 
-// Propagating… (streaming response to screen)
-const PROPAGATING_RE = /Propagating…\s*\(([^)]+)\)/;
+// Propagating… (streaming response to screen); spinner optional, at column 0
+const PROPAGATING_RE = new RegExp("^(?:" + SPIN + "\\s+)?Propagating…\\s*\\(([^()]+)\\)");
 
 // Compacting conversation… (with or without duration — /compact shows progress bar, no parens)
-const COMPACTING_RE = /Compacting\s+\w+…/;
+const COMPACTING_RE = new RegExp("^(?:" + SPIN + "\\s+)?Compacting\\s+\\w+…");
 
 // API retry in progress: "Retrying in 3s · attempt 2/10" — a transient API
 // failure the agent is auto-recovering from. Real-time work, and crucially the
@@ -477,6 +488,7 @@ function truncatedLimitHead(line) {
 }
 export function apiErrorReason(line) {
   if (typeof line !== "string") return "API error";
+  line = clipRow(line);
   // before the quota bucket on purpose: "Context limit reached" carries "limit
   // reached" and would read "Usage limit"; a context-full head is never a quota
   if (CONTEXT_FULL_RE.test(line)) return "Context full";
@@ -520,6 +532,7 @@ const CONTEXT_USED_RE = /(\d{1,3})% context used\b/;
 const CONTEXT_LEFT_RE = /(\d{1,3})% until auto-compact\b|Context low \((\d{1,3})% remaining\)/;
 const CONTEXT_TAIL_LINES = 16;   // chrome under the box (statusline, hints) — the prompt-line rule keeps replies out
 export function contextFromPane(rawLines) {
+  rawLines = clipRows(rawLines);
   let end = rawLines.length;
   while (end > 0 && !(rawLines[end - 1] || "").trim()) end--;   // trailing blank rows
   const start = Math.max(0, end - CONTEXT_TAIL_LINES);
@@ -549,6 +562,7 @@ function dialogAtBottom(rawLines, dialog) {
 }
 
 export function detectState(rawLines, opts = {}) {
+  rawLines = clipRows(rawLines); // see server/pane-rows.js
   // ── Step 0: Alt-screen (full-screen TUI) short-circuit ──
   // When the pane is in the alternate screen buffer, it's a full-screen TUI
   // (vim, less, htop) — the captured content is a file/buffer, NOT Claude's
@@ -627,22 +641,26 @@ export function detectState(rawLines, opts = {}) {
   // When prompt IS visible, flag `promptVisible` so the caller (StateDetector) can
   // use content-change detection to distinguish stale indicators from active work.
 
+  // Every stale verdict carries `evidence`, the row it was read from: nextState
+  // settles a working agent whose evidence and pane content stop moving at the
+  // prompt (a spinner's timer and frame move every poll while the turn runs).
+
   // 3a. Propagating… / Compacting…
   for (const line of above) {
     const pm = line.match(PROPAGATING_RE);
     if (pm) {
       const info = pm[1];
       const durMatch = info.match(/^([\d]+[smh][\d\s·smh]*?)(?:\s*·|$)/);
-      const tokMatch = info.match(/↓?\s*([\d.]+k?)\s*tokens?/);
+      const tokMatch = info.match(/(?<![\d.])([\d.]{1,12}k?)\s{0,3}tokens?/);
       return {
-        state: "working", promptVisible: hasPrompt, stale: true,
+        state: "working", promptVisible: hasPrompt, stale: true, evidence: line,
         substatus: { type: "streaming", duration: durMatch?.[1]?.trim() || null, tokens: tokMatch?.[1] || null },
       };
     }
     if (COMPACTING_RE.test(line)) {
-      const durM = line.match(/\(([^)]+)\)/);
+      const durM = line.match(/\(([^()]+)\)/);
       return {
-        state: "working", promptVisible: hasPrompt, stale: true,
+        state: "working", promptVisible: hasPrompt, stale: true, evidence: line,
         substatus: { type: "compacting", duration: durM?.[1]?.trim() || null },
       };
     }
@@ -673,7 +691,7 @@ export function detectState(rawLines, opts = {}) {
     const m = line.match(THINKING_RE);
     if (m) {
       return {
-        state: "working", promptVisible: hasPrompt, stale: true,
+        state: "working", promptVisible: hasPrompt, stale: true, evidence: line,
         substatus: { type: "thinking", duration: m[1].trim(), tokens: m[2] || null },
       };
     }
@@ -681,15 +699,15 @@ export function detectState(rawLines, opts = {}) {
 
   // 3d. Bare thinking: <spinner> <description>… (no duration yet)
   for (const line of above) {
-    if (THINKING_BARE_RE.test(line.trim())) {
-      return { state: "working", promptVisible: hasPrompt, stale: true, substatus: { type: "thinking" } };
+    if (THINKING_BARE_RE.test(line.trimEnd())) {
+      return { state: "working", promptVisible: hasPrompt, stale: true, evidence: line, substatus: { type: "thinking" } };
     }
   }
 
   // 3e. Broad fallback: any "<spinner> <description>… (...)" pattern
   for (const line of above) {
-    if (/^.\s+\S.*…\s*\(/.test(line)) {
-      return { state: "working", promptVisible: hasPrompt, stale: true, substatus: { type: "thinking" } };
+    if (THINKING_ANY_RE.test(line)) {
+      return { state: "working", promptVisible: hasPrompt, stale: true, evidence: line, substatus: { type: "thinking" } };
     }
   }
 
@@ -707,7 +725,7 @@ export function detectState(rawLines, opts = {}) {
   let waitIdx = -1;
   for (let i = tail.length - 1; i >= 0; i--) if (BACKGROUND_AGENTS_RE.test(tail[i])) { waitIdx = i; break; }
   if (waitIdx >= 0 && !tail.slice(waitIdx + 1).some((l) => AGENT_FINISHED_RE.test(l))) {
-    return { state: "working", promptVisible: hasPrompt, stale: hasPrompt, substatus: { type: "agents" } };
+    return { state: "working", promptVisible: hasPrompt, stale: hasPrompt, evidence: tail[waitIdx], substatus: { type: "agents" } };
   }
 
   // 4b. Background shells or local agents (check content + chrome status bar).
@@ -718,19 +736,27 @@ export function detectState(rawLines, opts = {}) {
   // The count is remembered and decided in step 6: prompt visible and nothing
   // else going on → idle, with the count as substatus so the deck still shows
   // "· 1 shell"; no prompt → working; a blocked dialog (step 5) wins over both.
+  // Each form is read only where claude draws it: the footer forms ("· 1 shell",
+  // "· 3 local agents", the "◯ task … N/M agents done" row) below the input
+  // box, the "N shells / local agents still running" rows as the run right
+  // above it (chromeRows / stillRunningRows) — the same words in a reply above
+  // the box are transcript.
   let shellSub = null;
-  for (const line of tail) {
-    const sm = line.match(SHELL_RUNNING_RE) || line.match(SHELL_CHROME_RE);
+  const chrome = chromeRows(tail, end, promptIdx);
+  const still = stillRunningRows(tail, end, promptIdx);
+  for (let k = 0; k < tail.length; k++) {
+    const line = tail[k];
+    const sm = (still.has(k) && line.match(SHELL_RUNNING_RE)) || (chrome.has(k) && line.match(SHELL_CHROME_RE));
     if (sm) {
       shellSub = { type: "shell", count: parseInt(sm[1]) };
       // no `continue`: the chrome puts "· 1 shell  · 3 local agents" on ONE
       // line, and running local agents must still read as working below.
     }
-    const am = line.match(LOCAL_AGENT_RE) || line.match(LOCAL_AGENT_CHROME_RE);
+    const am = (still.has(k) && line.match(LOCAL_AGENT_RE)) || (chrome.has(k) && line.match(LOCAL_AGENT_CHROME_RE));
     if (am) {
       return { state: "working", substatus: { type: "agents", count: parseInt(am[1]) } };
     }
-    if (TASK_PROGRESS_RE.test(line)) {
+    if (chrome.has(k) && TASK_ROW_RE.test(line) && TASK_DONE_RE.test(line)) {
       return { state: "working", substatus: { type: "agents" } };
     }
   }
@@ -784,6 +810,50 @@ export function detectState(rawLines, opts = {}) {
   return { state: "inconclusive", substatus: null };
 }
 
+// The input box's rules: a row of ─ / ━ only.
+const RULE_ROW_RE = /^[─━]+$/;
+
+// Tail indices of the footer — the rows below the input box's lower rule (the
+// first rule under the ❯ line; no rule → every row under the ❯ line). Without
+// a prompt line: the rows below the bottom-most rule in the tail, or the whole
+// tail when it has none.
+function chromeRows(tail, end, promptIdx) {
+  const base = end - tail.length;
+  let from = 0;
+  if (promptIdx >= 0) {
+    from = Math.max(0, promptIdx + 1 - base);
+    for (let k = from; k < tail.length; k++) if (RULE_ROW_RE.test(tail[k].trim())) { from = k + 1; break; }
+  } else {
+    for (let k = tail.length - 1; k >= 0; k--) if (RULE_ROW_RE.test(tail[k].trim())) { from = k + 1; break; }
+  }
+  const out = new Set();
+  for (let k = from; k < tail.length; k++) out.add(k);
+  return out;
+}
+
+// Tail indices of claude's "N shells / local agents still running" banner: the
+// run of such rows right above the input box (blank rows between skipped; the
+// first other row ends it). The box's top is its upper rule (just above the ❯
+// line), else the ❯ line itself; without a prompt line, the bottom-most rule in
+// the tail, else the end of the tail.
+function stillRunningRows(tail, end, promptIdx) {
+  const base = end - tail.length;
+  let top = tail.length;
+  if (promptIdx >= 0) {
+    top = Math.min(tail.length, Math.max(0, promptIdx - base));
+    for (let k = top - 1; k >= Math.max(0, top - 2); k--) if (RULE_ROW_RE.test(tail[k].trim())) { top = k; break; }
+  } else {
+    for (let k = tail.length - 1; k >= 0; k--) if (RULE_ROW_RE.test(tail[k].trim())) { top = k; break; }
+  }
+  const out = new Set();
+  for (let k = top - 1; k >= 0; k--) {
+    if (!tail[k].trim()) continue;
+    if (!SHELL_RUNNING_RE.test(tail[k]) && !LOCAL_AGENT_RE.test(tail[k])) break;
+    out.add(k);
+  }
+  return out;
+}
+
 function _findToolName(lines, fromIdx) {
   for (let j = fromIdx - 1; j >= 0; j--) {
     const m = lines[j].match(TOOL_CALL_RE) || lines[j].match(TOOL_CALL_INDENT_RE);
@@ -806,12 +876,14 @@ function _findToolName(lines, fromIdx) {
  *
  * `m` fields: current, blockReason, substatus, notWorking, inconclusive, blockedHits,
  *             shellHits, reasonHits + pendingReason (a new block reason seen in a row),
- *             settleThreshold (default 8), inconclusiveThreshold (2).
+ *             staleEvidence (the last stale indicator's row while working at the prompt),
+ *             settleThreshold (default 8), staleSettleThreshold (30), inconclusiveThreshold (2).
  * inputs: cmd, snap (from detectState), contentChanged, canTransition.
  */
 export function nextState(m, { cmd, snap, contentChanged, canTransition, agent }) {
   const settleThreshold = m.settleThreshold ?? 8;
   const inconclusiveThreshold = m.inconclusiveThreshold ?? 2;
+  const staleSettleThreshold = m.staleSettleThreshold ?? 30;
   // `agent` (cursor backend): the caller has already decided whether the agent
   // process holds the pane — its pane command (`node` on macOS) proves nothing.
   const isAgent = typeof agent === "boolean" ? agent : AGENT_PROCESS_RE.test(cmd);
@@ -874,14 +946,32 @@ export function nextState(m, { cmd, snap, contentChanged, canTransition, agent }
     // background agents/shells) are real-time — trust them immediately, which also
     // fixes the sluggish idle→working detection for tool/streaming work.
     if (snap.stale && snap.promptVisible && !contentChanged && current !== "working") {
+      m.staleEvidence = null;
       return null;
     }
-    m.notWorking = 0; m.inconclusive = 0; m.blockedHits = 0;
+    m.inconclusive = 0; m.blockedHits = 0;
+    // A stale indicator at the prompt holds `working` only while it moves: its
+    // row (`evidence` — a spinner's timer and frame) or the pane content changes.
+    // staleSettleThreshold polls with neither moving is a leftover — settle to
+    // done like an unmoving prompt. The first such snap counts as moving. A
+    // "Waiting for N background agents" line (substatus agents) never animates
+    // and holds while the agents run; detectState ends it on their report.
+    if (snap.stale && snap.promptVisible && current === "working" && snap.substatus?.type !== "agents") {
+      const moved = contentChanged || m.staleEvidence == null || snap.evidence == null || snap.evidence !== m.staleEvidence;
+      m.staleEvidence = snap.evidence ?? null;
+      if (moved) { m.notWorking = 0; return { substatus: snap.substatus }; }
+      m.notWorking++;
+      if (m.notWorking >= staleSettleThreshold && canTransition) { m.notWorking = 0; m.staleEvidence = null; return { state: "done", substatus: null }; }
+      return { substatus: snap.substatus };
+    }
+    m.notWorking = 0;
+    m.staleEvidence = snap.stale && snap.promptVisible ? snap.evidence ?? null : null;
     if (current !== "working") {
       return canTransition ? { state: "working", substatus: snap.substatus } : null;
     }
     return { substatus: snap.substatus };
   }
+  m.staleEvidence = null;
 
   if (snap.state === "blocked") {
     m.notWorking = 0; m.inconclusive = 0;
@@ -1006,6 +1096,10 @@ async function cursorLookup(paneTarget, argsRe = CURSOR_ARGS_RE) {
   const table = await psTable();
   return table === null ? null : cursorUnderPid(table, pid, 3, argsRe);
 }
+
+// Agents whose detector has decided a state since this server booted (the boot
+// rule in _setState applies to the first one only).
+const bootVerdicts = new Set();
 
 export class StateDetector {
   constructor(tmuxSessionName, session, { poll = true } = {}) {
@@ -1341,6 +1435,7 @@ export class StateDetector {
       shellHits: this.shellDoneCount,
       reasonHits: this.reasonHits || 0,
       pendingReason: this.pendingReason || null,
+      staleEvidence: this.staleEvidence ?? null,
       settleThreshold: this.settleThreshold,
       inconclusiveThreshold: this.inconclusiveThreshold,
     };
@@ -1352,6 +1447,7 @@ export class StateDetector {
     this.shellDoneCount = m.shellHits;
     this.reasonHits = m.reasonHits;
     this.pendingReason = m.pendingReason;
+    this.staleEvidence = m.staleEvidence ?? null;
 
     if (decision) {
       if (decision.state) {
@@ -1433,8 +1529,10 @@ export class StateDetector {
     // operator had triaged to zero before a service restart. A first verdict
     // equal to the persisted attentionState is therefore not an entry; any
     // later transition, or a first verdict of a different kind, is.
-    const firstVerdict = !this._verdictSeen;
-    this._verdictSeen = true;
+    // Once per server boot per agent: a monitor rebuilt mid-run (backend follow,
+    // restore) is no boot, its first verdict is an entry like any other.
+    const firstVerdict = !bootVerdicts.has(this.session.id);
+    bootVerdicts.add(this.session.id);
     if ((state === "done" || state === "blocked") && !(firstVerdict && state === this.session.attentionState)) {
       raiseAttention(this.session, this.onAttention, state);
     } else if (state === "working") {

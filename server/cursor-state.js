@@ -36,6 +36,7 @@ import { execFile } from "child_process";
 import { accessSync, statSync, realpathSync, constants as fsc } from "fs";
 import { join, delimiter, isAbsolute, basename } from "path";
 import { homedir } from "os";
+import { clipRow, clipRows } from "./pane-rows.js";
 
 export const CURSOR_PLACEHOLDERS = ["Add a follow-up", "Plan, search, build anything"];
 const SPINNER_RE = /^\s*[⠀-⣿]{1,3}\s+[A-Z][a-z]+(?:…|\.\.\.)?\s+[\d.]+k?\s+tokens?\b/;
@@ -263,7 +264,7 @@ const T_SPINNER_RE = /^[\u2801-\u28ff]$/;
 const T_ACTION_RE = /^(?:(⚠)\s*)?Action required$/;
 const T_WAITING_RE = /^Waiting for (answers|plan approval)\b/;
 export function grokTitle(title) {
-  const items = String(title ?? "").trim().split(" - ").map((t) => t.trim());
+  const items = clipRow(title).trim().split(" - ").map((t) => t.trim());
   if (items[items.length - 1] !== "grok") return null;
   const last = items.length - 1;
   let i = 0;
@@ -346,7 +347,7 @@ export function detectCursorState(rawLines, opts = {}) {
 }
 
 function detectCursorScreen(rawLines, opts) {
-  const lines = rawLines.map((l) => String(l ?? "").replace(/\s+$/, ""));
+  const lines = clipRows(rawLines).map((l) => l.replace(/\s+$/, ""));
   const end = lastDrawn(lines);
   // Grok Build draws in the alternate screen unless launched --no-alt-screen
   // (Hadron launches it so; a hand-started one is read there too). Anything

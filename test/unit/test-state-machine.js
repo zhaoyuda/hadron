@@ -150,6 +150,74 @@ console.log("\n[stale thinking vs strong indicator at idle]");
   ok(d && d.state === "working", "API retry → working immediately even with frozen (unchanging) content");
 }
 
+console.log("\n[a stale indicator at the prompt holds working only while it moves]");
+{
+  // A long silent tool call: claude's spinner row ticks (its timer and frame
+  // change — `evidence`) while the pane above is unchanged.
+  const m = machine("working");
+  let flipped = false;
+  for (let i = 0; i < 120; i++) {
+    const d = T(m, { cmd: "node", snap: { ...sThinkStale, evidence: `✻ Pondering… (${i}s · ↓ 1.2k tokens)` } });
+    if (d && d.state) flipped = true;
+  }
+  ok(!flipped && m.notWorking === 0, "spinner row ticking for 120 polls, content unchanged → stays working");
+}
+{
+  // The same stale row, unmoving: a leftover after the turn ended.
+  const m = machine("working", { staleSettleThreshold: 30 });
+  const snap = { ...sThinkStale, evidence: "✻ Pondering… (2m 3s)" };
+  let at = -1;
+  for (let i = 0; i < 40 && at < 0; i++) { const d = T(m, { cmd: "node", snap }); if (d?.state === "done") at = i; }
+  ok(at === 30, `an identical stale row settles to done after 30 unmoving polls (at ${at})`);
+}
+{
+  const m = machine("working");
+  const snap = { ...sAgentsStale, evidence: "✻ Waiting for 2 background agents to finish" };
+  let flipped = false;
+  for (let i = 0; i < 100; i++) { const d = T(m, { cmd: "node", snap, contentChanged: i % 10 === 0 }); if (d?.state) flipped = true; }
+  ok(!flipped, "a static \"Waiting for N background agents\" line with content moving now and then → stays working");
+  // claude never animates that line; the agents' report under it ends the wait (detectState)
+  const m2 = machine("working", { staleSettleThreshold: 30 });
+  let any = false;
+  for (let i = 0; i < 200; i++) { const d = T(m2, { cmd: "node", snap }); if (d?.state) any = true; }
+  ok(!any, "…and with nothing moving for 200 polls it stays working (the wait is not a leftover)");
+}
+{
+  // A strong verdict in between resets the evidence; a different row moves.
+  const m = machine("working", { staleSettleThreshold: 3 });
+  const a = { ...sThinkStale, evidence: "a" };
+  T(m, { cmd: "node", snap: a }); T(m, { cmd: "node", snap: a }); T(m, { cmd: "node", snap: a });
+  T(m, { cmd: "node", snap: sToolStrong });
+  ok(m.staleEvidence === null && m.notWorking === 0, "a strong working verdict clears the stale evidence and the count");
+  ok(T(m, { cmd: "node", snap: a })?.state === undefined, "the stale row back counts as moving once");
+}
+
+console.log("\n[reply text quoting claude's status rows (synthetic screens)]");
+{
+  const { readFileSync } = await import("fs");
+  const { detectState } = await import("../../server/state-detector.js");
+  const fx = (n) => readFileSync(new URL(`./fixtures/state-detector/${n}.txt`, import.meta.url), "utf-8").split("\n");
+  const names = ["idle-reply-mentions-local-agents", "idle-reply-still-running", "idle-reply-task-line", "idle-reply-bullet-ellipsis-cjk",
+    "idle-reply-tool-ellipsis", "idle-reply-compacting-prose", "idle-reply-local-agents-narrow-40", "idle-reply-cjk-narrow-40"];
+  for (const n of names) {
+    const snap = detectState(fx(n));
+    // idle, then 40 polls of the screen: stays idle, attention untouched
+    const session = { id: `quote-${n}`, state: "idle", attentionRev: 4, ackRev: 4 };
+    const det = new StateDetector(`quote-${n}`, session, { poll: false });
+    det.stateEnteredAt = 0;
+    for (let i = 0; i < 40; i++) det._applySnap("claude", snap, false);
+    ok(session.state === "idle" && session.attentionRev === 4, `${n}: idle + 40 polls → idle, attention untouched`);
+    // the end of a real turn whose reply contains such a line: done is raised
+    const s2 = { id: `turn-${n}`, state: "idle", attentionRev: 0, ackRev: 0 };
+    const d2 = new StateDetector(`turn-${n}`, s2, { poll: false });
+    d2.stateEnteredAt = 0;
+    for (let i = 0; i < 5; i++) d2._applySnap("claude", { ...sThinkStale, evidence: `✻ Pondering… (${i}s)` }, true);
+    d2.stateEnteredAt = 0;
+    for (let i = 0; i < 8; i++) d2._applySnap("claude", snap, false);
+    ok(s2.state === "done" && s2.attentionRev === 1, `${n}: a turn ending on this screen → done after 8 polls, attention raised (${s2.state} rev ${s2.attentionRev})`);
+  }
+}
+
 console.log("\n[idle → working via inconclusive debounce]");
 {
   const m = machine("idle");

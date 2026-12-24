@@ -1,0 +1,12 @@
+● (synthetic) footer shows
+  "· 2 local agents" while
+  helpers run; none now.
+
+    1 shell still running
+  was the old banner text.
+  That is all.
+
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on

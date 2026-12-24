@@ -1,0 +1,10 @@
+● (synthetic fixture) The task list looked like this when it ran:
+
+  ◯ review  Review the widget module 2/3 agents done · 1m 2s
+
+  All three reviews are in now.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
