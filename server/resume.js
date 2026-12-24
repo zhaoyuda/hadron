@@ -442,7 +442,11 @@ const READY_POLLS = readyPollsFrom(process.env.HADRON_RESUME_READY_POLLS);
 // — a screen-read backend's chat check, process check and the folder its chats
 // live in (cursor-resume.js; Pi: runtime "pi", program "Pi", resumeFlag
 // "--session-id", which opens the cwd's session with that id).
-export async function performResume(session, tmuxName, { deliver, save, generation = BOOT_GENERATION, log = console.log, launchArgv = ["claude"], readyPolls = READY_POLLS, fileExists = sessionFileExists, cursor = null }) {
+// settleMs: the wait for a pane this boot just created (its shell starting); 0
+// for a pane long at its shell (a released resume hold). deliver may answer
+// { refused: why } — nothing was typed (the server's pane check under the pane
+// lock): the attempt is rolled back and { resume: false, refused } returned.
+export async function performResume(session, tmuxName, { deliver, save, generation = BOOT_GENERATION, log = console.log, launchArgv = ["claude"], readyPolls = READY_POLLS, fileExists = sessionFileExists, cursor = null, settleMs = 1500 }) {
   const rt = session.runtime;
   const runtimeName = cursor ? cursor.runtime || "cursor" : "claude";
   if (cursor) fileExists = cursor.fileExists;
@@ -460,17 +464,23 @@ export async function performResume(session, tmuxName, { deliver, save, generati
     return { resume: false, reason: "transcript missing" };
   }
 
+  const prevAttempt = rt.restoreAttempt;
   rt.restoreAttempt = { generation, state: "started", attempts: (rt.restoreAttempt?.attempts || 0) + 1, at: new Date().toISOString() };
   save(session);
   // Logs carry agent ids, never session ids (the id is on disk in the checkpoint).
   log(`[resume] ${session.id}: resuming the checkpointed session (confidence ${rt.confidence || "ambiguous"}, attempt ${rt.restoreAttempt.attempts})`);
 
-  await sleep(1500); // fresh pane: let the shell finish initializing
+  if (settleMs > 0) await sleep(settleMs); // fresh pane: let the shell finish initializing
   // launchArgv: the agent's claude-kind launcher (a cc-* wrapper resumes through
   // the same wrapper, not bare claude — the provider config lives in it).
   // shellQuoteArgv: the line is re-parsed by the pane's shell, so argv boundaries
   // must be quoted through it. sessionId is UUID-validated by decideResume.
-  deliver(tmuxName, `${shellQuoteArgv(launchArgv)} ${cursor?.resumeFlag || "--resume"} ${decision.sessionId}`, true);
+  const sent = await deliver(tmuxName, `${shellQuoteArgv(launchArgv)} ${cursor?.resumeFlag || "--resume"} ${decision.sessionId}`, true);
+  if (sent && sent.refused) {
+    if (prevAttempt) rt.restoreAttempt = prevAttempt; else delete rt.restoreAttempt;
+    save(session);
+    return { resume: false, refused: sent.refused };
+  }
 
   // Wait for the TUI to own the pane before declaring ready (and before any
   // resumeCommand — pasting into a bash prompt would be shell execution).

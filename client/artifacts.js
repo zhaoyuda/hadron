@@ -1167,15 +1167,19 @@ function forgetRemovedDirArts(sid, oldArts, newArts) {
 // Split layout: the panes on screen follow the remap in place — nothing is
 // rebuilt (a rebuilt pane refetches its file and would drop unsaved edits).
 // A pane's tab id is renamed (its × reads it at click time); the pane of a
-// removed artifact goes, unless it holds unsaved edits — then it stays with no
-// tab behind it until its × removes it.
+// removed artifact goes, unless it holds unsaved edits (a dirty text editor, a
+// CSV in edit mode) — then it is ORPHANED: no tab behind it (data-tab-id=""),
+// kept as the same DOM node in orphanSplitPanes, which renderWorkContent puts
+// back after the agent's split panes on every render (hidden while another
+// agent or the tab layout is shown) until its × removes it.
+const orphanSplitPanes = new Set();
 function remapSplitPanes(mapTab) {
   for (const wrap of document.querySelectorAll(".split-pane-wrap[data-tab-id]")) {
     const t = wrap.dataset.tabId;
     if (!t.startsWith("artifact:")) continue;
     const to = mapTab(t);
     if (to) { wrap.dataset.tabId = to; continue; }
-    if (wrap.querySelector('.text-edit-area[data-dirty="1"], .csv-edit-area')) { wrap.dataset.tabId = ""; continue; }
+    if (wrap.querySelector('.text-edit-area[data-dirty="1"], .csv-edit-area')) { wrap.dataset.tabId = ""; orphanSplitPanes.add(wrap); continue; }
     const handle = wrap.previousElementSibling;
     if (handle && handle.classList.contains("split-handle")) handle.remove();
     wrap.remove();

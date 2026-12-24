@@ -189,12 +189,13 @@ async function saveWorkspaceGroups(groups, { user = false } = {}) {
 let sessionsStale = true; // no successful poll yet (or the last one failed) — the badge must not claim "0"
 async function fetchSessions() {
   typeof perfMark === "function" && perfMark("sessions poll");
+  const pollSeq = ++sessionsPollSeq;
   try {
     const res = await fetch("/api/sessions");
     if (!res.ok) { const e = new Error(`HTTP ${res.status}`); e.httpStatus = res.status; throw e; }
     const prev = sessions;
     sessions = await res.json();
-    followArtifactChanges(prev, sessions);
+    followArtifactChanges(prev, sessions, { pollSeq });
     sessionsStale = false;
     sessionsOkAt = Date.now();
     sessionsFailures = 0;
@@ -215,7 +216,7 @@ async function fetchSessions() {
 
 // An agent's artifact array changed under this page (another tab, the CLI, the
 // agent itself): tabs named by index follow their artifact (remapArtifactTabs).
-function followArtifactChanges(prev, next, { quiet = false } = {}) {
+function followArtifactChanges(prev, next, { quiet = false, pollSeq = Infinity } = {}) {
   const before = new Map((prev || []).map((s) => [s.id, s.artifacts || []]));
   let moved = false, activeMoved = false, activeGone = false;
   for (const s of next) {
@@ -238,11 +239,12 @@ function followArtifactChanges(prev, next, { quiet = false } = {}) {
       if (s.id === activeSessionId) { activeMoved = true; if (r === "active-gone") activeGone = true; }
     }
   }
-  // Tabs another dashboard tab named before this page held their artifact (ui-sync.js).
-  const pendingActive = pendingArtTabs[activeSessionId];
-  if (resolvePendingArtTabs() || pendingActive) {
+  // Tabs another dashboard tab named before this page held their artifact
+  // (ui-sync.js): a re-render only when one actually opened for the agent shown.
+  const opened = resolvePendingArtTabs(pollSeq);
+  if (opened.size) {
     moved = true;
-    if (pendingActive) activeGone = true;   // re-render: the shown tab may have moved onto it
+    if (opened.has(activeSessionId)) activeGone = true;
   }
   if (quiet) return;
   // The shown artifact is gone → the work area moves to another tab. Otherwise
@@ -747,8 +749,12 @@ function renderWorkContent() {
   // Stash cached artifacts to pool before cleaning up
   stashArtifacts();
 
-  // Clean up dynamic split panes
-  wsContent.querySelectorAll(".split-pane-wrap, .split-pane, .split-handle").forEach((el) => el.remove());
+  // Clean up dynamic split panes. An orphaned pane (unsaved edits on an
+  // artifact unpinned elsewhere — remapSplitPanes) is detached, not rebuilt:
+  // the same node, edits included, goes back below. Direct children only: the
+  // .split-pane inside a wrap stays in its wrap.
+  wsContent.querySelectorAll(":scope > .split-pane-wrap, :scope > .split-pane, :scope > .split-handle").forEach((el) => el.remove());
+  const orphansHere = [...orphanSplitPanes].filter((w) => w.dataset.sid === activeSessionId);
   let artContainer = document.getElementById("artifact-container");
   if (!artContainer) {
     artContainer = document.createElement("div");
@@ -774,7 +780,7 @@ function renderWorkContent() {
   const s = sessions.find((s) => s.id === activeSessionId);
   const openTabs = s ? getOpenTabs(s) : [];
 
-  if (layoutMode === "tabs" || openTabs.length === 0) {
+  if (layoutMode === "tabs" || (openTabs.length === 0 && orphansHere.length === 0)) {
     // Tab mode or nothing extra open — single pane
     if (activeTab === "terminal") {
       termContainer.classList.add("active");
@@ -841,6 +847,7 @@ function renderWorkContent() {
         const wrap = document.createElement("div");
         wrap.className = "split-pane-wrap";
         wrap.dataset.tabId = tab.id;   // read at click time: a remap renames it in place (remapSplitPanes)
+        wrap.dataset.sid = activeSessionId;
         const pane = document.createElement("div");
         pane.className = "split-pane";
         if (tab.id === "changes") renderChangesView(pane, s);
@@ -853,13 +860,20 @@ function renderWorkContent() {
         x.textContent = "×";
         x.addEventListener("click", () => {
           if (wrap.dataset.tabId) closeTab(wrap.dataset.tabId);
-          else { wrap.previousElementSibling?.classList.contains("split-handle") && wrap.previousElementSibling.remove(); wrap.remove(); }
+          else { wrap.previousElementSibling?.classList.contains("split-handle") && wrap.previousElementSibling.remove(); wrap.remove(); orphanSplitPanes.delete(wrap); }
         });
         wrap.appendChild(x);
         wsContent.appendChild(wrap);
         initSplitResize(handle, layoutMode);
       }
     });
+    for (const wrap of orphansHere) {
+      const handle = document.createElement("div");
+      handle.className = "split-handle " + (layoutMode === "vsplit" ? "split-handle-v" : "split-handle-h");
+      wsContent.appendChild(handle);
+      wsContent.appendChild(wrap);
+      initSplitResize(handle, layoutMode);
+    }
   }
 
   // Start/stop mtime polling for file-based artifacts

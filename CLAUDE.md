@@ -874,13 +874,27 @@ npm test
 #                            `hadron doctor` row "resume held: its launcher … does not parse" — and retried on the 3-s tick: once
 #                            the file parses the held session resumes by itself, exactly one `--resume <id>` with the launcher's
 #                            own argv, restoreAttempt ready, hold gone; a pane used meanwhile (not a shell, or its screen changed
-#                            from the shot taken at the hold) drops the hold with a log line and never types into it; a fixed file
-#                            without that launcher drops it too; a restart in the same machine boot keeps the hold (the pane is
-#                            still there), a hold from an earlier boot is replaced by that boot's own decision; a healthy boot
-#                            with the custom launcher launches once; no session id in the log; a stale config.json.<pid>.tmp of a
-#                            dead pid is removed at boot (a live pid's is kept); a write onto a removed config recreates it with
-#                            `name` = the workspace basename; GET /api/workspace carries `configProblem: true` (a boolean, the
-#                            reason is on the token-gated doctor payload) while the file does not parse; private tmux socket)
+#                            from the shot taken at the hold — paneShotHash: capture -J of the last 200 lines, blank rows dropped,
+#                            trailing whitespace trimmed, a row that is a strict prefix of the next one (readline's redraw
+#                            fragment) dropped, so a window resize 80→200→30 columns is no use of the pane) drops the hold with a
+#                            log line and never types into it; the release looks AGAIN under withPaneLock right before the paste
+#                            (resumeDeliver: still a shell, same screen) — text typed between the release and the paste
+#                            (HADRON_TEST_RESUME_RELEASE_DELAY_MS widens that window in the test) gets nothing appended, the hold
+#                            is dropped with a log line, performResume rolls the restoreAttempt back ({refused}); a resume holds
+#                            launchLocks on the claude path too and waits while a handoff is pending; a fixed file without that
+#                            launcher drops it too; every pane this boot creates starts a FRESH hold (no screen carried over) or
+#                            drops the old one, archive removes it from the record (archiveAgent) and the 3-s retry list — a held
+#                            agent archived then restored while still broken gets a new hold with no paneHash; a restart in the
+#                            same machine boot keeps the hold (the pane is still there) only when its screen was recorded — a
+#                            carried hold without one is dropped "could not confirm the pane is untouched", never baselined on
+#                            the current screen; a hold from an earlier boot is replaced by that boot's own decision; a healthy
+#                            boot with the custom launcher launches once; no session id in the log; a stale config.json.<pid>.tmp
+#                            of a dead pid is removed at boot (a live pid's is kept), only beside the workspace's own
+#                            .hadron/config.json (never beside a symlink's target); a write onto a removed config recreates it
+#                            with `name` = the workspace basename; GET /api/workspace carries `configProblem: true` (a boolean, the
+#                            reason is on the token-gated doctor payload) while the file does not parse — `[]`, `"x"` and `null`
+#                            included (PATCH 409, file untouched) — and names the workspace by its folder when config.json is
+#                            broken or missing; private tmux socket)
 ```
 
 ### Reliability gate
@@ -1215,10 +1229,18 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            across dashboard tabs (noteArtFolderToggle); a remap that keeps the shown file only relabels the tabs
 #                            and restarts the mtime watch — an editor or split pane with unsaved edits is not rebuilt; a tab
 #                            another dashboard tab names for a value this page has not polled yet is pending and opens on it when
-#                            the next poll answers (resolvePendingArtTabs), never on the index it was sent with; in split layout
-#                            a remap renames each pane's tab id in place (its × reads it at click time) and removes the pane of an
-#                            unpinned file unless it holds unsaved edits (remapSplitPanes); the add/remove routes' answers go
-#                            through the same remap (adoptArtifacts), an unpinned folder drops its `dirart:` toggle; with a
+#                            a poll that STARTED after the message answers (resolvePendingArtTabs(pollSeq) — a poll in flight,
+#                            answered before the sender's pin, neither drops nor opens it; proven with a held poll fulfilled with
+#                            the server's earlier answer), never on the index it was sent with, and the work area re-renders only
+#                            when a pending tab actually opened for the agent shown; in split layout a remap renames each pane's
+#                            tab id in place (its × reads it at click time) and removes the pane of an unpinned file unless it
+#                            holds unsaved edits (remapSplitPanes) — such a pane (dirty text editor, CSV in edit mode) is
+#                            orphaned: data-tab-id "", kept as the same node in orphanSplitPanes and put back after the agent's
+#                            split panes by every renderWorkContent, text and CSV edits intact after the next render and the
+#                            next poll, gone only by its ×; after a remap an edit on disk still repaints the open file (the
+#                            mtime watch and render callback read the tab's key when they run); the add/remove routes' answers go
+#                            through the same remap (adoptArtifacts), a folder unpinned here or from outside drops its `dirart:`
+#                            toggle live and from the saved ui state; with a
 #                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
 #                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,
 #                            gone once the file parses), and a group the user creates is refused with one alert naming the file)

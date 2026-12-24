@@ -49,13 +49,12 @@ function writeConfigFile(path, data) {
     throw e;
   }
 }
-// <config>.<pid>.tmp left by a writer killed between write and rename (beside
-// the link's target when config.json is a symlink): removed at boot when that
-// pid is gone; a live process's file is its write in flight.
+// config.json.<pid>.tmp left in .hadron by a writer killed between write and
+// rename: removed at boot when that pid is gone; a live process's file is its
+// write in flight. Only beside the workspace's own .hadron/config.json — a
+// symlinked config's target lives in a folder this workspace does not own.
 function removeStaleConfigTemps(path) {
-  let dest = path;
-  try { dest = realpathSync(path); } catch {}
-  const dir = dirname(dest), base = basename(dest);
+  const dir = dirname(path), base = basename(path);
   let names = [];
   try { names = readdirSync(dir); } catch { return; }
   for (const f of names) {
@@ -399,6 +398,7 @@ export function archiveAgent(id) {
       const data = JSON.parse(readFileSync(join(AGENTS_DIR, `${id}.json`), "utf-8"));
       data.archived = true;
       data.archivedAt = new Date().toISOString();
+      if (data.runtime?.resumeHeld) delete data.runtime.resumeHeld;   // the held pane is killed with the archive
       writeAgentFile(id, data);
     } catch {}
   });

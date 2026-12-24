@@ -21,9 +21,14 @@
  *     `artValues`). Before, the tab silently showed the next file over.
  *  4. Two dashboard tabs: a remap one tab broadcasts is not applied twice by
  *     the other.
+ *     A tab still pending waits for a poll that STARTED after the message — a
+ *     poll in flight may carry the array from before the sender's pin.
  *  5. Split layout: after an unpin from outside, the removed file's pane goes,
- *     the other panes stay (the same elements — nothing rebuilt, unsaved edits
- *     kept) and each pane's × closes its own file.
+ *     the other panes stay (the same elements — nothing rebuilt) and each
+ *     pane's × closes its own file. A removed file whose pane holds unsaved
+ *     edits (dirty text editor, CSV in edit mode) keeps its pane — the same
+ *     node, edits intact — through the next render and the next poll, until
+ *     its × removes it.
  *  6. The "Server unreachable" pill needs 2 failed polls in a row; polls the
  *     server answers with an HTTP error say "Server error (HTTP 500)" /
  *     "Server refused the dashboard (HTTP 401)".
@@ -31,6 +36,10 @@
  *     configProblem: true, the page loads without a dialog and makes no
  *     automatic group save, a #config-problem banner says so, a group the user
  *     creates is refused with an alert; the banner goes once the file parses.
+ *  8. A folder artifact unpinned from outside drops its expand toggle
+ *     (`dirart:<value>`) live and from the saved ui state.
+ *  Also in 3: after the remap, an edit on disk still repaints the open file
+ *  (the mtime watch reads the tab's key when it runs).
  *
  * Run: node test/e2e/m41-restart-reconnect.js
  */
@@ -175,6 +184,12 @@ try {
   await wait(500);
   r.ok(await docShown() === "doc C", `a re-render still shows c.md (${await docShown()})`);
   r.ok(await page.evaluate(() => [...document.querySelectorAll(".wh-tab")].some((t) => /c\.md/.test(t.textContent))), "the tab is labelled c.md");
+  // The mtime watch and the render callback read the tab's key when they run:
+  // after the remap an edit on disk still repaints the open file.
+  writeFileSync(join(env.ws, "out", "c.md"), "# doc C2\n\nbody of c\n");
+  r.ok(await until(async () => (await docShown()) === "doc C2", 8000), `after the remap an on-disk edit of c.md repaints its tab (${await docShown()})`);
+  writeFileSync(join(env.ws, "out", "c.md"), "# doc C\n\nbody of c\n");
+  await until(async () => (await docShown()) === "doc C", 8000);
 
   // Closed page: the array changes, then the page loads with the saved state.
   await page.evaluate(() => switchTab("artifact:1"));
@@ -221,11 +236,18 @@ try {
   // The sessions poll is held while d.md is pinned and another tab's message
   // names it: the tab is pending (not dropped, not opened on a wrong index),
   // and opens on d.md once the held poll answers.
+  // The held poll was answered by the server BEFORE the pin and is delivered
+  // after the message: it is stale, so the pending tab waits for a poll that
+  // started after the message (it is neither dropped nor opened by it).
   writeFileSync(join(env.ws, "out", "d.md"), "# doc D\n\nbody of d\n");
   const held = [];
   let holding = true;
-  await page.route("**/api/sessions", (route) => (holding ? held.push(route) : route.continue()));
-  await wait(3500);   // a poll in flight before the route answered
+  await page.route("**/api/sessions", async (route) => {
+    if (!holding) return route.continue();
+    const resp = await route.fetch();   // the server's answer at the poll's start
+    held.push({ route, resp });
+  });
+  await until(() => held.length > 0, 5000);   // a poll in flight, already answered without d.md
   await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, {
     method: "POST", headers: authHeaders(env.token), body: JSON.stringify({ type: "file", value: "out/d.md" }),
   });
@@ -239,8 +261,11 @@ try {
   });
   r.ok(!pending.before && pending.pending && !pending.open, `cross-tab: d.md unknown to this page is pending, no tab opened on index 3 (${JSON.stringify(pending)})`);
   holding = false;
-  for (const route of held.splice(0)) await route.continue();
+  for (const { route, resp } of held.splice(0)) await route.fulfill({ response: resp });
   await page.unroute("**/api/sessions");
+  await wait(150);
+  const afterStale = await page.evaluate(() => ({ pending: !!pendingArtTabs.alpha?.values?.size, open: [...(openTabsPerSession.alpha || [])].includes("artifact:3") }));
+  r.ok(afterStale.pending || afterStale.open, `cross-tab: a poll that started before the message does not drop the pending tab (${JSON.stringify(afterStale)})`);
   r.ok(await until(async () => (await shownIn(page)) === "doc D", 8000), `cross-tab: the pending tab opens on d.md after the poll (${await shownIn(page)})`);
   r.ok(await page.evaluate(() => activeTab === "artifact:3" && openTabsPerSession.alpha.has("artifact:3")), "cross-tab: and names its index");
   del = await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, {
@@ -277,6 +302,44 @@ try {
   await wait(400);
   r.ok(await paneDocs() === "doc C", `split: b's × closed b, c stays (${await paneDocs()})`);
   r.ok(await page.evaluate(() => { const o = openTabsPerSession.alpha; return o.has("artifact:2") && !o.has("artifact:1"); }), "split: the open set names c's index, not b's");
+
+  // Unsaved edits on files unpinned from outside: a text file with a dirty
+  // editor and a CSV in edit mode keep their panes (orphaned, no tab behind
+  // them) through the remap, the next render and the next poll; × removes them.
+  writeFileSync(join(env.ws, "out", "e.txt"), "plain e\n");
+  writeFileSync(join(env.ws, "out", "f.csv"), "k,v\n1,2\n");
+  for (const v of ["out/e.txt", "out/f.csv"]) {
+    await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, { method: "POST", headers: authHeaders(env.token), body: JSON.stringify({ type: "file", value: v }) });
+  }
+  await until(() => page.evaluate(() => (sessions.find((s) => s.id === "alpha")?.artifacts || []).length === 5), 6000);
+  await page.evaluate(() => { switchTab("artifact:3"); switchTab("artifact:4"); });
+  const txtArea = page.locator(".split-pane-wrap .text-edit-area");
+  r.ok(await until(async () => (await txtArea.count()) === 1, 6000), "split: e.txt opens in the text editor");
+  await txtArea.fill("plain e\nUNSAVED-TEXT\n");
+  const csvEdit = page.locator('.split-pane-wrap .csv-toggle-btn[data-mode="edit"]');
+  r.ok(await until(async () => (await csvEdit.count()) === 1, 6000), "split: f.csv shows its table");
+  await csvEdit.click();
+  await page.locator(".split-pane-wrap .csv-edit-area").fill("k,v\n1,2\nUNSAVED,CSV\n");
+  await page.evaluate(() => { for (const a of document.querySelectorAll(".split-pane-wrap .text-edit-area, .split-pane-wrap .csv-edit-area")) a.closest(".split-pane-wrap").__dirtyPane = true; });
+  for (const v of ["out/e.txt", "out/f.csv"]) {
+    del = await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, { method: "DELETE", headers: authHeaders(env.token), body: JSON.stringify({ value: v }) });
+    r.ok(del.status === 200, `${v} unpinned from outside while it holds unsaved edits`);
+  }
+  const orphans = () => page.evaluate(() => [...document.querySelectorAll(".split-pane-wrap")].filter((w) => w.isConnected && w.offsetParent && w.dataset.tabId === "").map((w) => ({
+    same: !!w.__dirtyPane, text: w.querySelector(".text-edit-area")?.value || null, csv: w.querySelector(".csv-edit-area")?.value || null,
+  })));
+  const bothKept = (o) => o.length === 2 && o.every((x) => x.same) && o.some((x) => x.text?.includes("UNSAVED-TEXT")) && o.some((x) => x.csv?.includes("UNSAVED,CSV"));
+  r.ok(await until(async () => (await page.evaluate(() => (sessions.find((s) => s.id === "alpha")?.artifacts || []).length === 3)) && bothKept(await orphans()), 8000), `split: both dirty panes kept after the poll, edits intact (${JSON.stringify(await orphans())})`);
+  await page.evaluate(() => render());
+  await wait(300);
+  r.ok(bothKept(await orphans()), `split: both still there (same nodes, text and CSV edits) after the next render (${JSON.stringify(await orphans())})`);
+  await wait(3500);
+  r.ok(bothKept(await orphans()), "split: and after the next poll");
+  r.ok(await paneDocs() === "doc C", `split: c's pane unaffected (${await paneDocs()})`);
+  await page.evaluate(() => { for (const w of [...document.querySelectorAll(".split-pane-wrap")].filter((x) => x.dataset.tabId === "")) w.querySelector(".split-pane-close").click(); });
+  await page.evaluate(() => render());
+  await wait(300);
+  r.ok((await orphans()).length === 0 && await page.evaluate(() => orphanSplitPanes.size === 0), "split: each orphan's × removes it for good");
   await page.evaluate(() => { cycleLayout(); cycleLayout(); });
 
   // ── 6. the offline pill: one failed poll is no outage; an HTTP error says so ──
@@ -326,6 +389,15 @@ try {
   r.ok(dialogs.length === 1 && /^Groups not saved: \.hadron\/config\.json is empty/.test(dialogs[0]), `a group the user creates is refused out loud (${JSON.stringify(dialogs)})`);
   writeFileSync(CONFIG, cfgText);
   r.ok(await until(async () => !(await page.locator("#config-problem").isVisible()), 15000), "the banner goes once the file parses again");
+
+  // ── 8. a folder unpinned from outside drops its expand toggle ──
+  await page.evaluate(() => { const d = sessions.find((x) => x.id === "alpha").artifacts.find((a) => a.type === "dir"); if (!collapsedArtFolders.alpha?.has(`dirart:${d.value}`)) toggleDirArtifact("alpha", d.value); });
+  await wait(300);
+  r.ok(await dirOpen(), "the folder artifact is toggled");
+  del = await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, { method: "DELETE", headers: authHeaders(env.token), body: JSON.stringify({ value: "out/dir" }) });
+  r.ok(del.status === 200, "the folder unpinned from outside the page");
+  r.ok(await until(async () => !(await dirOpen()), 8000), "its dirart: toggle is dropped on the next poll");
+  r.ok(await until(() => page.evaluate(() => !JSON.stringify(JSON.parse(localStorage.getItem("hadron-ui-state") || "{}").artFolders?.alpha || []).includes("dirart:")), 4000), "and from the saved ui state (artFolders)");
 } catch (e) {
   r.fail(`unexpected error: ${e.stack || e.message}`);
 } finally {

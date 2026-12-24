@@ -7,14 +7,20 @@
  *     {"name":"workspace", …}, wiping launchers, kernels and groups. The doctor
  *     payload carries `configProblem`, `hadron doctor` a yellow row; fixing the
  *     file by hand clears both without a restart. Writes leave no temp file.
+ *     `[]`, `"x"` and `null` count as not parsing; GET /api/workspace names a
+ *     workspace whose config.json is broken or missing by its folder.
  *  2. A 0-byte config.json at boot: the server comes up on the built-in
  *     defaults (before: initWorkspace threw inside listen's callback and the
  *     process died) and the file is left as it was. An agent on a custom
  *     launcher with a resumable checkpoint is HELD (runtime.resumeHeld, red
  *     doctor row, nothing launched), the hold survives a server restart in the
  *     same boot, and the hand fix resumes it once through its launcher; a pane
- *     used meanwhile drops the hold instead; an agent with no checkpoint is not
- *     held; a healthy boot resumes through the launcher exactly once.
+ *     used meanwhile drops the hold instead — also text typed between the
+ *     release and the paste (the screen is checked again under the pane lock);
+ *     a window resize is not a use; archive removes the hold and a restore
+ *     starts a fresh one; a carried hold whose screen was never recorded is
+ *     dropped; an agent with no checkpoint is not held; a healthy boot resumes
+ *     through the launcher exactly once.
  *  3. Every 2xx write is on disk across SIGKILL and SIGTERM: agent fields
  *     (name, task, notes, group, icon, pinned, parked, coreDismissed, artifacts
  *     incl. a dir pin, related), checkpoint, composer draft, workspace landing
@@ -78,11 +84,12 @@ const SEED = {
 writeFileSync(CONFIG, JSON.stringify(SEED, null, 2));
 
 let server = null, TOKEN = "", serverLog = "";
-function boot(bootId = "persist") {
+function boot(bootId = "persist", extraEnv = {}) {
   const env = {
     ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", HOME, SHELL: "/bin/bash",
     PATH: `${FIX}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(HOME, ".claude"),
     HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: bootId, HADRON_RESUME_READY_POLLS: "5", INVOCATION_ID: "", XPC_SERVICE_NAME: "",
+    ...extraEnv,
   };
   delete env.TMUX; delete env.TMUX_PANE;
   server = spawn("node", [join(REPO, "server", "index.js"), WS], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -140,6 +147,7 @@ try {
   rmSync(CONFIG); renameSync(SHARED, CONFIG);
   cfg = JSON.parse(readFileSync(CONFIG, "utf-8"));
 
+  let ws;
   const BROKEN = JSON.stringify(cfg, null, 2).replace(/,\n  "kernels"/, ",,\n  \"kernels\"");   // a hand-edit typo
   writeFileSync(CONFIG, BROKEN);
   r = await call("PATCH", "/api/workspace", { landing: "chat" });
@@ -160,14 +168,27 @@ try {
   let cli = runCli(["doctor"]);
   ok(/workspace config: \.hadron\/config\.json is not valid JSON/.test(cli.out), "`hadron doctor` has the yellow workspace config row");
   ok(/\[config\] \.hadron\/config\.json is not valid JSON/.test(serverLog), "server.log line (warnOnce)");
+  ws = await (await call("GET", "/api/workspace")).json();
+  ok(ws.configProblem === true && ws.name === WS_NAME, `GET /api/workspace over a broken config: configProblem true, the folder's name (${ws.name})`);
+  // JSON that parses to something other than an object is broken too.
+  for (const text of ["[]", '"x"', "null"]) {
+    writeFileSync(CONFIG, text);
+    ws = await (await call("GET", "/api/workspace")).json();
+    r = await call("PATCH", "/api/workspace", { landing: "chat" });
+    ok(ws.configProblem === true && ws.name === WS_NAME && r.status === 409 && readFileSync(CONFIG, "utf-8") === text, `config.json = ${text}: GET says configProblem, PATCH 409, file untouched (${r.status})`);
+  }
+  writeFileSync(CONFIG, BROKEN);
 
   writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));   // fixed by hand
   doc = await (await call("GET", "/api/doctor")).json();
   ok(!doc.configProblem, "fixed by hand → the finding clears without a restart");
   r = await call("PATCH", "/api/workspace", { landing: "chat" });
   ok(r.status === 200 && JSON.parse(readFileSync(CONFIG, "utf-8")).landing === "chat", "writes accepted again");
-  // A config removed while the server runs: the next write creates it with the workspace's name.
+  // A config removed while the server runs: GET names the workspace by its
+  // folder, the next write creates it with that name.
   rmSync(CONFIG);
+  ws = await (await call("GET", "/api/workspace")).json();
+  ok(ws.name === WS_NAME && !ws.configProblem, `GET /api/workspace with no config.json: the folder's name, no problem (${JSON.stringify(ws.name)})`);
   r = await call("PATCH", "/api/workspace", { landing: "terminal" });
   const recreated = JSON.parse(readFileSync(CONFIG, "utf-8"));
   ok(r.status === 200 && recreated.name === WS_NAME && recreated.landing === "terminal", `a write onto a missing config.json carries the name (${JSON.stringify(recreated)})`);
@@ -198,7 +219,8 @@ try {
     writeFileSync(join(HD, "agents", `${id}.json`), JSON.stringify(disk));
     return _sid;
   };
-  const SID_PC = seedAgent("pc", true), SID_PU = seedAgent("pu", true);
+  const SID_PC = seedAgent("pc", true), SID_PU = seedAgent("pu", true), SID_PR = seedAgent("pr", true);
+  seedAgent("pa", true);
   // Temp files a killed writer left (config.json.<pid>.tmp): a dead pid's is
   // removed at boot, a live process's is not touched.
   const deadPid = spawnSync("true").pid;
@@ -228,24 +250,55 @@ try {
     ok(onDisk("pc").runtime?.resumeHeld?.generation === "boot-persist", "the hold is on the checkpoint (this boot)");
     const row = await docRow("pc");
     ok(row?.level === "red" && /^resume held: its launcher "cc-x" is defined in \.hadron\/config\.json/.test(row?.message || ""), `doctor row for pc: red "resume held" (${row?.level}: ${row?.message})`);
-    ok(await waitFor(() => onDisk("pc").runtime?.resumeHeld?.paneHash && onDisk("pu").runtime?.resumeHeld?.paneHash, 15000), "the fresh shell's screen is recorded for both holds");
+    ok(await waitFor(() => ["pc", "pu", "pr", "pa"].every((id) => onDisk(id).runtime?.resumeHeld?.paneHash), 15000), "the fresh shell's screen is recorded for every hold");
     ok(resumesOf(SID_PC) === 0 && resumesOf(SID_PU) === 0, "nothing launched while the config is broken");
     ok(!serverLog.includes(SID_PC) && !serverLog.includes(SID_PU), "server log never carries a session id");
 
+    // Archived while held: the hold goes with the pane; restored (config still
+    // broken): a fresh hold for the new pane — no screen recorded yet.
+    r = await call("DELETE", "/api/sessions/pa");
+    ok(r.status === 200 && onDisk("pa").archived && !onDisk("pa").runtime?.resumeHeld, `archive drops the hold from the record (${JSON.stringify(onDisk("pa").runtime?.resumeHeld || null)})`);
+    r = await call("POST", "/api/sessions/pa/restore");
+    const paHeld = onDisk("pa").runtime?.resumeHeld;
+    ok(r.status === 200 && paHeld?.generation === "boot-persist" && !paHeld.paneHash, `restore while broken: a fresh hold, no screen carried over (${JSON.stringify(paHeld ? Object.keys(paHeld) : null)})`);
+    ok(await waitFor(() => onDisk("pa").runtime?.resumeHeld?.paneHash, 15000), "pa: the new pane's screen is recorded");
+
     // A restart while held (same boot, panes still there): the hold carries on.
+    // pq: a hold whose screen was never recorded, its pane already there → dropped.
     await stop("SIGKILL");
+    mkdirSync(join(WS, "pq"), { recursive: true });
+    seedAgent("pq", true);
+    const pq = onDisk("pq"); pq.runtime.resumeHeld = { generation: "boot-persist", at: new Date().toISOString(), launcher: "cc-x" };
+    writeFileSync(join(HD, "agents", "pq.json"), JSON.stringify(pq));
+    tmuxS(["new-session", "-d", "-s", `hadron-${WS_NAME}-pq`, "-c", join(WS, "pq")]);
     serverLog = "";
-    boot();
+    boot("persist", { HADRON_TEST_RESUME_RELEASE_DELAY_MS: "3000" });
     ok(await waitUp(), "server restarted while held");
+    await sleep(1000);
+    // pc's window resized (the agent opened in the dashboard, then a narrow
+    // split): the text reflows, rows move into history — the same text.
+    tmuxS(["resize-window", "-t", `hadron-${WS_NAME}-pc`, "-x", "200", "-y", "50"]);
+    await sleep(1500);
+    tmuxS(["resize-window", "-t", `hadron-${WS_NAME}-pc`, "-x", "30", "-y", "6"]);
     await sleep(4000);
     ok(onDisk("pc").runtime?.resumeHeld?.paneHash && resumesOf(SID_PC) === 0, "restart while held: hold kept, nothing launched");
+    ok(!/\[resume\] pc: resume hold dropped/.test(serverLog), "a window resize does not count as using the pane");
     ok((await docRow("pc"))?.message?.startsWith("resume held"), "doctor row still says the resume is held");
+    ok(/\[resume\] pq: resume hold dropped — could not confirm the pane is untouched/.test(serverLog) && !onDisk("pq").runtime?.resumeHeld, "a carried hold with no recorded screen is dropped (logged), never baselined on the current screen");
     // pu's pane is used meanwhile.
     tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pu`, "-l", "--", "echo typed-by-hand"]);
     tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pu`, "Enter"]);
     ok(await waitFor(() => /\[resume\] pu: resume hold dropped — the pane was used/.test(serverLog), 10000), "pu: the pane was used → hold dropped (logged)");
 
     writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));   // fixed by hand
+    // pr: typed into between the release and the paste → nothing launched.
+    ok(await waitFor(() => /\[resume\] pr: \.hadron\/config\.json parses again/.test(serverLog), 10000), "pr: hold released");
+    tmuxS(["send-keys", "-t", `hadron-${WS_NAME}-pr`, "-l", "--", "echo late"]);
+    ok(await waitFor(() => /\[resume\] pr: resume hold dropped — the pane was used after \.hadron\/config\.json was fixed/.test(serverLog), 10000), "pr: screen changed between release and paste → hold dropped (logged)");
+    await sleep(2500);
+    const prPane = tmuxS(["capture-pane", "-t", `hadron-${WS_NAME}-pr`, "-p", "-J"]);
+    ok(!/--resume/.test(prPane) && resumesOf(SID_PR) === 0, "pr: nothing typed after the operator's text, nothing launched");
+    ok(!onDisk("pr").runtime?.restoreAttempt && !onDisk("pr").runtime?.resumeHeld, "pr: no restore attempt counted, no hold left");
     ok(await waitFor(() => resumesOf(SID_PC) === 1, 15000), "fixed by hand → pc resumed automatically through its launcher (--x --resume <id>)");
     ok(/\[resume\] pc: \.hadron\/config\.json parses again — resuming the held session/.test(serverLog), "log says the held session is resumed");
     ok(await waitFor(() => onDisk("pc").runtime?.restoreAttempt?.state === "ready", 15000), `pc: restoreAttempt ready (${onDisk("pc").runtime?.restoreAttempt?.state})`);
@@ -256,9 +309,8 @@ try {
   }
   await stop("SIGKILL");
   // A healthy boot (next machine boot: panes gone) resumes through the custom launcher once.
-  for (const id of ["pc", "pu", "pn"]) { try { tmuxS(["kill-session", "-t", `hadron-${WS_NAME}-${id}`]); } catch {} }
-  rmSync(join(HD, "agents", "pu.json"), { force: true });
-  rmSync(join(HD, "agents", "pn.json"), { force: true });
+  for (const id of ["pc", "pu", "pn", "pr", "pa", "pq"]) { try { tmuxS(["kill-session", "-t", `hadron-${WS_NAME}-${id}`]); } catch {} }
+  for (const id of ["pu", "pn", "pr", "pa", "pq"]) rmSync(join(HD, "agents", `${id}.json`), { force: true });
   serverLog = "";
   boot("persist-2");
   ok(await waitUp(), "healthy boot (new boot id)");

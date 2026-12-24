@@ -192,10 +192,13 @@ if (uiSync) {
 // value in THIS tab's array. A value this tab does not hold yet is PENDING:
 // the sender may be ahead of this tab's last poll (a pin, or an unpin that
 // moved it), so the tab is left out now and opened by value when the next
-// poll answers (resolvePendingArtTabs) — still absent then, it is dropped.
-// Its index is never trusted: inside the array it names another artifact.
-// A tab sent without a value keeps its index.
-let pendingArtTabs = {};   // { sid: { values: Set, active: value|null, fallback } }
+// poll that STARTED after the message arrived answers (resolvePendingArtTabs)
+// — a poll already in flight may carry the server's picture from before the
+// sender's write; still absent then, it is dropped. Its index is never
+// trusted: inside the array it names another artifact. A tab sent without a
+// value keeps its index.
+let pendingArtTabs = {};   // { sid: { values: Set, active: value|null, fallback, seq } }
+let sessionsPollSeq = 0;   // sessions polls started (fetchSessions)
 function artTabTranslator(sid, values) {
   const arts = (Array.isArray(sessions) ? sessions : []).find((s) => s.id === sid)?.artifacts || [];
   const v = values && typeof values === "object" ? values : {};
@@ -205,32 +208,36 @@ function artTabTranslator(sid, values) {
     if (typeof val !== "string") return t;
     const j = arts.findIndex((a) => a && a.value === val);
     if (j >= 0) return `artifact:${j}`;
-    const p = (pendingArtTabs[sid] ||= { values: new Set(), active: null, fallback: null });
+    const p = (pendingArtTabs[sid] ||= { values: new Set(), active: null, fallback: null, seq: sessionsPollSeq });
     p.values.add(val);
     if (isActive) p.active = val;
     return null;
   };
 }
 
-// The poll answered: a pending tab whose value this agent now holds opens on
-// it; the shown tab moves to it only if nothing moved it off the fallback
-// meanwhile. Pending entries live for this one poll.
-function resolvePendingArtTabs() {
-  const pend = pendingArtTabs;
-  pendingArtTabs = {};
-  let changed = false;
-  for (const [sid, p] of Object.entries(pend)) {
+// A poll answered (pollSeq = its start number; Infinity = the boot read): a
+// pending tab whose value this agent now holds opens on it; the shown tab
+// moves to it only if nothing moved it off the fallback meanwhile. An entry
+// recorded while this poll was in flight waits for the next one; any other
+// lives for this one poll. Returns the agent ids where a tab opened or the
+// shown tab moved.
+function resolvePendingArtTabs(pollSeq = Infinity) {
+  const changed = new Set();
+  for (const [sid, p] of Object.entries(pendingArtTabs)) {
+    if (!(p.seq < pollSeq)) continue;
+    delete pendingArtTabs[sid];
     const arts = (sessions || []).find((s) => s.id === sid)?.artifacts || [];
     const at = (val) => arts.findIndex((a) => a && a.value === val);
     for (const val of p.values) {
       const j = at(val);
       if (j < 0) continue;
       (openTabsPerSession[sid] ||= new Set()).add(`artifact:${j}`);
-      changed = true;
+      changed.add(sid);
     }
     if (p.active != null && at(p.active) >= 0 && perSessionTab[sid] === p.fallback) {
       const tab = `artifact:${at(p.active)}`;
       perSessionTab[sid] = tab;
+      changed.add(sid);
       if (sid === activeSessionId && activeTab === p.fallback) activeTab = tab;
     }
   }
