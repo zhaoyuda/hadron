@@ -6,7 +6,7 @@ import { spawn } from "node-pty";
 import { fileURLToPath } from "url";
 import { dirname, join, basename, relative } from "path";
 import { execSync, execFileSync, spawn as cpSpawn } from "child_process";
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch as fsWatch, chmodSync, unlinkSync, mkdtempSync, mkdirSync, rmSync, renameSync, realpathSync, symlinkSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch as fsWatch, chmodSync, unlinkSync, mkdtempSync, mkdirSync, rmSync, renameSync, realpathSync, symlinkSync, openSync, fstatSync, closeSync } from "fs";
 import { connect as netConnect } from "net";
 import { networkInterfaces, hostname, tmpdir, homedir } from "os";
 import { URL } from "url";
@@ -22,7 +22,7 @@ import { syncSkills } from "./skills.js";
 import { collectProvenance } from "./provenance.js";
 import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, readTranscriptFiles, filesWire, FILES_CHUNK_BYTES, FILES_MAX_LINE, FILES_CORE } from "./transcript.js";
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
-import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied } from "./file-jail.js";
+import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots } from "./file-jail.js";
 import { parseDialog } from "./dialog.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
 import { detectCodexState, codexPasteHold, codexIsUp, codexStore, resolveCodex } from "./codex-state.js";
@@ -1301,6 +1301,8 @@ app.get("/api/doctor", async (req, res) => {
     // beyond the workspace the token holder already knows.
     serverLog: (() => { const l = serverLogStatus(); return { ok: l.ok, error: l.error }; })(),
     perfLog: (() => { const p = perfLog.status(); return { ok: p.ok, error: p.error, lines: p.lines, dropped: p.dropped }; })(),
+    // HADRON_PIN_ROOTS entries that open nothing (not absolute, missing, `/`).
+    pinRoots: { roots: pinRoots().roots.length, bad: pinRoots().bad.length },
     // Errors the process guard absorbed (a bug the operator should read about
     // in server.log) and the server's own view of tmux's responsiveness.
     guard: { ...crashGuard },
@@ -1558,17 +1560,30 @@ async function changesFor(s) {
   changesCache.set(s.id, { at: Date.now(), cwd, result });
   return result;
 }
+// The repo a Changes view shows must be one the jail lets be read: inside the
+// workspace, or in an allowed outside root. A token or a credential store is
+// never a row and never diffed.
+function changesRootReadable(root) {
+  const real = canonicalRealpath(root);
+  if (under(real, canonicalRealpath(WORKSPACE))) return true;
+  return !outsideRoot(root, real) && !identityDenied(real, { workspace: WORKSPACE });
+}
+function changeDenied(abs, ids) {
+  return !!(hardDenied(abs) || identityDenied(canonicalRealpath(abs), { workspace: WORKSPACE, ids }));
+}
 app.get("/api/sessions/:id/changes", async (req, res) => {
   if (!tokenPresent(req)) return res.status(401).json({ error: "invalid or missing token" });
   const s = sessions.get(req.params.id);
   if (!s || s.archived) return res.status(404).json({ error: "agent not found" });
   const c = await changesFor(s);
   if (!c.root) return res.json({ root: null, cwd: s.cwd || null });
+  if (!changesRootReadable(c.root)) return res.status(403).json({ error: refusalText(c.root, "root", "read") });
   // Attribution means WROTE: a file this agent only read (while another agent changed it) is not its change.
   const touched = new Set((s.files?.files || []).filter((e) => e.writes > 0).map((e) => sessionFilePath(s, e.path)));
+  const ids = identities(WORKSPACE);
   res.json({
     root: c.root, branch: c.branch, total: c.total, truncated: c.truncated, ...(c.error ? { error: c.error } : {}),
-    files: c.files.map(({ abs, ...f }) => ({ ...f, abs, touched: touched.has(abs) })),
+    files: c.files.filter((f) => !changeDenied(f.abs, ids)).map(({ abs, ...f }) => ({ ...f, abs, touched: touched.has(abs) })),
   });
 });
 app.get("/api/sessions/:id/changes/diff", async (req, res) => {
@@ -1580,8 +1595,16 @@ app.get("/api/sessions/:id/changes/diff", async (req, res) => {
   const c = await changesFor(s);
   if (!c.root) return res.status(404).json({ error: "not a git repository" });
   // Only a path in the current change set: this is a diff viewer, not a file reader.
-  const f = c.files.find((x) => x.path === path);
+  if (!changesRootReadable(c.root)) return res.status(403).json({ error: refusalText(c.root, "root", "read") });
+  const f = c.files.find((x) => x.path === path && !changeDenied(x.abs, identities(WORKSPACE)));
   if (!f) return res.status(404).json({ error: c.truncated ? "not in the listed change set (the list is truncated)" : "not a changed file (the change set may have moved on)" });
+  // The diff shows an untracked file whole: it is read through the jail like
+  // GET /api/file (a token, a credential store or a hard link to one → 403).
+  const jail = fileJail(f.abs, "read", { agent: s.id });
+  if (!jail.ok) return res.status(403).json({ error: jail.error });
+  let linked = null;
+  try { linked = linkDenied(statSync(jail.canonical), WORKSPACE); } catch {}
+  if (linked) return res.status(403).json({ error: refusalText(f.path, linked, "read") });
   const d = await gitDiffFile(c.root, f.path, f.status, f.from);
   if (d.error) return res.status(400).json({ error: d.error });
   res.json({ path: f.path, status: f.status, diff: d.diff, truncated: d.truncated });
@@ -3163,8 +3186,14 @@ function validateAndCanonicalizeArtifact(entry, agentCwd, { stored = null } = {}
   // Credential stores and .hadron tokens are never pinned (a pin opens the file
   // through the jail). An entry already on the record stays: the whole-array
   // PATCH must not 400 on it, and the jail still refuses to serve it.
-  if (type !== "url" && !(stored && stored.has(item.value)) && hardDenied(resolve(resolveFilePath(item.value)))) {
-    return { error: `${value} is a credential store or a Hadron token — it cannot be pinned` };
+  // A pin grants READ, so only a path the jail would let be read can be
+  // pinned (file-jail.js pinVerdict: inside the workspace, or in an allowed
+  // outside root, never a credential store or a token). An entry already on the
+  // record stays: the whole-array PATCH must not 400 on it, and the jail grants
+  // it nothing once it no longer qualifies (the tab shows why).
+  if (type !== "url" && !(stored && stored.has(item.value))) {
+    const why = pinVerdict(resolve(resolveFilePath(item.value)), { workspace: WORKSPACE, raw: value });
+    if (why) return { error: why };
   }
   // A "file" that is really a folder (`hadron artifacts pin <dir>`, the CLI
   // posts type file) renders as a broken tab; pin it as the live folder
@@ -3233,6 +3262,23 @@ function insideWorkspace(abs) {
 // The file jail (server/file-jail.js) over this server's agents: every agent on
 // record that is not archived lends its cwd, its pins and — for reads — the
 // files its transcript wrote.
+// The real path of each file an agent's transcript WROTE, taken when the
+// transcript poll first saw the write (agent id → Map raw path → real path).
+// The jail matches on these only: a parent folder swapped for a symlink after
+// the write does not carry the grant to wherever the symlink points.
+const writtenCanonical = new Map();
+function noteWritten(s) {
+  const files = s.files?.files || [];
+  let m = writtenCanonical.get(s.id);
+  if (!m) { m = new Map(); writtenCanonical.set(s.id, m); }
+  const live = new Set();
+  for (const e of files) {
+    if (!(e.writes > 0) || typeof e.path !== "string") continue;
+    live.add(e.path);
+    if (!m.has(e.path)) m.set(e.path, canonicalRealpath(resolve(sessionFilePath(s, e.path))));
+  }
+  for (const k of m.keys()) if (!live.has(k)) m.delete(k);
+}
 function jailAgents() {
   const root = canonicalRealpath(WORKSPACE);
   const out = [];
@@ -3242,21 +3288,21 @@ function jailAgents() {
       cwd: s.cwd,
       pins: (s.artifacts || []).filter((a) => (a.type === "file" || a.type === "dir") && typeof a.value === "string")
         .map((a) => ({ type: a.type, abs: /^[/~]/.test(a.value) ? resolve(resolveFilePath(a.value)) : a.value === "." ? root : join(root, a.value) })),
-      written: () => (s.files?.files || []).filter((e) => e.writes > 0).map((e) => resolve(sessionFilePath(s, e.path))),
+      written: () => writtenCanonical.get(s.id)?.values() || [],
     });
   }
   return out;
 }
 // The jail's verdict for a path as the client named it (relative = workspace).
-// A refusal carries the text the client shows and is logged once per (reason,
-// agent) with the folder class only — never the path or anything in the file.
+// A refusal carries the text the client shows and is logged once per (read or
+// write, reason, agent) with the folder class only — never the path or anything in the file.
 function fileJail(raw, mode, { agent = "-" } = {}) {
   const lexical = resolve(resolveFilePath(raw));
   const v = judge(lexical, { mode, workspace: WORKSPACE, agents: jailAgents });
   v.lexical = lexical;
   if (!v.ok) {
     v.error = refusalText(raw, v.reason, mode);
-    warnOnce(`file-jail:${v.reason}:${agent}`, `[file] refused a ${mode} of a path in ${v.cls} (${v.reason})${agent === "-" ? "" : ` for ${agent}`} — answered 403; logged once per reason and agent`);
+    warnOnce(`file-jail:${mode}:${v.reason}:${agent}`, `[file] refused a ${mode} of a path in ${v.cls} (${v.reason})${agent === "-" ? "" : ` for ${agent}`} — answered 403; logged once per kind, reason and agent`);
   }
   return v;
 }
@@ -3714,6 +3760,7 @@ app.head("/api/file", (req, res) => {
   try {
     const stat = statSync(filePath);
     if (linkDenied(stat, WORKSPACE)) return res.status(403).end();
+    readOnlyHeader(res, jail);
     res.set("Cache-Control", "no-store");
     res.set("X-File-Mtime", String(stat.mtimeMs));
     res.set("X-File-Revision", fileRevision(stat));
@@ -3741,6 +3788,14 @@ function fileMime(filePath) {
 }
 const FILE_SANDBOX_CSP = "sandbox allow-scripts allow-popups allow-forms allow-downloads; frame-ancestors 'self'";
 
+// X-File-Read-Only: the file reads but the file API will not write it —
+// "readonly" (outside the workspace) or "hadron" (.hadron internals). The
+// editor opens such a file read-only and says why, instead of failing at Save.
+function readOnlyHeader(res, jail) {
+  const w = judge(jail.lexical, { mode: "write", workspace: WORKSPACE, agents: jailAgents });
+  if (!w.ok) res.set("X-File-Read-Only", w.reason === "hadron" ? "hadron" : "readonly");
+}
+
 // Every path goes through the file jail first (fileJail): a refusal is a 403
 // whose `error` says why and what to do, which the client shows in the tab.
 // The file is read at the real path the jail judged, and that path must still
@@ -3754,11 +3809,21 @@ app.get("/api/file", (req, res) => {
   if (!jail.ok) return res.status(403).json({ error: jail.error });
   const filePath = jail.canonical;
   const stillReal = () => { try { return realpathSync(filePath) === filePath; } catch { return false; } };
+  let fd;
   try {
-    const stat = statSync(filePath);
+    // Read from one open descriptor whose device + inode match the file the
+    // jail judged: a name swapped between the judgement and the open is
+    // refused, and the bytes come from the file that was checked.
+    const judged = statSync(filePath);
+    fd = openSync(filePath, "r");
+    const stat = fstatSync(fd);
+    if (stat.dev !== judged.dev || stat.ino !== judged.ino) {
+      console.warn(`[file] a path changed between the jail's check and the open — answered 403`);
+      return res.status(403).json({ error: refusalText(raw, "changed", "read") });
+    }
     const linked = linkDenied(stat, WORKSPACE);
     if (linked) {
-      warnOnce(`file-jail:link-${linked}:-`, `[file] refused a read of a hard link to ${linked === "token" ? "the .hadron token" : "a credential store"} — answered 403`);
+      warnOnce(`file-jail:link-${linked}:-`, `[file] refused a read of a hard link ${linked === "token" ? "to a .hadron token" : linked === "credential" ? "to a credential store" : "that could not be checked against the credential stores"} — answered 403`);
       return res.status(403).json({ error: refusalText(raw, linked, "read") });
     }
     const ext = filePath.split(".").pop().toLowerCase();
@@ -3774,7 +3839,8 @@ app.get("/api/file", (req, res) => {
     res.set("X-Content-Type-Options", "nosniff");
     const mime = fileMime(filePath);
     if (ACTIVE_MIMES.has(mime)) res.set("Content-Security-Policy", FILE_SANDBOX_CSP);
-    const body = IMAGE_MIMES[ext] ? readFileSync(filePath) : readFileSync(filePath, "utf-8");
+    readOnlyHeader(res, jail);
+    const body = IMAGE_MIMES[ext] ? readFileSync(fd) : readFileSync(fd, "utf-8");
     if (!stillReal()) {
       console.warn(`[file] read of a path whose folder changed during the read — answered 403`);
       return res.status(403).json({ error: `${raw} changed while it was read — open it again` });
@@ -3782,6 +3848,8 @@ app.get("/api/file", (req, res) => {
     res.type(mime).send(body);
   } catch (e) {
     res.status(404).json({ error: "file not found" });
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
   }
 });
 
@@ -3802,8 +3870,8 @@ app.post("/api/file", (req, res) => {
   const content = req.body && req.body.content;
   if (typeof content !== "string") return res.status(400).json({ error: "content (string) is required" });
   const baseRevision = req.body && req.body.baseRevision;
-  // The jail's write rule (file-jail.js): the workspace, an agent's folder or a
-  // pinned file — never a path only a transcript names. .hadron internals are
+  // The jail's write rule (file-jail.js): inside the workspace only — a pin,
+  // an agent's folder or a transcript outside it opens read-only. .hadron internals are
   // control surfaces, not documents: config.json defines launcher argv (command
   // execution), agents/*.json and token gate auth — the jail refuses any path
   // with a .hadron component, judged on the real path, so a symlinked detour
@@ -4053,9 +4121,13 @@ app.get("/api/resolve-path", (req, res) => {
     abs = resolve(base, raw); // relative → resolve against the pane's cwd
   }
 
-  // A credential store or a .hadron token never lights up. Any other existing
-  // file does: a click pins it (the operator's choice), which opens it.
-  if (hardDenied(resolve(abs))) return res.status(404).json({ error: "file not found" });
+  // Only a path the jail would serve or let be pinned lights up (a click pins
+  // it, which opens it): elsewhere the answer is 404 whether the file exists or
+  // not, so this is no existence probe outside the folders Hadron opens.
+  const lexical = resolve(abs);
+  if (!judge(lexical, { mode: "read", workspace: WORKSPACE, agents: jailAgents }).ok && pinVerdict(lexical, { workspace: WORKSPACE })) {
+    return res.status(404).json({ error: "file not found" });
+  }
   try {
     const stat = statSync(abs);
     if (!stat.isFile()) return res.status(404).json({ error: "not a regular file" });
@@ -4592,6 +4664,7 @@ function pollTranscripts() {
     if (s.archived || !s.cwd || isScreenBackend(s.backend) || typeof sid !== "string" || !UUID_RE.test(sid)) {
       delete s.transcript;
       delete s.files;
+      writtenCanonical.delete(id);
       transcriptCaches.delete(id);
       continue;
     }
@@ -4607,6 +4680,7 @@ function pollTranscripts() {
       const files = readTranscriptFiles(file, c, { chunkBytes: Math.min(FILES_CHUNK_BYTES, budget) });
       budget -= (c.filesOffset || 0) - before;
       if (files) s.files = files; else delete s.files;
+      if (files) noteWritten(s); else writtenCanonical.delete(id);
       // Silent-failure rule: a record too long to read is skipped, the list
       // is a floor from then on (`truncated` on the wire) — say so once.
       if (files && files.skipped) warnOnce(`transcript-files:${id}`, `[${id}] a transcript record longer than ${FILES_MAX_LINE >> 20} MB was skipped — the Changed list is a floor`);
@@ -5122,6 +5196,9 @@ server.listen(PORT, HADRON_HOST, () => {
   AUTH_TOKEN = loadOrCreateToken();
   writeRuntimeFile();
   writeServerRecord();
+  // Silent-failure rule: a HADRON_PIN_ROOTS entry that is not an absolute,
+  // existing folder other than `/` opens nothing — say so, and doctor shows it.
+  if (pinRoots().bad.length) warnOnce("pin-roots:-", `[file] ${pinRoots().bad.length} HADRON_PIN_ROOTS entr${pinRoots().bad.length === 1 ? "y is" : "ies are"} not an absolute existing folder (or is /) — ignored; files there stay closed to the panel`);
   // A previous server that was SIGKILLed (by the watchdog, say) left its last
   // beat on disk; drop it so it can't be judged against THIS pid while we boot.
   try { unlinkSync(join(getWorkspaceDir(), ".hadron", "heartbeat")); } catch {}

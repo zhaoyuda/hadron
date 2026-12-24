@@ -214,6 +214,27 @@ try {
   // Close the editor (back to preview) → vim tmux session is reaped.
   await page.locator(".md-toggle").click();
   r.ok(await until(() => !vimSessionExists()), "toggling back to Preview reaps the vim tmux session");
+
+  // 6. A file name is one shell word on vim's command line: $(…) in it is text.
+  const evilName = "a$(touch pwned).md";
+  writeFileSync(join(env.ws, evilName), "# evil name\n");
+  const pinEvil = await fetch(`${env.baseUrl}/api/sessions/editor-demo/artifacts`, {
+    method: "POST", headers: authHeaders(env.token), body: JSON.stringify({ type: "file", value: evilName }),
+  });
+  r.ok(pinEvil.ok, `a file named ${evilName} pins (${pinEvil.status})`);
+  const evilRow = page.locator(".af[data-art-idx]", { hasText: "touch pwned" });
+  await evilRow.waitFor({ state: "visible", timeout: 10000 });
+  await evilRow.click();
+  await page.locator("#artifact-container .md-toggle").waitFor({ state: "visible", timeout: 10000 });
+  await page.locator("#artifact-container .md-toggle").click();
+  r.ok(await until(() => vimSessionExists()), "it opens in vim");
+  const vimName = () => tmuxSessions().find((n) => n.startsWith(prefix) && n.includes("-vim-"));
+  const shown = () => { try { return execFileSync("tmux", ["capture-pane", "-p", "-t", vimName()], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return ""; } };
+  r.ok(await until(() => shown().includes("touch pwned).md"), 8000), "vim was given the whole name (its status line shows it)");
+  await wait(500);
+  r.ok(!existsSync(join(env.ws, "pwned")) && !existsSync(join(process.cwd(), "pwned")), "the $(…) in the name ran nothing (no pwned file)");
+  await page.locator("#artifact-container .md-toggle").click();
+  r.ok(await until(() => !vimSessionExists()), "…and its vim session is reaped");
 } catch (e) {
   r.fail(`unexpected error: ${e.message}`);
 } finally {

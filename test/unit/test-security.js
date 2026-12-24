@@ -715,6 +715,40 @@ async function main() {
     }
   }
 
+  console.log("\n[file jail: identity, not spelling]");
+  {
+    // A case-insensitive filesystem (APFS) opens <ws>/.HADRON/token and ~/.SSH/<key>
+    // under any spelling: the lexical rules fold case on darwin/win32 (platform
+    // injected), and every request compares dev:ino of the target and of each
+    // parent with the token, the stores and the .hadron folders (the stat seam
+    // stands in for a filesystem where .HADRON IS .hadron).
+    const J = await import("../../server/file-jail.js");
+    const X = mkdtempSync(join(tmpdir(), "hadron-jailunit-"));
+    const H = mkdtempSync(join(tmpdir(), "hadron-jailhome-"));
+    mkdirSync(join(X, ".hadron", "agents"), { recursive: true });
+    writeFileSync(join(X, ".hadron", "token"), "FAKE-TOKEN\n");
+    writeFileSync(join(X, ".hadron", "agents", "a.json"), "{}\n");
+    mkdirSync(join(H, ".ssh"), { recursive: true });
+    writeFileSync(join(H, ".ssh", "id_x"), "FAKE KEY\n");
+    const env = { HADRON_CREDENTIAL_HOME: H, HADRON_HOME: mkdtempSync(join(tmpdir(), "hadron-jailhh-")) };
+    const base = { workspace: X, agents: () => [], env };
+    const reason = (v) => (v.ok ? "ok" : v.reason);
+    let v = J.judge(join(X, ".HADRON", "token"), { ...base, mode: "read", platform: "darwin" });
+    ok(reason(v) === "token", `darwin: <ws>/.HADRON/token is the token (${reason(v)})`);
+    v = J.judge(join(H, ".SSH", "id_x"), { ...base, mode: "read", platform: "darwin" });
+    ok(reason(v) === "credential", `darwin: ~/.SSH/<key> is a credential store (${reason(v)})`);
+    v = J.judge(join(X, ".HADRON", "token"), { ...base, mode: "read", platform: "linux" });
+    ok(reason(v) === "ok", `linux: <ws>/.HADRON/token is another file (${reason(v)})`);
+    const folded = (p) => statSync(p.replace("/.HADRON", "/.hadron").replace("/.SSH", "/.ssh"));
+    v = J.judge(join(X, ".HADRON", "token"), { ...base, mode: "read", platform: "linux", stat: folded });
+    ok(reason(v) === "token", `dev:ino on every request: a spelling that IS the token file → token (${reason(v)})`);
+    v = J.judge(join(X, ".HADRON", "agents", "a.json"), { ...base, mode: "write", platform: "linux", stat: folded });
+    ok(reason(v) === "hadron", `dev:ino of each parent: a write under a folder that IS .hadron → refused (${reason(v)})`);
+    v = J.judge(join(H, ".SSH", "id_x"), { ...base, mode: "read", platform: "linux", stat: folded });
+    ok(reason(v) === "credential", `dev:ino of each parent: a file under a folder that IS ~/.ssh → credential (${reason(v)})`);
+    rmSync(X, { recursive: true, force: true }); rmSync(H, { recursive: true, force: true }); rmSync(env.HADRON_HOME, { recursive: true, force: true });
+  }
+
   console.log("\n[file jail]");
   {
     const get = (p, method = "GET") => fetch(`${BASE}/api/file?path=${encodeURIComponent(p)}`, { method, headers: authHeaders() });
@@ -733,7 +767,7 @@ async function main() {
     ok(r.status === 403 && OUTSIDE.test(await errOf(r)), `a file outside the workspace and every agent's folder → 403 with the reason (${r.status})`);
     ok((await get(join(OUT, "doc.md"), "HEAD")).status === 403, "…HEAD 403");
     r = await post(join(OUT, "doc.md"), "pwned\n");
-    ok(r.status === 403 && /pin it to edit it/.test(await errOf(r)) && readFileSync(join(OUT, "doc.md"), "utf-8") === "outside\n", `…POST 403, file untouched (${r.status})`);
+    ok(r.status === 403 && /is outside the workspace — read-only here; edit it in the terminal/.test(await errOf(r)) && readFileSync(join(OUT, "doc.md"), "utf-8") === "outside\n", `…POST 403 read-only, file untouched (${r.status})`);
     ok((await get(join(OUT, "missing.md"))).status === 403, "a missing path outside → 403 (no existence oracle)");
     ok((await get("missing-inside.md")).status === 404, "a missing path inside → 404");
     // symlink out, .. escapes
@@ -786,10 +820,25 @@ async function main() {
     r = await get(join(OUT, "doc.md"));
     ok(r.status === 200 && (await r.text()) === "outside\n", "(b) a file in that agent's folder is served");
     r = await post(join(OUT, "doc.md"), "edited\n");
-    ok(r.status === 200 && readFileSync(join(OUT, "doc.md"), "utf-8") === "edited\n", "(b) …and written");
+    ok(r.status === 403 && /read-only here; edit it in the terminal/.test(await errOf(r)) && readFileSync(join(OUT, "doc.md"), "utf-8") === "outside\n", `(b) …read-only: a write outside the workspace → 403, file untouched (${r.status})`);
+    mkdirSync(join(CRED, "work"), { recursive: true });
+    writeFileSync(join(CRED, "work", "notes.txt"), "plain\n");
+    shell("roamer", `cd ${join(CRED, "work")}`);
+    ok(await waitCwd("roamer", join(CRED, "work")), "the agent's pane cd'd into a plain folder of the HOME-like folder");
+    ok((await get(join(CRED, "work", "notes.txt"))).status === 200, "(b) a plain file there is served");
+    mkdirSync(join(CRED, ".config", "app"), { recursive: true });
+    writeFileSync(join(CRED, ".config", "app", "settings.json"), "{}\n");
+    shell("roamer", `cd ${join(CRED, ".config", "app")}`);
+    ok(await waitCwd("roamer", join(CRED, ".config", "app")), "the agent's pane cd'd into a dot-folder of home");
+    r = await get(join(CRED, ".config", "app", "settings.json"));
+    ok(r.status === 403 && /outside the folders Hadron opens/.test(await errOf(r)), `(b) a live cwd under a home dot-folder grants nothing (${r.status})`);
+    ok((await post(join(CRED, ".config", "app", "settings.json"), "x")).status === 403 && readFileSync(join(CRED, ".config", "app", "settings.json"), "utf-8") === "{}\n", "…and never writes there");
+    shell("roamer", "cd /proc");
+    ok(await waitCwd("roamer", "/proc"), "the agent's pane cd'd to /proc");
+    r = await get("/proc/self/status");
+    ok(r.status === 403 && /system folder/.test(await errOf(r)), `(b) a live cwd of /proc grants nothing (${r.status})`);
     shell("roamer", `cd ${CRED}`);
     ok(await waitCwd("roamer", CRED), "the agent's pane cd'd into the HOME-like folder");
-    ok((await get(join(CRED, "notes.txt"))).status === 200, "(b) a plain file there is served");
     for (const f of [".ssh/id_fake", ".netrc", ".codex/auth.json"]) {
       r = await get(join(CRED, f));
       ok(r.status === 403 && /credential store/.test(await errOf(r)), `~/${f} inside an agent's folder → 403 credential store (${r.status})`);
@@ -799,6 +848,10 @@ async function main() {
     ok(r.status === 404, `resolve-path never lights up a credential store (${r.status})`);
     r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent(join(CRED, "notes.txt"))}`, { headers: authHeaders() });
     ok(r.status === 200, "…a plain file still lights up");
+    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent(join(CRED, ".config", "app", "settings.json"))}`, { headers: authHeaders() });
+    ok(r.status === 404, `resolve-path stays dark under a home dot-folder (${r.status})`);
+    r = await fetch(`${BASE}/api/resolve-path?path=${encodeURIComponent("/proc/self/status")}`, { headers: authHeaders() });
+    ok(r.status === 404, `resolve-path stays dark in a system folder (${r.status})`);
     // a cwd of / grants nothing
     shell("roamer", "cd /");
     ok(await waitCwd("roamer", "/"), "the agent's pane cd'd to /");
@@ -825,6 +878,34 @@ async function main() {
     ok(/\[file\] refused a read of a path in a credential store \(credential\)/.test(logged) && /\(token\)/.test(logged), "…credential and token refusals too");
     ok((logged.match(/refused a read of a path in the temp folder \(outside\) —/g) || []).length === 1 && (logged.match(/\(outside\) for annot —/g) || []).length === 1, "…once per reason and agent (the agent named when the route has one)");
     ok(!/\[file\] refused[^\n]*(doc\.md|id_fake|hadron-jailout)/.test(logged) && !logged.includes(TOKEN), "…never the path or the token");
+
+    // Another Hadron instance's token (HADRON_HOME/servers/<id>.json names its
+    // workspace) is the token too: a hard link to it from this workspace → 403.
+    const WS2 = mkdtempSync(join(tmpdir(), "hadron-sibling-"));
+    mkdirSync(join(WS2, ".hadron"), { recursive: true });
+    writeFileSync(join(WS2, ".hadron", "token"), "SIBLING-FAKE\n");
+    const recDir = join(process.env.HADRON_HOME, "servers");
+    mkdirSync(recDir, { recursive: true });
+    writeFileSync(join(recDir, "00feedface00beef.json"), JSON.stringify({ workspace: WS2, port: 1, pid: process.pid, startedAt: new Date().toISOString() }));
+    linkSync(join(WS2, ".hadron", "token"), join(WS, "tok2-hard"));
+    await new Promise((res) => setTimeout(res, 5200)); // the record list is cached for 5 s
+    r = await get("tok2-hard");
+    ok(r.status === 403 && /access token/.test(await errOf(r)), `a HARD link to another instance's token → 403 (${r.status})`);
+    unlinkSync(join(WS, "tok2-hard")); rmSync(join(recDir, "00feedface00beef.json"), { force: true }); rmSync(WS2, { recursive: true, force: true });
+    // One budget per store folder, and a budget that runs out fails closed: 2100
+    // files in ~/.ssh do not hide a hard link to ~/.netrc, and a hard-linked
+    // file that could not be compared with everything is refused.
+    for (let i = 0; i < 2100; i++) writeFileSync(join(CRED, ".ssh", `pad${String(i).padStart(4, "0")}`), "");
+    linkSync(join(CRED, ".netrc"), join(WS, "netrc-hard2"));
+    r = await get("netrc-hard2");
+    ok(r.status === 403 && /credential store/.test(await errOf(r)), `2100 files in ~/.ssh, then a HARD link to ~/.netrc → 403 credential store (${r.status})`);
+    writeFileSync(join(WS, "pair-a.md"), "pair\n");
+    linkSync(join(WS, "pair-a.md"), join(WS, "pair-b.md"));
+    r = await get("pair-a.md");
+    ok(r.status === 403 && /could not be checked against the credential stores/.test(await errOf(r)), `a hard-linked pair while a store folder is over the walk budget → 403 fail closed (${r.status})`);
+    unlinkSync(join(WS, "netrc-hard2")); unlinkSync(join(WS, "pair-b.md"));
+    for (let i = 0; i < 2100; i++) rmSync(join(CRED, ".ssh", `pad${String(i).padStart(4, "0")}`), { force: true });
+    ok((await get("pair-a.md")).status === 200, "the pad files gone, one link again: served");
   }
 
   console.log("\n[the cookie rotates on restart]");

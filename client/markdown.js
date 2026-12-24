@@ -395,7 +395,15 @@ function openVimEditor(container, filePath, showToggle = true) {
         editorWs.send(JSON.stringify({ type: "resize", cols: editorTerm.cols, rows: editorTerm.rows }));
         // Send vim command after a short delay for shell to be ready
         setTimeout(() => {
-          editorWs.send(JSON.stringify({ type: "input", data: `while true; do vim -n "${filePath}"; done\r` }));
+          // The path is ONE single-quoted shell word: $(…), backticks and
+          // quotes in a file name are text. A name with a NUL or a line
+          // break cannot be typed as one word and is never typed at all.
+          if (/[\0\n\r]/.test(filePath)) {
+            editorTerm.write("\r\nThis file name has a line break or NUL in it — open it from the agent's terminal.\r\n");
+            return;
+          }
+          const word = "'" + filePath.replace(/'/g, "'\\''") + "'";
+          editorWs.send(JSON.stringify({ type: "input", data: `while true; do vim -n ${word}; done\r` }));
         }, 300);
       }
     });
@@ -513,6 +521,7 @@ function openTextEditor(container, filePath, showToggle = true) {
   }
 
   function draft() { return editorDrafts.get(filePath); }
+  let readOnly = false;
 
   // Persistent note in the editor bar (restored-draft / oversize warnings) —
   // toasts alone are too transient for high-risk states (codex QA P3).
@@ -523,6 +532,7 @@ function openTextEditor(container, filePath, showToggle = true) {
   }
 
   function syncDirtyUi() {
+    if (readOnly) return;
     const dirty = isDraftDirty(filePath);
     ta.dataset.dirty = dirty ? "1" : "0";
     discardBtn.style.display = dirty ? "" : "none";
@@ -552,9 +562,23 @@ function openTextEditor(container, filePath, showToggle = true) {
   // switch, reload or crash) is then restored ON TOP, never silently replaced.
   fetch(`/api/file?path=${encodeURIComponent(filePath)}`)
     .then((r) => r.ok
-      ? r.text().then((text) => ({ text, rev: r.headers.get("X-File-Revision") }))
+      ? r.text().then((text) => ({ text, rev: r.headers.get("X-File-Revision"), ro: r.headers.get("X-File-Read-Only") }))
       : fileErrorText(r, filePath).then((msg) => Promise.reject(new Error(msg))))
-    .then(({ text, rev }) => {
+    .then(({ text, rev, ro }) => {
+      // A file the file API reads but will not write (outside the workspace,
+      // .hadron internals) opens read-only and says why, before any Save.
+      if (ro) {
+        readOnly = true;
+        ta.value = text;
+        ta.readOnly = true;
+        ta.disabled = false;
+        saveBtn.style.display = "none";
+        discardBtn.style.display = "none";
+        ta.dataset.readonly = "1";
+        setStatusNote(ro === "hadron" ? ".hadron internals are read-only here" : "outside the workspace — read-only here; edit it in the terminal", "note");
+        restoreEditPos(filePath, ta);
+        return;
+      }
       const stored = getDraft(filePath);
       if (stored && stored.content !== stored.baseline) {
         // Keep the draft's ORIGINAL baseline + revision. Rebasing baselineRev
@@ -695,6 +719,7 @@ function openTextEditor(container, filePath, showToggle = true) {
   }
 
   function saveTextEditor() {
+    if (readOnly) return;
     if (ta.disabled || saving) return; // no concurrent saves racing themselves
     const d = draft();
     doConditionalSave(ta.value, d ? d.baselineRev : undefined);

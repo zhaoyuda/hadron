@@ -944,6 +944,9 @@ async function main() {
         if (doctor.serverLog.ok) local.push({ level: "green", message: "server.log: console mirrored to .hadron/server.log" });
         else local.push({ level: "yellow", message: `server.log: not written (${doctor.serverLog.error || "?"}) — the console is not mirrored; check that .hadron/server.log is writable` });
       }
+      if (doctor && doctor.pinRoots && doctor.pinRoots.bad > 0) {
+        local.push({ level: "yellow", message: `file jail: ${doctor.pinRoots.bad} HADRON_PIN_ROOTS entr${doctor.pinRoots.bad === 1 ? "y" : "ies"} ignored (each must be an absolute existing folder other than /) — files there stay closed to the panel` });
+      }
       if (doctor && doctor.perfLog && !doctor.perfLog.ok) {
         local.push({ level: "yellow", message: `perf log: not written (${doctor.perfLog.error || "?"}) — \`hadron perf\` has nothing new; check that .hadron/logs/ is writable` });
       }

@@ -21,7 +21,7 @@
  */
 import "./hadron-home.js"; // private HADRON_HOME before any server spawns
 import { spawn, execFileSync, spawnSync } from "child_process";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, renameSync, unlinkSync } from "fs";
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, renameSync, unlinkSync, symlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -43,6 +43,8 @@ const GIT = join(WS, "repo");
 const SID = randomUUID();
 const SCRATCH = join(tmpdir(), `hadron-chgtest-scratch-${process.pid}.png`); // outside the workspace
 const SCRATCH_READ = join(tmpdir(), `hadron-chgtest-read-${process.pid}.txt`); // outside, only READ by the session
+const SWAPROOT = join(tmpdir(), `hadron-chgtest-swap-${process.pid}`); // outside: the transcript WROTE d/secret.txt here
+const SWAPPED = join(SWAPROOT, "d", "secret.txt");
 let server, TOKEN;
 const req = (p, auth = true) => fetch(`${BASE}${p}`, { headers: auth ? { "x-hadron-token": TOKEN, "Origin": BASE } : {} });
 const git = (...a) => execFileSync("git", ["-C", GIT, ...a], { encoding: "utf-8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"] });
@@ -83,7 +85,12 @@ function seedAgents() {
     JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m2", role: "assistant", content: [{ type: "tool_use", id: "t2", name: "Read", input: { file_path: join(GIT, "a.txt") } }] } }) + "\n" +
     // A scratch file written outside the workspace: a Changed fact, never Core.
     JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m3", role: "assistant", content: [{ type: "tool_use", id: "t3", name: "Write", input: { file_path: SCRATCH, content: "x" } }] } }) + "\n" +
-    JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m4", role: "assistant", content: [{ type: "tool_use", id: "t4", name: "Read", input: { file_path: SCRATCH_READ } }] } }) + "\n");
+    JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m4", role: "assistant", content: [{ type: "tool_use", id: "t4", name: "Read", input: { file_path: SCRATCH_READ } }] } }) + "\n" +
+    JSON.stringify({ type: "assistant", timestamp: now, message: { id: "m5", role: "assistant", content: [{ type: "tool_use", id: "t5", name: "Write", input: { file_path: SWAPPED, content: "x" } }] } }) + "\n");
+  mkdirSync(dirname(SWAPPED), { recursive: true });
+  writeFileSync(SWAPPED, "written\n");
+  mkdirSync(join(SWAPROOT, "other"), { recursive: true });
+  writeFileSync(join(SWAPROOT, "other", "secret.txt"), "never served\n");
   writeFileSync(SCRATCH, "scratch\n");
   writeFileSync(SCRATCH_READ, "read only\n");
   // A repo with no commit yet (just scaffolded, `git add`ed) and an agent whose cwd is gone.
@@ -155,8 +162,17 @@ async function main() {
     ok(r.status === 200 && (await r.text()) === "scratch\n", `(d) the /tmp file the session wrote (a Changed row) is served (${r.status})`);
     r = await post(SCRATCH, "pwned\n");
     const j = await r.json().catch(() => ({}));
-    ok(r.status === 403 && /readable because an agent wrote it, not editable — pin it to edit it/.test(j.error || "") && readFileSync(SCRATCH, "utf-8") === "scratch\n", `…a write → 403 with the reason, file untouched (${r.status} ${j.error})`);
+    ok(r.status === 403 && /is outside the workspace — read-only here; edit it in the terminal/.test(j.error || "") && readFileSync(SCRATCH, "utf-8") === "scratch\n", `…a write → 403 with the reason, file untouched (${r.status} ${j.error})`);
     ok((await file(SCRATCH_READ)).status === 403, "a /tmp file the session only READ → 403 (no row shows it)");
+    // The grant is the written file's REAL path when the transcript was read: its
+    // folder swapped for a symlink afterwards (d → other) grants nothing.
+    let seen = 0;
+    for (let i = 0; i < 20 && seen !== 200; i++) { seen = (await file(SWAPPED)).status; if (seen !== 200) await sleep(500); }
+    ok(seen === 200, `(d) the written file is served (${seen})`);
+    renameSync(dirname(SWAPPED), join(SWAPROOT, "d.moved"));
+    symlinkSync(join(SWAPROOT, "other"), dirname(SWAPPED));
+    r = await file(SWAPPED);
+    ok(r.status === 403, `…its folder swapped for a symlink to another folder → 403, the lexical name grants nothing (${r.status})`);
   }
 
   console.log("\n[GET /api/sessions/:id/changes/diff]");
@@ -195,6 +211,21 @@ async function main() {
   const fresh = await (await req("/api/sessions/gitter/changes")).json();
   ok(fresh.total === 7 && fresh.truncated === false, `after the cache window the picture is current again (${fresh.total})`);
 
+  console.log("\n[changes: the token never shows]");
+  {
+    // A workspace that is a git repo without .hadron in .gitignore: git lists
+    // .hadron/token as untracked. It is dropped from the list and never diffed.
+    execFileSync("git", ["-c", "init.defaultBranch=main", "init", "-q", WS]);
+    await sleep(3200);
+    const p = await (await req("/api/sessions/plain/changes")).json();
+    ok(p.root === WS && Array.isArray(p.files) && p.files.some((f) => f.path.startsWith(".hadron/agents/")), `the workspace repo is listed (${p.root === WS}, ${p.files?.length} rows)`);
+    ok(!p.files.some((f) => f.path === ".hadron/token"), "….hadron/token is not on the list");
+    const d = await req(`/api/sessions/plain/changes/diff?path=${encodeURIComponent(".hadron/token")}`);
+    const body = await d.text();
+    ok(d.status !== 200 && !body.includes(TOKEN), `…and never diffed (${d.status})`);
+    rmSync(join(WS, ".git"), { recursive: true, force: true });
+  }
+
   const rec = readFileSync(join(WS, ".hadron", "agents", "gitter.json"), "utf-8");
   ok(!rec.includes("changes") && !rec.includes("numstat") && !rec.includes("touched"), "nothing about changes reaches the record on disk");
 }
@@ -202,7 +233,7 @@ async function main() {
 main().catch((e) => { console.error(e); failed++; }).finally(() => {
   try { server?.kill("SIGKILL"); } catch {}
   try { spawnSync("tmux", ["-S", join(WS, "tmux.sock"), "kill-server"], { env: { ...process.env, TMUX: "" } }); } catch {}
-  try { rmSync(WS, { recursive: true, force: true }); rmSync(CONFIG, { recursive: true, force: true }); rmSync(SCRATCH, { force: true }); rmSync(SCRATCH_READ, { force: true }); } catch {}
+  try { rmSync(WS, { recursive: true, force: true }); rmSync(CONFIG, { recursive: true, force: true }); rmSync(SCRATCH, { force: true }); rmSync(SCRATCH_READ, { force: true }); rmSync(SWAPROOT, { recursive: true, force: true }); } catch {}
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 });

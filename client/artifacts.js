@@ -1835,6 +1835,9 @@ async function addArtifact(type, value, label, canonValue) {
   if (!res.ok) {
     let msg = `add failed (${res.status})`;
     try { msg = (await res.json()).error || msg; } catch {}
+    // A refused file or folder pin says why where every caller can see it
+    // (the url form shows its own error inline).
+    if (type !== "url" && typeof showCenterMessage === "function") showCenterMessage(msg, "error");
     return { ok: false, error: msg };
   }
   const updated = await res.json();

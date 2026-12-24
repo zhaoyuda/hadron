@@ -86,6 +86,11 @@ async function main() {
   mkdirSync(join(WS, "legacydir"), { recursive: true });
   writeFileSync(join(WS, ".hadron", "agents", "legacy.json"), JSON.stringify({ id: "legacy", name: "Legacy", group: "Workers", launchCommand: "shell",
     artifacts: [{ type: "file", value: "legacydir" }, { type: "file", value: "/etc" }, { type: "file", value: "plain.md" }], relatedAgents: [], notes: "" }));
+  // A pin from before the outside-roots rule: a file under a home dot-folder.
+  mkdirSync(join(CRED, ".config"), { recursive: true });
+  writeFileSync(join(CRED, ".config", "legacy.md"), "legacy\n");
+  writeFileSync(join(WS, ".hadron", "agents", "oldpin.json"), JSON.stringify({ id: "oldpin", name: "Oldpin", group: "Workers", launchCommand: "shell",
+    artifacts: [{ type: "file", value: join(CRED, ".config", "legacy.md") }], relatedAgents: [], notes: "" }));
 
   server = spawn("node", [join(__dirname, "..", "..", "server", "index.js"), WS], {
     env: { ...process.env, PORT: String(PORT), HADRON_HOST: "127.0.0.1", TMUX: "", HADRON_TMUX_SOCKET: SOCK, HADRON_CREDENTIAL_HOME: CRED },
@@ -204,8 +209,14 @@ async function main() {
     let coerced = (await r.json()).artifacts.find((a) => /sub\/inner$/.test(a.value));
     ok(r.status === 200 && coerced && coerced.type === "dir", `a folder pinned as a file lands as a dir artifact (${JSON.stringify(coerced)})`);
     ok(agentJson("arty").artifacts.find((a) => a.value === "sub/inner")?.type === "dir", "…persisted as type dir");
+    {
+      const tmpFolder = mkdtempSync(join(tmpdir(), "hadron-outside-folder-"));
+      r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: tmpFolder }) });
+      ok(r.status === 400 && /is a folder outside the workspace/.test((await r.json()).error), "a folder outside the workspace pinned as a file → 400 naming it as a folder");
+      rmSync(tmpFolder, { recursive: true, force: true });
+    }
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: "/etc" }) });
-    ok(r.status === 400 && /\/etc is a folder outside the workspace/.test((await r.json()).error), "a folder outside the workspace pinned as a file → 400 naming it as a folder");
+    ok(r.status === 400 && /\/etc is in a system folder/.test((await r.json()).error), "a system folder pinned as a file → 400 naming the system folder");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "weird", value: "x" }) });
     ok(r.status === 400, "unknown artifact type rejected (400)");
     r = await fetch(`${BASE}/api/sessions/arty/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "dir", value: "sub/inner" }) });
@@ -519,7 +530,10 @@ async function main() {
     ok(r.status === 200 && (await r.text()) === "pinned\n", `pinned: readable (${r.status})`);
     ok((await fetch(`${BASE}/api/file?path=${encodeURIComponent(pinned)}`, { method: "HEAD", headers: authHeaders() })).status === 200, "pinned: HEAD 200");
     r = await post(pinned, "edited\n");
-    ok(r.status === 200 && readFileSync(pinned, "utf-8") === "edited\n", `pinned: writable (${r.status})`);
+    j = await r.json().catch(() => ({}));
+    ok(r.status === 403 && /is outside the workspace — read-only here; edit it in the terminal/.test(j.error || "") && readFileSync(pinned, "utf-8") === "pinned\n", `pinned outside the workspace: read-only, a write → 403 (${r.status} ${j.error})`);
+    r = await get(pinned);
+    ok(r.headers.get("x-file-read-only") === "readonly", `…the read says so (X-File-Read-Only: ${r.headers.get("x-file-read-only")})`);
     r = await get(sib);
     ok(r.status === 403, `its sibling is not readable (${r.status})`);
     r = await post(sib, "x");
@@ -528,7 +542,7 @@ async function main() {
     ok(r.status === 200, `unpin (${r.status})`);
     r = await get(pinned);
     ok(r.status === 403, `after the unpin: 403 again (${r.status})`);
-    ok((await post(pinned, "again\n")).status === 403 && readFileSync(pinned, "utf-8") === "edited\n", "…and not writable");
+    ok((await post(pinned, "again\n")).status === 403 && readFileSync(pinned, "utf-8") === "pinned\n", "…and not writable");
     // A pinned file swapped for a symlink to its sibling no longer matches the pin.
     await fetch(`${BASE}/api/sessions/jailpin/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type: "file", value: pinned }) });
     ok((await get(pinned)).status === 200, "pinned again: readable");
@@ -542,6 +556,40 @@ async function main() {
     await fetch(`${BASE}/api/sessions/jailpin/restore`, { method: "POST", headers: authHeaders() });
     ok((await get(pinned)).status === 200, "restored → readable again");
     await fetch(`${BASE}/api/sessions/jailpin?force=true`, { method: "DELETE", headers: authHeaders() });
+  }
+
+  console.log("\n[file jail: only the allowed outside roots can be pinned]");
+  {
+    mkdirSync(join(CRED, ".config", "app"), { recursive: true });
+    writeFileSync(join(CRED, ".config", "app", "x.md"), "dot\n");
+    mkdirSync(join(CRED, "notes"), { recursive: true });
+    writeFileSync(join(CRED, "notes", "ok.md"), "plain\n");
+    await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "rootpin", launchCommand: "shell" }) });
+    const pin = (value, type = "file") => fetch(`${BASE}/api/sessions/rootpin/artifacts`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ type, value }) });
+    let r = await pin(join(CRED, ".config", "app", "x.md"));
+    let j = await r.json().catch(() => ({}));
+    ok(r.status === 400 && /cannot be pinned/.test(j.error || ""), `pin a file under a home dot-folder → 400 with the reason (${r.status} ${j.error})`);
+    r = await pin("/etc/hostname");
+    j = await r.json().catch(() => ({}));
+    ok(r.status === 400 && /system folder/.test(j.error || ""), `pin a file in /etc → 400 system folder (${r.status} ${j.error})`);
+    r = await pin(join(CRED, ".config", "app"), "dir");
+    ok(r.status === 400, `a folder pin there → 400 (${r.status})`);
+    ok(!(agentJson("rootpin").artifacts || []).length, "nothing landed on the record");
+    r = await fetch(`${BASE}/api/sessions/rootpin`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ artifacts: [{ type: "file", value: "plain.md" }, { type: "file", value: join(CRED, ".config", "app", "x.md") }] }) });
+    ok(r.status === 400 && !(agentJson("rootpin").artifacts || []).length, `the whole-array PATCH refuses it as a new pin (${r.status})`);
+    r = await fetch(`${BASE}/api/sessions`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ name: "rootseed", launchCommand: "shell", artifacts: [{ type: "file", value: join(CRED, ".config", "app", "x.md") }] }) });
+    ok(r.status === 400, `a session-create seed refuses it (${r.status})`);
+    r = await pin(join(CRED, "notes", "ok.md"));
+    ok(r.status === 200, `a plain file under home pins (${r.status})`);
+    ok((await fetch(`${BASE}/api/file?path=${encodeURIComponent(join(CRED, "notes", "ok.md"))}`, { headers: authHeaders() })).status === 200, "…and opens");
+    // A pin stored before this rule stays on the record but opens nothing.
+    r = await fetch(`${BASE}/api/file?path=${encodeURIComponent(join(CRED, ".config", "legacy.md"))}`, { headers: authHeaders() });
+    j = await r.json().catch(() => ({}));
+    ok(r.status === 403 && /outside the folders Hadron opens/.test(j.error || ""), `a stored legacy pin under a dot-folder grants nothing — the tab shows why (${r.status} ${j.error})`);
+    const keep = agentJson("oldpin").artifacts;
+    r = await fetch(`${BASE}/api/sessions/oldpin`, { method: "PATCH", headers: authHeaders(), body: JSON.stringify({ artifacts: [...keep, { type: "file", value: "plain.md" }] }) });
+    ok(r.status === 200 && agentJson("oldpin").artifacts.some((a) => a.value === join(CRED, ".config", "legacy.md")), `a whole-array PATCH keeping the legacy pin → 200, still on the record (${r.status})`);
+    await fetch(`${BASE}/api/sessions/rootpin?force=true`, { method: "DELETE", headers: authHeaders() });
   }
 
   console.log("\n[file jail: credential stores and the token are never pinned]");
