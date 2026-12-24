@@ -533,7 +533,10 @@ npm test
 #                            answer holds it the same way, never `failed` (warnOnce + a yellow doctor note, retried with backoff up to 30 s); a hold that cannot be saved → 500 "not queued",
 #                            off the record, never delivered), `when:now` goes
 #                            at once; POST …/outbox/:entryId/send forces a queued entry out now (200 handed / 409 unless
-#                            queued or when the entry is `stale` / 404) — the chat's "Send now"; deliveries are
+#                            queued or when the entry is `stale` / 404) — the chat's "Send now", which overrides only the
+#                            wait for the turn: a dialog on screen or an unreadable pane → 202 still queued with the reason,
+#                            nothing typed; an auto entry held over HADRON_OUTBOX_HOLD_WARN_MS (60 s) → warnOnce
+#                            outbox-hold:<id> + a yellow doctor note naming the reason ("claude is showing a dialog (…)"); deliveries are
 #                            serialised per pane (withPaneLock — five concurrent multi-line sends arrive in order, the
 #                            legacy no-requestId path takes the same lock); a shell pane → 409 `failed` with the error
 #                            on the entry; handed entries are forgotten after HADRON_OUTBOX_HANDED_TTL_MS (15 min); 20
@@ -543,9 +546,11 @@ npm test
 #                            ones; wire form on the token list `outbox` (text clipped to 500 + chars/truncated), absent
 #                            when empty; an entry stamped with the conversation id it was written for is `stale:true` once
 #                            the pane's conversation changed (never dispatched); a failed/uncertain entry gives way at the cap
-#                            (makeRoom) and is pruned after a day; an Enter lost after the paste (pane renamed away inside the
-#                            250-ms window) is `uncertain` with "Enter may not have landed" — never "failed" (a retry would
-#                            paste it twice) and the operator's Enter in Primary submits it once; a record that cannot be
+#                            (makeRoom) and is pruned after a day; a failure after the paste (HADRON_TEST_ENTER_FAIL: a text
+#                            carrying the marker fails the pre-Enter capture where there is one, else the Enter) is `uncertain`
+#                            — "Enter may not have landed" for when:now, "could not be read before Enter" for auto, legacy 409
+#                            {pasted, uncertain} — never "failed" (a retry would paste it twice), and the operator's Enter
+#                            in Primary submits it once; a record that cannot be
 #                            saved (agents dir 0o500) → 500 "not queued", nothing on the record, never delivered; dispatch
 #                            waits for the detector's first post-boot verdict (detector.verdictSeen);
 #                            `when:"idle"` (the composer bar's /model and /effort) is an `idleOnly` entry (persisted): queued while
@@ -606,13 +611,31 @@ npm test
 #                            "Needs input"; an API-error block is no dialog), force included (force = paste into a bare
 #                            shell, never answer a dialog), `hadron message` exits 1, the same message goes once the dialog
 #                            is answered; the screen is read again between the paste and the Enter — a dialog that came up
-#                            in between gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`; the annotation
-#                            review trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a
-#                            turn on screen (dispatchError, nothing typed), a retry types it once; autostart of a claude-kind
-#                            launcher waits for claude's empty ❯ box (1-s polls under the pane lock, never typing into the
-#                            folder-trust or any dialog, HADRON_CLAUDE_AUTOSTART_WAIT_MS, default 120 s) — the task goes
-#                            once the trust screen is answered; never ready → nothing typed, one [autostart] log line, warnOnce
-#                            autostart:<id> and runtime-only autostartError → doctor row " · autostart: …" (yellow))
+#                            in between gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`; claude's input
+#                            box is never a dialog (server/composer.js findComposer: a column-0 ❯ row under a ──── rule, its
+#                            two-space continuation rows, the closing rule, footer rows to the last drawn row with no dialog
+#                            hint — "shift+tab to cycle" is none; liveDialog = no box → parseDialog): claudeDialogHold,
+#                            detectState 5a/5b, session.dialog, /interrupt and the answer route skip it, so text the paste
+#                            just put in the box — wrapped, multi-line, starting "1. ", quoting a dialog — is no hold: with
+#                            `composer` as the fixture's first screen (box + bypass footer, wrapped echo, SUBMIT logged
+#                            base64) each such text via outbox auto, legacy /message and attributed `hadron message` is
+#                            submitted exactly once, and left in the box (enter:false) it reads idle with no card (unit 1b:
+#                            the same on spliced captures, every blocked-dialog-*-v2 fixture still a dialog, an earlier
+#                            "❯ 1. …" prompt or a reply quoting a dialog above an empty box no hold); the annotation review
+#                            trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a turn on
+#                            screen (dispatchError, nothing typed) and reads the screen again 250 ms after typing, before
+#                            its Enter (a dialog up by then → dispatchError, no Enter), a retry types it once; /interrupt
+#                            refuses 409 on a fresh read that is a dialog or that detectState reads blocked (a Needs-input
+#                            screen the parser cannot read) while the verdict still says working — no Escape; autostart of a claude-kind launcher — or a kind-less one whose pane runs claude
+#                            (pane command or its direct child, 10 s) — waits for claude's empty ❯ box (1-s polls under the
+#                            pane lock, never typing into the folder-trust or any dialog, HADRON_CLAUDE_AUTOSTART_WAIT_MS,
+#                            default 120 s) — the task goes once the trust screen is answered; never ready → nothing typed,
+#                            one [autostart] log line, warnOnce autostart:<id> and runtime-only autostartError → doctor row
+#                            " · autostart: …" (yellow); `autostartPending: true` is on the record until the task is typed
+#                            (then autostartedAt is stamped) or any message is delivered, boot never types it, doctor says so
+#                            once no launch holds the pane; an autostart stops when its agent object is no longer the live
+#                            one and DELETE releases launchLocks — spawn → force delete → spawn the same id types only the
+#                            new task, once)
 #   + test-cursor-state.js  (cursor backend — server/cursor-state.js over real cursor-agent 2026.11.x captures
 #                            and Grok Build 2.0.13 ones (fixtures/cursor/grok-*, cursor-agent's successor: one backend, two
 #                            dialects — cursorDialect = "grok" when the launcher's realpath basename is agent-host|grok,

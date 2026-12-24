@@ -8,6 +8,7 @@
  */
 
 import { parseDialog } from "./dialog.js";
+import { findComposer } from "./composer.js";
 import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
 import { detectCursorState, grokTitleHold, grokHoldApplies, CURSOR_CMD_RE, CURSOR_ARGS_RE, cursorCmdCandidate, cursorUnderPid, psTable } from "./cursor-state.js";
@@ -555,7 +556,10 @@ function dialogAtBottom(rawLines, dialog) {
 // no dialog: typing at claude's prompt is how it is left. Shared by every
 // path that types into a claude pane: the outbox, legacy /message, the review
 // trigger, autostart — before the paste and again before the Enter.
+// With claude's composer on screen no dialog is up (server/composer.js): the
+// text in the box and its footer are never read as one.
 export function claudeDialogHold(lines) {
+  if (findComposer(lines)) return null;
   if (parseDialog(lines)) return "Needs input";
   const snap = detectState(lines);
   return snap.state === "blocked" && snap.blockReason === "Needs input" ? "Needs input" : null;
@@ -580,8 +584,12 @@ export function detectState(rawLines, opts = {}) {
 
   // ── Step 1: Find prompt position ──
   // Scan bottom-up for the `❯` prompt line (not a selection prompt like `❯ 1.`)
-  let promptIdx = -1;
-  for (let i = rawLines.length - 1; i >= 0; i--) {
+  // claude's composer found by structure (server/composer.js) is the prompt:
+  // its ❯ row may read "❯ 1. …" (a draft), and no dialog check reads the rows
+  // inside it or its footer — claude draws the box only while no dialog is up.
+  const composer = findComposer(rawLines);
+  let promptIdx = composer ? composer.prompt : -1;
+  for (let i = rawLines.length - 1; i >= 0 && !composer; i--) {
     const trimmed = rawLines[i].trim();
     if (/^❯/.test(trimmed) && !/^❯\s+\d+\./.test(trimmed)) {
       promptIdx = i;
@@ -752,7 +760,7 @@ export function detectState(rawLines, opts = {}) {
 
   // 5a. Selection prompt (❯ 1. Option text) — check bottom of pane
   const bottom5 = rawLines.slice(Math.max(0, end - 5), end); // the last 5 DRAWN rows (see `tail`)
-  for (const line of bottom5) {
+  for (const line of composer ? [] : bottom5) {
     if (SELECTION_PROMPT_RE.test(line.trim())) {
       return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: parseDialog(rawLines) };
     }
@@ -765,7 +773,7 @@ export function detectState(rawLines, opts = {}) {
   // reply quoting them. An API error counts only below the operator's last
   // prompt: one above a later "❯ try again" was answered already.
   const liveFrom = (i) => tail.slice(Math.max(0, i + 1 - (end - tail.length)));
-  if (WAITING_INPUT_RE.test(hasPrompt ? liveFrom(promptIdx).join("\n") : tailText)) {
+  if (!composer && WAITING_INPUT_RE.test(hasPrompt ? liveFrom(promptIdx).join("\n") : tailText)) {
     return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: parseDialog(rawLines) };
   }
 
@@ -1007,6 +1015,8 @@ async function paneProgramLookup(paneTarget) {
   const table = await psTable();
   return table === null ? undefined : paneProgram(table, pid);
 }
+// The same answer for a caller outside the detector (autostart of a kind-less launcher).
+export const paneProgramOf = (paneTarget) => paneProgramLookup(paneTarget);
 // Polls in a row the pane must show another backend's program before the
 // agent follows it (one odd tick of the pane command is not a switch).
 export const BACKEND_FOLLOW_POLLS = 3;

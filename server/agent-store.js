@@ -216,6 +216,8 @@ export function saveAgent(agent) {
     data.handoff = { peer: h.peer, dir: h.dir, ...(typeof h.at === "string" ? { at: h.at } : {}), ...(typeof h.file === "string" ? { file: h.file } : {}), ...(typeof h.error === "string" ? { error: h.error.slice(0, 300) } : {}), ...(h.pending === true ? { pending: true } : {}) };
   }
   if (autostartedAt) data.autostartedAt = autostartedAt;
+  // An autostart task not typed yet (index.js autostartAgent) — absent once typed or once anything was sent.
+  if (agent.autostartPending === true) data.autostartPending = true;
   // v0.9 resume: the runtime checkpoint and the opt-in post-resume command
   // (both absent unless the resume machinery / the user set them).
   // Triage: attentionRev counts entries into done/blocked, ackRev how far the

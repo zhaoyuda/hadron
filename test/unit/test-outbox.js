@@ -148,6 +148,7 @@ function bootServer() {
   const env = {
     ...process.env, PORT: String(PORT), HOME, SHELL: "/bin/bash", PATH: `${FIX}:${process.env.PATH}`,
     HADRON_TMUX_SOCKET: SOCK, HADRON_BOOT_ID: "outbox-boot", HADRON_OUTBOX_HANDED_TTL_MS: String(TTL_MS),
+    HADRON_TEST_ENTER_FAIL: "ENTER-FAIL-MARK", HADRON_OUTBOX_HOLD_WARN_MS: "2000",
     INVOCATION_ID: "", XPC_SERVICE_NAME: "",
   };
   delete env.TMUX; delete env.TMUX_PANE;
@@ -413,6 +414,30 @@ async function main() {
   const v1 = await msg(id, { text: "x", requestId: rid(), when: "later" });
   ok(v1.status === 400 && /idle/.test(v1.json.error), `when:"later" → 400 naming the choices (${v1.status})`);
 
+  console.log("\n2e2. a hold that outlasts HADRON_OUTBOX_HOLD_WARN_MS is said: log line + doctor note");
+  tmuxS(["send-keys", "-t", paneOf(id), "DIALOG", "Enter"]);
+  await until(async () => (await listed(id))?.state === "blocked", 15000);
+  await setState(id, "idle"); // the verdict says prompt; only the under-lock read sees the dialog
+  const idlong = rid();
+  a = await msg(id, { text: "LONG-HOLD", requestId: idlong, when: "auto" });
+  ok(a.status === 202, `held (${a.status})`);
+  // The verdict is kept at "prompt" (a misreading detector): the dispatcher
+  // keeps trying, the under-lock read keeps holding.
+  const holdLogged = await until(async () => { await setState(id, "idle"); return new RegExp(`${id}: a queued message has been held for over 2 s — claude is showing a dialog`).test(serverLog); }, 12000, 500);
+  ok(holdLogged, "…a warning in the server log once the hold passed the threshold, with the reason");
+  // The note is up while the hold goes on (the misreading verdict kept at prompt).
+  let row = null;
+  await until(async () => {
+    await setState(id, "idle");
+    row = ((await api("GET", "/api/doctor")).json.agents || []).find((x) => x.id === id);
+    return /queued chat message has been held/.test(row?.finding?.message || "");
+  }, 10000, 700);
+  ok(row && /queued chat message has been held since .* — claude is showing a dialog/.test(row.finding?.message) && row.finding?.level !== "green", `…and a doctor note, at least yellow (this fixture's row is red already) (${row?.finding?.level}: ${String(row?.finding?.message).slice(-160)})`);
+  ok(!typed().includes("LONG-HOLD"), "…nothing typed into the dialog");
+  tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);
+  ok(await until(() => typed().includes("LONG-HOLD"), 8000), "…delivered once the dialog is gone");
+  await until(async () => (await listed(id))?.state === "idle", 8000);
+
   console.log("\n2f. /interrupt — Escape only into a running turn, judged under the lock");
   await until(async () => ["idle", "done"].includes((await listed(id))?.state), 8000);
   let it = await api("POST", `/api/sessions/${id}/interrupt`);
@@ -473,7 +498,7 @@ async function main() {
   d = await api("DELETE", `/api/sessions/${id}/outbox/${idh}`);
   ok(d.status === 200 && d.json.removed === "handed", "a handed entry can be dismissed");
 
-  console.log("\n5b. send now: a queued entry goes out at the operator's word, dialog or not");
+  console.log("\n5b. send now: a queued entry goes out at the operator's word mid-turn, never into a dialog");
   await setState(id, "blocked");
   const idsn = rid();
   await msg(id, { text: "马上发", requestId: idsn, when: "auto" });
@@ -484,7 +509,19 @@ async function main() {
   ok(await until(() => typed().includes("马上发"), 2000), "…and the fixture received it");
   sn = await api("POST", `/api/sessions/${id}/outbox/${idsn}/send`);
   ok(sn.status === 409 && /handed/.test(sn.json.error), "send of a handed entry → 409");
+  // A dialog on screen: Send now overrides only the wait for the turn.
+  tmuxS(["send-keys", "-t", paneOf(id), "DIALOG", "Enter"]);
+  await sleep(300);
+  await setState(id, "blocked");
+  const idsd = rid();
+  await msg(id, { text: "别在对话框里发", requestId: idsd, when: "auto" });
+  sn = await api("POST", `/api/sessions/${id}/outbox/${idsd}/send`);
+  ok(sn.status === 202 && sn.json.entry?.state === "queued" && /dialog/.test(sn.json.error || ""), `send now with a dialog on screen → 202 still queued, the reason said (${sn.status} "${sn.json.error}")`);
+  await sleep(500);
+  ok(!typed().includes("别在对话框里发"), "…nothing typed into the dialog");
+  tmuxS(["send-keys", "-t", paneOf(id), "IDLE", "Enter"]);
   await setState(id, "idle");
+  ok(await until(() => typed().includes("别在对话框里发"), 8000), "…delivered once the dialog is gone");
 
   console.log("\n6. validation");
   const bad = [
@@ -585,22 +622,31 @@ async function main() {
   const pane = tmuxSafe(["capture-pane", "-t", paneOf(id), "-p"]) || "";
   ok(!/pwned/.test(pane), "nothing pasted into the shell");
 
-  console.log("\n11. Enter lost after the paste → uncertain, never \"not delivered\" (a retry would paste it twice)");
+  console.log("\n11. the step after the paste fails → uncertain, never \"not delivered\" (a retry would paste it twice)");
   tmuxS(["send-keys", "-t", paneOf(id), `exec ${FIXTURE} ${LOG}`, "Enter"]);
   ok(await until(() => paneCmd(id) === "claude", 10000), `the fixture runs in the pane again (${paneCmd(id)})`);
   ok(await until(async () => (await listed(id))?.state === "idle", 15000), "…and reads idle");
+  // HADRON_TEST_ENTER_FAIL: a text carrying the marker finds the step after its
+  // paste failing — the Enter (when:now reads no screen) or the pre-Enter read.
   const idp = rid();
-  const pr = msg(id, { text: "ENTER-LOST", requestId: idp });
-  await sleep(120); // inside the 250-ms paste → Enter window
-  tmuxS(["rename-session", "-t", paneOf(id), `${paneOf(id)}-away`]);
-  await sleep(400);
-  tmuxS(["rename-session", "-t", `${paneOf(id)}-away`, paneOf(id)]);
-  const pres = await pr;
-  ok(pres.status === 409 && pres.json.entry?.state === "uncertain" && /Enter may not have landed/.test(pres.json.entry.error), `→ 409 uncertain "${pres.json.entry?.error}" (${pres.status} ${pres.json.entry?.state})`);
-  ok(!typed().includes("ENTER-LOST"), "…claude got no submitted line (the text sits in its input box)");
+  const pres = await msg(id, { text: "ENTER-FAIL-MARK now", requestId: idp });
+  ok(pres.status === 409 && pres.json.entry?.state === "uncertain" && /Enter may not have landed/.test(pres.json.entry.error), `Enter fails → 409 uncertain "${pres.json.entry?.error}" (${pres.status} ${pres.json.entry?.state})`);
+  ok(!typed().includes("ENTER-FAIL-MARK now"), "…claude got no submitted line (the text sits in its input box)");
   tmuxS(["send-keys", "-t", paneOf(id), "Enter"]); // the operator presses Enter in Primary
-  ok(await until(() => typed().includes("ENTER-LOST"), 3000), "…and the operator's Enter in Primary submits exactly that text once");
+  ok(await until(() => typed().filter((l) => l === "ENTER-FAIL-MARK now").length === 1, 3000), "…and the operator's Enter in Primary submits exactly that text once");
   await api("DELETE", `/api/sessions/${id}/outbox/${idp}`);
+  await until(async () => (await listed(id))?.state === "idle", 8000);
+  const idp2 = rid();
+  const pres2 = await msg(id, { text: "ENTER-FAIL-MARK auto", requestId: idp2, when: "auto" });
+  ok(pres2.status === 409 && pres2.json.entry?.state === "uncertain" && /could not be read before Enter/.test(pres2.json.entry.error), `the pre-Enter read fails → 409 uncertain "${pres2.json.entry?.error}"`);
+  ok(!typed().includes("ENTER-FAIL-MARK auto"), "…no Enter was sent");
+  tmuxS(["send-keys", "-t", paneOf(id), "Enter"]);
+  ok(await until(() => typed().filter((l) => l === "ENTER-FAIL-MARK auto").length === 1, 3000), "…the operator's Enter submits it once");
+  await api("DELETE", `/api/sessions/${id}/outbox/${idp2}`);
+  const lgf = await msg(id, { text: "ENTER-FAIL-MARK legacy" });
+  ok(lgf.status === 409 && lgf.json.pasted === true && lgf.json.uncertain === true && /could not be read before Enter/.test(lgf.json.error), `legacy /message, the pre-Enter read fails → 409 {pasted, uncertain} (${lgf.status})`);
+  tmuxS(["send-keys", "-t", paneOf(id), "Enter"]);
+  ok(await until(() => typed().filter((l) => l === "ENTER-FAIL-MARK legacy").length === 1, 3000), "…submitted once by the operator's Enter");
 
   console.log("\n12. a record that cannot be saved is not queued (a 500 is never followed by a delivery)");
   await setState(id, "blocked");
