@@ -3,10 +3,14 @@ if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a claude bash "$0
 TR="$1"; LOG="$2"
 printf '\e[?2004h' # bracketed paste on, like claude: tmux then wraps a paste-buffer in the markers
 printf '\n❯ \n'
-buf=""; inpaste=0
+buf=""; inpaste=0; SPIN=""
 M0=$'\e[200~'; M1=$'\e[201~' # quoted in the patterns: a bare [200~ would be a bracket expression
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$LOG"
+  # M33WORK: a running turn on screen (a ticking spinner) until the next line —
+  # what ■ needs to see before it sends its Escape.
+  if [ -n "$SPIN" ]; then kill "$SPIN" 2>/dev/null; wait "$SPIN" 2>/dev/null; SPIN=""; printf '\e[2J\e[H'; fi
+  if [ "$line" = M33WORK ]; then ( i=1; while :; do printf '\e[2J\e[H\n✻ Thinking… (%ss · 12 tokens)\n\n❯ \n' "$i"; i=$((i+1)); sleep 0.3; done ) & SPIN=$!; continue; fi
   case "$line" in *"$M0"*) inpaste=1; line="${line#*"$M0"}";; esac
   if [ "$inpaste" = 1 ]; then
     case "$line" in

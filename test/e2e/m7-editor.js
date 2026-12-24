@@ -21,6 +21,7 @@
  * Run: node test/e2e/m7-editor.js
  */
 import { chromium } from "playwright";
+import { execFileSync } from "child_process";
 import { writeFileSync, readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { bootWorkspace, reporter, screenshotDir, authHeaders } from "./harness.js";
@@ -228,10 +229,19 @@ try {
   await page.locator("#artifact-container .md-toggle").click();
   r.ok(await until(() => vimSessionExists()), "it opens in vim");
   const vimName = () => tmuxSessions().find((n) => n.startsWith(prefix) && n.includes("-vim-"));
-  const shown = () => { try { return execFileSync("tmux", ["capture-pane", "-p", "-t", vimName()], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return ""; } };
-  const sawName = await until(() => shown().includes("touch pwned).md"), 15000);
+  const shown = () => { try { return env.tmux(["capture-pane", "-p", "-t", vimName()]); } catch { return ""; } };
+  // vim's own argv (the pane's process or a child of it): the "name" 1L message
+  // on its last row goes with the first redraw, so the screen alone is no proof.
+  const vimArgv = () => {
+    try {
+      const pid = env.tmux(["display-message", "-p", "-t", vimName(), "#{pane_pid}"]).trim();
+      return execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf-8" }).split("\n")
+        .filter((l) => { const m = l.trim().match(/^(\d+)\s+(\d+)\s/); return m && (m[1] === pid || m[2] === pid); }).join("\n");
+    } catch { return ""; }
+  };
+  const sawName = await until(() => shown().includes("touch pwned).md") || vimArgv().includes("a$(touch pwned).md"), 15000);
   if (!sawName) console.log("  [m7 debug] vim pane:\n" + shown().split("\n").filter((l) => l.trim()).slice(-6).join("\n"));
-  r.ok(sawName, "vim was given the whole name (its status line shows it)");
+  r.ok(sawName, "vim was given the whole name (its argv or its status line shows it)");
   await wait(500);
   r.ok(!existsSync(join(env.ws, "pwned")) && !existsSync(join(process.cwd(), "pwned")), "the $(…) in the name ran nothing (no pwned file)");
   await page.locator("#artifact-container .md-toggle").click();

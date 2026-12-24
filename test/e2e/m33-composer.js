@@ -582,8 +582,14 @@ try {
   await page.keyboard.press("Escape").catch(() => {});
   await page.mouse.click(5, 5);
   r.ok(await until(async () => !(await menu.isVisible())), "a click outside closes the menu");
+  // ■ sends its Escape only into a turn a fresh read of the screen shows running.
+  tmux(["send-keys", "-t", tmuxName, "M33WORK", "Enter"]);
+  r.ok(await until(() => /✻ Thinking…/.test(tmux(["capture-pane", "-t", tmuxName, "-p"]))), "the fixture shows a running turn");
   const linesBefore = typed().length;
+  const stopped = page.waitForResponse((x) => x.url().includes("/interrupt"), { timeout: 10000 }).catch(() => null);
   await chat.locator(".chat-stop").click();
+  const stopRes = await stopped;
+  r.ok(stopRes?.status() === 200, `■ → POST /interrupt 200 (${stopRes?.status()})`);
   r.ok(await until(() => { tmux(["send-keys", "-t", tmuxName, "Enter"]); return typed().slice(linesBefore).some((l) => l.includes("\x1b")); }, 5000), "■ sends one Escape to the pane");
   await api("PATCH", "/api/sessions/alpha", { state: "idle" });
   r.ok(await until(async () => !(await chat.locator(".chat-stop").isVisible())), "idle: ■ goes");

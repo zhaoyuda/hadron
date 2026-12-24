@@ -20,9 +20,10 @@
  * Run: node test/e2e/m8-annotations.js
  */
 import { chromium } from "playwright";
-import { writeFileSync, readFileSync, readdirSync } from "fs";
+import { writeFileSync, readFileSync, readdirSync, mkdtempSync, chmodSync } from "fs";
 import { join } from "path";
-import { bootWorkspace, reporter, screenshotDir, authHeaders } from "./harness.js";
+import { tmpdir } from "os";
+import { bootWorkspace, reporter, screenshotDir, authHeaders, waitPaneProvisioned } from "./harness.js";
 
 const r = reporter("M8 Annotation review loop");
 const env = await bootWorkspace({ name: "m8" });
@@ -76,6 +77,16 @@ try {
       return env.tmux(["capture-pane", "-t", `hadron-${env.wsName}-${agentId}`, "-p"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
     } catch { return ""; }
   };
+
+  // The review trigger is typed only into claude at rest (never a bare shell —
+  // it would run as a command): a process named claude at its ❯ prompt.
+  const fixDir = mkdtempSync(join(tmpdir(), "hadron-m8-fix-"));
+  const fixture = join(fixDir, "claude");
+  writeFileSync(fixture, readFileSync(new URL("./fixtures/claude-m33.sh", import.meta.url), "utf-8"));
+  chmodSync(fixture, 0o755);
+  const paneName = `hadron-${env.wsName}-${agentId}`;
+  const paneCmd = () => { try { return env.tmux(["display-message", "-t", paneName, "-p", "#{pane_current_command}"]).trim(); } catch { return ""; } };
+  const startClaude = () => env.tmux(["send-keys", "-t", paneName, `exec ${fixture} ${join(fixDir, "transcript.jsonl")} ${join(fixDir, "input.log")}`, "Enter"]);
 
   // ── browser: open the preview ──
   browser = await chromium.launch();
@@ -152,6 +163,9 @@ try {
   await page.locator(".ann-drawer-close").click();
 
   // ── 2. Send: one literal trigger line into the pane; batch locks ──
+  r.ok(await waitPaneProvisioned(paneName), "the agent's pane is the provisioned shell");
+  startClaude();
+  r.ok(await until(() => paneCmd() === "claude" && capturePane().includes("❯"), 10000), "a process named claude is at its prompt in the pane");
   await page.locator(".ann-send").click();
   r.ok(await until(() => capturePane().includes("/hadron-review")), "Send dispatched literal /hadron-review into the agent's tmux pane");
   r.ok(await until(async () => (await list()).summary.sent === 2 && (await list()).summary.draft === 0), "both drafts became sent (one batch)");
