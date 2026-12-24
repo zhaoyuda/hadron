@@ -523,6 +523,20 @@ for (const file of files) {
     [[R, "❯ explain", ...Array.from({ length: 11 }, (_, k) => `  line ${k + 2}`), "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "#3 a 12-row draft + a menu"],
     [[R, "❯ 1. Yes", "  2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "#3 first row \"❯ 1. Yes / 2. No / Esc to cancel\" — the dialog's shape, read with its card"],
     [[R, "❯ look", "  ────────", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "#3 a rule inside the draft above \"❯ 1.\" + a hint — the dialog's shape, read with its card"],
+
+    // re-check a80072e: a list ON the composer row is the dialog unless the box
+    // closes under it with no hint row; a list under a composer row of its own,
+    // the box closed below, is the draft whatever blank / hint rows it holds
+    [[R, "❯ No, exit", "  Yes", "", " Enter to confirm · Esc to cancel"], "blocked", 2, "r1 unnumbered list on the composer row, blank + hint, nothing closing → the dialog"],
+    [[R, "❯ No, exit", "  Yes", " Enter to confirm · Esc to cancel"], "blocked", 2, "r1 …no blank row"],
+    [[R, "❯ No, exit", "  Yes", "", " Enter to confirm · Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "r1 …a hint row before the box's lower rule"],
+    [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "r2a a draft quoting a dialog: blank + hint inside the box"],
+    [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", "", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "r2b …a blank row before the lower rule"],
+    [["✻ Thinking… (12s · 300 tokens)", "", R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "working", null, "r2c …typed under a spinner"],
+    [[R, "❯ which", "  ❯ No, exit", "    Yes", "", "  Enter to confirm · Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "r2d a draft quoting an unnumbered dialog: blank + hint inside the box"],
+    [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel"], "blocked", 2, "r2 the same with nothing closing the box → the dialog"],
+    [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", R, "  Esc to cancel"], "blocked", 2, "r2 …a hint row under the closing rule → the dialog"],
+    [[R, "❯ 1. Yes", "  2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "blocked", 2, "r3 a numbered list on the composer row, closed, no hint → the dialog"],
   ];
   // every dialog fixture: a rule inserted directly above its first option, a rule
   // in place of the row above it, and a "❯ /x" composer + its lower rule above it

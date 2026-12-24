@@ -128,7 +128,10 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   const R = "─".repeat(40);
   ok(parseDialog(["● done", "", R, "❯ fix the parser", "  add tests", R, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]) === null, "a 2-line draft over the bypass mode line → no dialog");
   ok(parseDialog(["● done", "", R, "❯ fix the parser", "  add tests", "  and docs", R, "  ⏸ plan mode on (shift+tab to cycle)"]) === null, "a 3-line draft over the plan mode line → no dialog");
-  ok(parseDialog(["● done", "", "──── refactor-auth ────", "❯ fix the parser", "  add tests", R, "  Enter to confirm · Esc to cancel"]) === null, "a draft between two rules (labelled top) over a hint-like row → no dialog");
+  // a ❯ row + an aligned row under a rule, a hint row under the next rule: a list
+  // on the composer row with claude's hint row after it — read as the dialog
+  // (re-check a80072e #1: fail toward the dialog)
+  ok(parseDialog(["● done", "", "──── refactor-auth ────", "❯ fix the parser", "  add tests", R, "  Enter to confirm · Esc to cancel"])?.options.length === 2, "a ❯ row + an aligned row between two rules (labelled top) over claude's hint row → the dialog");
   const trust = parseDialog(fixture("blocked-dialog-trust-folder"));
   ok(trust && trust.numbered === false && trust.options.length >= 2, `the folder-trust list still reads (${trust?.options.length} options)`);
   // Re-check 2083f8a #2: a one-line draft over the mode line and the task HUD's
@@ -155,13 +158,21 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   ok(parseDialog(["✻ Thinking… (12s · 300 tokens)", "", R, "❯ explain this menu", ...menu, R, ...foot2]) === null, "…typed mid-turn under a spinner → no dialog");
   ok(parseDialog([R, "❯ explain this menu", "  it says:", ...menu, R, ...foot2]) === null, "a draft quoting the menu under its second row → no dialog");
   ok(parseDialog([R, "❯ explain this menu", "  ❯ Yes", "    No", "    Always", R, ...foot2]) === null, "a draft quoting an unnumbered menu → no dialog");
-  // the draft × hint-token-last-row matrix
+  // the draft × hint-token-last-row matrix: the draft's rows hang off the
+  // composer row, so they are a list ON it — the draft only when the box closes
+  // under it and the token is prose ("and bind ctrl+g"); a row that starts with
+  // the key ("shift+tab …", "Enter to select · …") is claude's hint row and an
+  // unclosed box reads as the dialog (re-check a80072e #1: fail toward the dialog)
   bad = [];
   const hintRows = ["  and bind ctrl+g to open it", "  shift+tab cycles modes", "  use ↑/↓ to pick", "  then Enter to confirm", "  or Esc to cancel", "  Enter to select · Tab to amend"];
+  const realHint = new Set([1, 5]);
+  let nDialog = 0;
   for (const [hi, h] of hintRows.entries()) for (const lead of [[], ["  second row"]]) for (const lower of [true, false]) for (const f of footers) {
-    if (parseDialog(["● done", "", R, "❯ two things:", ...lead, h, ...(lower ? [R] : []), ...f]) !== null) bad.push(`hint ${hi} lead ${lead.length} ${lower ? "with" : "without"} the lower rule footer ${footers.indexOf(f)}`);
+    const wantDialog = lead.length > 0 && (realHint.has(hi) || (!lower && f.length === 0));   // one ❯ row alone is no list
+    if (wantDialog) nDialog++;
+    if ((parseDialog(["● done", "", R, "❯ two things:", ...lead, h, ...(lower ? [R] : []), ...f]) !== null) !== wantDialog) bad.push(`hint ${hi} lead ${lead.length} ${lower ? "with" : "without"} the lower rule footer ${footers.indexOf(f)} (want ${wantDialog ? "dialog" : "draft"})`);
   }
-  ok(bad.length === 0, `draft × hint-token last row matrix (${hintRows.length * 2 * 2 * footers.length} screens): no dialog${bad.length ? ` — ${bad.slice(0, 6).join("; ")}` : ""}`);
+  ok(bad.length === 0, `draft × hint-token last row matrix (${hintRows.length * 2 * 2 * footers.length} screens, ${nDialog} with claude's hint row or no closure read as the dialog)${bad.length ? ` — ${bad.slice(0, 6).join("; ")}` : ""}`);
   // every real dialog fixture still parses with claude's chrome appended under it
   bad = [];
   for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options"]) {
@@ -187,7 +198,19 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   ok(nOpt([R, "! cat menu", "  ❯ 1. Yes", "    2. No", R, "  ! for bash mode"]) === null, "a menu under a \"!\" composer row → the draft");
   ok(nOpt([R, "❯ which one?", "  ❯ 1. Yes", "    2. No"]) === 2, "a menu under the composer's row with nothing closing the box → the dialog");
   ok(nOpt([R, "❯ which one?", "  ❯ 1. Yes", "    2. No", R, " Esc to cancel"]) === 2, "…closed by a rule with a hint row under it → the dialog");
-  ok(nOpt([R, "❯ which one?", "", "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === 2, "a blank row between the composer's row and the menu → the dialog");
+  ok(nOpt([R, "❯ which one?", "", "  ❯ 1. Yes", "    2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"]) === null, "a blank row between the composer's own row and the menu, the box closed → the draft");
+  // re-check a80072e
+  for (const pad of [0, 30]) {
+    const P = Array(pad).fill(""), sfx = pad ? " + 30 blank rows" : "";
+    ok(nOpt([R, "❯ No, exit", "  Yes", "", " Enter to confirm · Esc to cancel", ...P]) === 2, `r1 an unnumbered list on the composer row over a hint, nothing closing → the dialog${sfx}`);
+    ok(nOpt([R, "❯ No, exit", "  Yes", " Enter to confirm · Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === 2, `r1 …a hint row before the box's lower rule → the dialog${sfx}`);
+    ok(nOpt([R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === null, `r2a a draft quoting a dialog, blank + hint inside the box → the draft${sfx}`);
+    ok(nOpt([R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", "", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === null, `r2b …a blank row before the lower rule${sfx}`);
+    ok(nOpt(["✻ Thinking… (12s · 300 tokens)", "", R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === null, `r2c …under a spinner${sfx}`);
+    ok(nOpt([R, "❯ which", "  ❯ No, exit", "    Yes", "", "  Enter to confirm · Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === null, `r2d a draft quoting an unnumbered dialog → the draft${sfx}`);
+    ok(nOpt([R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", ...P]) === 2, `r2 nothing closing the box → the dialog${sfx}`);
+    ok(nOpt([R, "❯ 1. Yes", "  2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)", ...P]) === 2, `r3 a numbered list on the composer row, closed → the dialog${sfx}`);
+  }
   bad = [];
   const firstOpt = (L, d) => { for (let i = L.length - 1; i >= 0; i--) if (/^\s*(❯\s+)?1\.\s/.test(L[i])) return i; return L.findIndex((l) => l.replace(/^\s*❯?\s*/, "") === d.options[0].label); };
   for (const n of ["blocked-dialog-ask-rule", "blocked-dialog-bash-amend", "blocked-dialog-bash-v2", "blocked-dialog-model-disabled", "blocked-dialog-plan-v2", "blocked-dialog-question-v2", "blocked-dialog-trust-folder", "blocked-dialog-webfetch-v2", "blocked-dialog-write-v2", "blocked-selection-4options", "blocked-plan-approval"]) {

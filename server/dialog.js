@@ -49,46 +49,54 @@ const BOX_FOOTER_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|\s\
 const HUD_RE = /^\s*↑\/↓ to select · Enter to view/;
 const isRuleLike = (l) => isBoxRule(l) || SOLID_RULE_RE.test(l) || DASHED_RULE_RE.test(l);
 const DRAFT_ROWS = 40;
+// A row that is claude's hint row rather than draft prose mentioning a key: it
+// STARTS with the key ("Esc to cancel · Tab to amend", "Enter to confirm · …").
+const HINT_ROW_RE = /^\s*(?:Esc to cancel|Enter to (?:select|confirm)|Tab to amend|ctrl\+g|shift\+tab|↑\/↓)/;
+const isHintRow = (l) => HINT_ROW_RE.test(l ?? "") && !MODE_LINE_RE.test(l ?? "");
 // Is the option block (rows first..last, continuation rows included) typed into
-// claude's input box? Only when the box ENCLOSES it:
-//   - above: the composer's row — "❯ " or bash mode's "!" at column 0 — directly
-//     under a box rule, reached from the first option over draft rows that are
-//     neither blank nor a rule (a rule there is a dialog's top border, so a list
-//     under a box's lower rule — a picker under a "❯ /x" row — is a dialog), and
-//     that rule is no other box's lower rule;
-//   - below: a box rule or claude's footer, reached over rows that are not blank
-//     (claude puts a blank row between a dialog's options and its hint row);
-//   - under that closure: no dialog hint row.
-// The first option row may itself be the composer's ❯ row. An unnumbered run
-// headed by it is the draft (claude indents its select lists); a numbered one
-// is AskUserQuestion's shape ("❯ 1. Red" at column 0), so any hint row in it or
-// between it and the closure makes it the dialog. Anything less is a dialog:
-// a missed dialog gets a queued message pasted into it. state-detector reads
-// the same verdict through optionBlock, so the card and the state agree.
+// claude's input box? Only when the box ENCLOSES it; anything less is the
+// dialog — a missed dialog gets a queued message pasted into it, and a click on
+// a card over a draft types a digit, Down/Up + Enter or Escape into it.
+//   - The composer's row is "❯ " or bash mode's "!" at column 0 directly under a
+//     box rule that is no other box's lower rule (a picker under "❯ /x" and its
+//     box is a dialog).
+//   - A composer row of its OWN above the list (non-option text): the rows up to
+//     it hold no rule (a rule there is a dialog's top border), and the box closes
+//     under the list — a box rule or claude's footer — with no hint row under
+//     that closure. Blank and hint rows inside the enclosure are the draft's:
+//     claude does not draw its input box with typed text above a dialog inside
+//     the same pair of rules (an assumption from the fixtures, not from a
+//     capture).
+//   - A list ON the composer row: a numbered one is AskUserQuestion's shape
+//     ("❯ 1. Red" at column 0 under its rule) — always the dialog. An unnumbered
+//     one is the draft only when the box closes under it over non-blank rows
+//     none of which is a hint row (prose naming a key, "and bind ctrl+g", is
+//     draft text) and no hint row follows the closure.
+// state-detector reads the same verdict through optionBlock, so the card and
+// the state agree.
 function listInInputBox(lines, first, last, numbered) {
   let c = -1;
   for (let k = first; k >= Math.max(0, first - DRAFT_ROWS); k--) {
     const l = lines[k] ?? "";
-    if (k < first && (!l.trim() || isRuleLike(l))) return false;
-    if ((k === first ? /^❯\s/ : /^(?:❯\s|!)/).test(l) && isBoxRule(lines[k - 1])) { c = k; break; }
+    if (k < first && isRuleLike(l)) return false;
+    const composer = k === first ? /^❯\s/.test(l) : /^(?:❯\s|!)/.test(l) && !NUMBERED_RE.test(l);
+    if (composer && isBoxRule(lines[k - 1])) { c = k; break; }
   }
   if (c < 0) return false;
-  // the rule over the composer's row is not another box's lower rule (a picker
-  // under "❯ /x" and its box)
   for (let k = c - 2; k >= Math.max(0, c - 2 - DRAFT_ROWS); k--) {
     const l = lines[k] ?? "";
     if (!l.trim() || isRuleLike(l)) break;
     if (/^(?:❯\s|!)/.test(l) && !NUMBERED_RE.test(l) && isBoxRule(lines[k - 1])) return false;
   }
-  if (c === first && !numbered) return true;
-  const strict = c === first;
-  if (strict && lines.slice(first + 1, last + 1).some(isHint)) return false;
+  const onComposer = c === first;
+  if (onComposer && numbered) return false;
+  if (onComposer) for (let j = first; j <= last; j++) if (isHintRow(lines[j]) || (j > first && !(lines[j] ?? "").trim())) return false;
   let b = -1;
   for (let j = last + 1; j < Math.min(lines.length, last + 1 + DRAFT_ROWS); j++) {
     const l = lines[j] ?? "";
-    if (!l.trim()) return false;
     if (isBoxRule(l) || BOX_FOOTER_RE.test(l)) { b = j; break; }
-    if (strict && isHint(l)) return false;
+    if (onComposer && (!l.trim() || isHintRow(l))) return false;
+    if (isRuleLike(l)) return false;
   }
   if (b < 0) return false;
   for (let j = b + 1; j < Math.min(lines.length, b + 5); j++) if (isHint(lines[j]) && !HUD_RE.test(lines[j])) return false;
