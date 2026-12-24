@@ -1937,21 +1937,6 @@ function buildArtifactsSection(activeSession) {
   return html;
 }
 
-function buildGroupArtifacts(label, agents) {
-  let html = `<div class="af-group" onclick="this.classList.toggle('open')">`;
-  html += `<div class="af-group-hdr"><span class="af-arrow">&#9654;</span> ${label}</div>`;
-  html += `<div class="af-group-body">`;
-  agents.forEach((a) => {
-    (a.artifacts || []).forEach((art) => {
-      const icon = art.type === "url" ? "\u{1F310}" : "\u{1F4C4}";
-      const artLabel = art.label || (art.type === "url" ? art.value : art.value.split("/").pop());
-      html += `<div class="af"><span class="af-i">${icon}</span>${a.name.toUpperCase()} / ${esc(artLabel)}</div>`;
-    });
-  });
-  html += `</div></div>`;
-  return html;
-}
-
 // ═══ NOTES ═══
 function saveRpNotes() {
   const textarea = document.getElementById("rp-notes-textarea");

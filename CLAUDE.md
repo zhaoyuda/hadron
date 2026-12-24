@@ -1185,14 +1185,24 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            links (case, entity, whitespace, newline forms), <noscript>/<math> mutation shapes, hidden/styled text,
 #                            a <pre> with a hidden span, a bidi `!` line → window.__pwned never set, no dialog, every hostile link
 #                            clicked; no svg/math/script/style/form, on*, id/name/style/hidden/srcset or script URL in the chat or the
-#                            preview; a hidden-span <pre> draws all its text and ▷ Run names exactly it, a bidi line gets no Run;
+#                            preview (headings' md-<slug> ids aside); a hidden-span <pre> draws all its text and ▷ Run names exactly
+#                            it; ▷ Run only for a command visible whole (chatRunnable: printable ASCII, single spaces, CJK letters/
+#                            punctuation, ≤ 300 chars) — a tail past 200 spaces, bidi, NBSP, U+180E/U+034F, Hangul fillers, tag
+#                            chars, variation selectors, U+3000 get none, `!ls -la` and CJK arguments do, with a wrapping <pre>;
+#                            50k nested <div> (chat reply, .md file) is drawn as its escaped source (mdTooBig: > 10000 "<" or
+#                            > 2M chars, counted on the markdown source; first 100k chars + "N more characters not shown")
+#                            within 5 s with no page stall ≥ 2 s;
 #                            legit markdown still renders (table, task list, ```js with language-js + hljs spans, https/mailto/
-#                            relative links — a relative link still opens its tab —, a data:image/png image, details); the pinned CDN
+#                            relative links — a relative link still opens its tab —, a data:image/png image, details, align on
+#                            <p>/<img>, width="50%", heading ids md-<slug> with CJK and -1 repeats); [x](#legit-heading) scrolls
+#                            the preview to its heading with the URL unchanged; Ctrl+click / middle-click on /api/file?path=… opens
+#                            the file as a tab and no browser tab; the pinned CDN
 #                            scripts load with their SRI hashes; notebook: a markdown cell renders through mdRender with its <script>
 #                            inert, a text/html DataFrame shows as table.dataframe, image/svg+xml (onload + <script>) is an
 #                            <img src=data:image/svg+xml…>, application/javascript shows its text/plain; deck card: icon /
-#                            blockReason PATCHed as markup show as text, a state PATCHed as an attribute break-out builds none
-#                            (knownState), a pane printing "✢ Compacting conversation… (<img onerror>)" under node reads
+#                            blockReason PATCHed as markup show as text, a sessions list rewritten in flight (page.route) with
+#                            state/blockReason/substatus/icon as `x" onmouseover=…` builds no attribute over two deck refreshes
+#                            (knownState + esc), a pane printing "✢ Compacting conversation… (<img onerror>)" under node reads
 #                            "compacting" with no element on the card; the dashboard paints after a reload; vim on a file named
 #                            `x$(touch PWNED).md` opens it (shellQuote: one single-quoted word, a control char in the path → the
 #                            text editor) and no PWNED file appears)
