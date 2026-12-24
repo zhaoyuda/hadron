@@ -873,22 +873,41 @@ npm test
 #                            when decideResume says resume; an agent with nothing to resume gets no hold and no line), a red
 #                            `hadron doctor` row "resume held: its launcher … does not parse" — and retried on the 3-s tick: once
 #                            the file parses the held session resumes by itself, exactly one `--resume <id>` with the launcher's
-#                            own argv, restoreAttempt ready, hold gone; a pane used meanwhile (not a shell, or its screen changed
-#                            from the shot taken at the hold — paneShotHash: capture -J of the last 200 lines, blank rows dropped,
-#                            trailing whitespace trimmed, a row that is a strict prefix of the next one (readline's redraw
-#                            fragment) dropped, so a window resize 80→200→30 columns is no use of the pane) drops the hold with a
-#                            log line and never types into it; the release looks AGAIN under withPaneLock right before the paste
-#                            (resumeDeliver: still a shell, same screen) — text typed between the release and the paste
-#                            (HADRON_TEST_RESUME_RELEASE_DELAY_MS widens that window in the test) gets nothing appended, the hold
-#                            is dropped with a log line, performResume rolls the restoreAttempt back ({refused}); a resume holds
-#                            launchLocks on the claude path too and waits while a handoff is pending; a fixed file without that
+#                            own argv, restoreAttempt ready, hold gone. A held resume is released ONLY into a pane nobody touched:
+#                            the baseline is taken once, right after the pane is created (paneSnapshot: pane id `%N`, pane pid,
+#                            cwd, the shell's reaped-children counter — /proc/<pid>/stat cminflt, it moves whenever the shell ran
+#                            a program — and the screen's hash: capture -J of the last 200 lines, blank rows dropped, trailing
+#                            whitespace trimmed, a row that is a strict prefix of the next one (readline's redraw fragment)
+#                            dropped, so a window resize 80→200→30 columns is no use of the pane), read alike for a second; a
+#                            program in the foreground before that (PROMPT_COMMAND running `sleep`) drops the hold "the pane ran
+#                            a program before its screen could be recorded", no stable screen within 15 s drops it too, never
+#                            baselined later; a keystroke on the agent's own terminal WS drops it for good "the pane was used (a
+#                            key was typed in its terminal)" (a terminal-query reply does not — the ackByInput rule); typed some
+#                            other way (`tmux send-keys`, a direct attach) — `ls /` then `clear`, `cd /tmp; export FOO=1; clear`,
+#                            `bash` then `clear`, an echo — the 3-s poll, the check right before the paste and the check right
+#                            before the Enter (resumeDeliver under withPaneLock, every tmux call on the pane id, the buffer
+#                            loaded before the synchronous check so nothing awaits between check and paste) require the same
+#                            pane id and pid, the same cwd, the shell as the tty's foreground process group (`ps -o tpgid=` ==
+#                            pane pid: a nested shell, su, sudo -s fail it), the same reaped-children count and the same screen
+#                            (before the Enter: the last row ends with the resume line, the rest as recorded); text typed in the
+#                            paste→Enter gap keeps the Enter back ("the resume line was typed but Enter was not sent");
+#                            HADRON_TEST_RESUME_RELEASE_DELAY_MS / HADRON_TEST_RESUME_ENTER_DELAY_MS widen the two windows in the
+#                            test. Not detectable: a shell builtin (`export X=1`) cleared with Ctrl+L in the same shell and cwd
+#                            (no program run, nothing left on screen); on macOS (no /proc) also a program run and then
+#                            `clear`ed. Every drop or refusal sets runtime-only `resumeRefused {why, at}` (never on disk or the
+#                            wire list), warnOnce `resume-refused:<id>` (one server.log line) and a yellow `hadron doctor` row
+#                            "resume was held and not sent — <why>" while the pane is at a shell; the held row reads the config
+#                            at doctor time (red "does not parse" only while it does not); performResume rolls the
+#                            restoreAttempt back ({refused}); the guard covers the FIRST delivery only — the resumeCommand
+#                            ("/rc") after it is awaited, typed into the resumed claude, logged "sent" (a refusal or failure
+#                            "not sent — …"); a resume holds launchLocks on the claude path too and waits while a handoff is
+#                            pending (one log line when it does not start); a fixed file without that
 #                            launcher drops it too; every pane this boot creates starts a FRESH hold (no screen carried over) or
-#                            drops the old one, archive removes it from the record (archiveAgent) and the 3-s retry list — a held
-#                            agent archived then restored while still broken gets a new hold with no paneHash; a restart in the
-#                            same machine boot keeps the hold (the pane is still there) only when its screen was recorded — a
-#                            carried hold without one is dropped "could not confirm the pane is untouched", never baselined on
-#                            the current screen; a hold from an earlier boot is replaced by that boot's own decision; a healthy
-#                            boot with the custom launcher launches once; no session id in the log; a stale config.json.<pid>.tmp
+#                            drops the old one, archive removes it from the record (archiveAgent) and the 3-s retry list; a
+#                            restart in the same machine boot keeps the hold (the pane is still there) only when its baseline was
+#                            recorded — a carried hold without one is dropped "could not confirm the pane is untouched", never
+#                            baselined on the current screen; a hold from an earlier boot is replaced by that boot's own
+#                            decision; a healthy boot with the custom launcher launches once; no session id in the log; a stale config.json.<pid>.tmp
 #                            of a dead pid is removed at boot (a live pid's is kept), only beside the workspace's own
 #                            .hadron/config.json (never beside a symlink's target); a write onto a removed config recreates it
 #                            with `name` = the workspace basename; GET /api/workspace carries `configProblem: true` (a boolean, the
@@ -1240,7 +1259,12 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            next poll, gone only by its ×; after a remap an edit on disk still repaints the open file (the
 #                            mtime watch and render callback read the tab's key when they run); the add/remove routes' answers go
 #                            through the same remap (adoptArtifacts), a folder unpinned here or from outside drops its `dirart:`
-#                            toggle live and from the saved ui state; with a
+#                            toggle live and from the saved ui state; a CSV split pane saves with the file's revision like the
+#                            tab (a change on disk → the conflict dialog, nothing overwritten); a cross-tab message that arrives
+#                            before the poll and no longer names a dirty pane's tab orphans it like the poll path
+#                            (orphanDirtyPanesNotIn); an archived/deleted agent's orphaned panes are released on the next poll
+#                            (releaseOrphanPanes) — a text editor's unsaved text stays in its M16 draft, a CSV's edit-mode text
+#                            goes with its pane; with a
 #                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
 #                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,
 #                            gone once the file parses), and a group the user creates is refused with one alert naming the file)

@@ -38,6 +38,13 @@
  *     creates is refused with an alert; the banner goes once the file parses.
  *  8. A folder artifact unpinned from outside drops its expand toggle
  *     (`dirart:<value>`) live and from the saved ui state.
+ *  9. Split panes: a CSV pane's Save is conditional like the tab's (a change
+ *     on disk brings the conflict dialog, the file is not overwritten); a
+ *     cross-tab message that arrives before the poll and no longer names a
+ *     dirty pane's tab orphans it like the poll path does; once the agent is
+ *     archived its orphaned panes are released on the next poll — a text
+ *     editor's unsaved text stays in its draft (M16), a CSV's edit-mode text
+ *     goes with its pane.
  *  Also in 3: after the remap, an edit on disk still repaints the open file
  *  (the mtime watch reads the tab's key when it runs).
  *
@@ -398,6 +405,61 @@ try {
   r.ok(del.status === 200, "the folder unpinned from outside the page");
   r.ok(await until(async () => !(await dirOpen()), 8000), "its dirart: toggle is dropped on the next poll");
   r.ok(await until(() => page.evaluate(() => !JSON.stringify(JSON.parse(localStorage.getItem("hadron-ui-state") || "{}").artFolders?.alpha || []).includes("dirart:")), 4000), "and from the saved ui state (artFolders)");
+
+  // ── 9. split panes: a CSV pane saves conditionally; a cross-tab message
+  // before the poll orphans a dirty pane; an archived agent's orphans go ──
+  writeFileSync(join(env.ws, "out", "g.csv"), "k,v\n1,2\n");
+  writeFileSync(join(env.ws, "out", "h.txt"), "plain h\n");
+  for (const v of ["out/g.csv", "out/h.txt"]) {
+    await fetch(`${env.baseUrl}/api/sessions/alpha/artifacts`, { method: "POST", headers: authHeaders(env.token), body: JSON.stringify({ type: "file", value: v }) });
+  }
+  // [b, c, g, h] after section 8 dropped the folder
+  await until(() => page.evaluate(() => (sessions.find((s) => s.id === "alpha")?.artifacts || []).some((a) => /h\.txt$/.test(a.value))), 6000);
+  const idxOf = (re) => page.evaluate((src) => sessions.find((s) => s.id === "alpha").artifacts.findIndex((a) => new RegExp(src).test(a.value)), re);
+  const gi = await idxOf("g\\.csv$"), hi = await idxOf("h\\.txt$");
+  await page.evaluate(([g, h]) => { switchTab(`artifact:${g}`); switchTab(`artifact:${h}`); if (layoutMode === "tabs") cycleLayout(); }, [gi, hi]);
+  const gEdit = page.locator('.split-pane-wrap .csv-toggle-btn[data-mode="edit"]');
+  r.ok(await until(async () => (await gEdit.count()) === 1, 6000), "9: g.csv opens as a split pane");
+  await gEdit.click();
+  await page.locator(".split-pane-wrap .csv-edit-area").fill("k,v\n1,2\nMINE,1\n");
+  writeFileSync(join(env.ws, "out", "g.csv"), "k,v\nDISK,9\n");   // the file changes on disk under the pane
+  await page.locator(".split-pane-wrap .csv-edit-save").click();
+  r.ok(await until(() => page.locator(".editor-conflict-overlay").isVisible(), 5000), "9: the CSV pane's Save is conditional — a change on disk brings the conflict dialog");
+  r.ok(readFileSync(join(env.ws, "out", "g.csv"), "utf-8") === "k,v\nDISK,9\n", "9: and the file on disk is not overwritten");
+  await page.evaluate(() => document.querySelector(".editor-conflict-overlay")?.remove());
+
+  // A cross-tab message that no longer lists g.csv's tab, delivered while the
+  // page's polls are held: the dirty pane is orphaned (same node, edits kept).
+  const txt = page.locator(".split-pane-wrap .text-edit-area");
+  r.ok(await until(async () => (await txt.count()) === 1, 6000), "9: h.txt opens in the text editor");
+  await txt.fill("plain h\nUNSAVED-H\n");
+  await page.evaluate(() => { for (const a of document.querySelectorAll(".split-pane-wrap .csv-edit-area")) a.closest(".split-pane-wrap").__g = true; });
+  await page.route("**/api/sessions", () => {});   // no poll answers meanwhile
+  await wait(3500);
+  const crossTab = await page.evaluate(([g, h]) => {
+    const arts = sessions.find((s) => s.id === "alpha").artifacts;
+    const keep = arts.map((a, i) => i).filter((i) => i !== g);
+    const artValues = Object.fromEntries(keep.map((i) => [i, arts[i].value]));
+    uiSync.onmessage({ data: { sessionId: "alpha", activeTab: `artifact:${h}`, layoutMode, openTabs: [`artifact:${h}`], artValues } });
+    const w = [...orphanSplitPanes].find((x) => x.__g);
+    return { orphaned: !!w, connected: !!w?.isConnected, csv: w?.querySelector(".csv-edit-area")?.value || null };
+  }, [gi, hi]);
+  r.ok(crossTab.orphaned && crossTab.connected && /MINE,1/.test(crossTab.csv || ""), `9: a cross-tab message before the poll orphans the dirty CSV pane, edits kept (${JSON.stringify(crossTab)})`);
+  await page.unroute("**/api/sessions");
+
+  // The agent is archived: its orphaned panes are released on the next poll;
+  // the text editor's unsaved text is still in its draft (M16 recovery), the
+  // CSV's edit-mode text goes with its pane.
+  const hPath = await page.evaluate((h) => sessions.find((s) => s.id === "alpha").artifacts[h].value, hi);
+  await page.evaluate(() => {   // h.txt's pane orphaned too (its tab named nowhere)
+    for (const w of document.querySelectorAll(".split-pane-wrap")) if (w.querySelector(".text-edit-area")) { w.dataset.tabId = ""; orphanSplitPanes.add(w); }
+  });
+  r.ok(await page.evaluate(() => orphanSplitPanes.size) === 2, "9: two orphaned panes before the archive");
+  const arch = await fetch(`${env.baseUrl}/api/sessions/alpha`, { method: "DELETE", headers: authHeaders(env.token) });
+  r.ok(arch.ok, `9: alpha archived (${arch.status})`);
+  r.ok(await until(() => page.evaluate(() => orphanSplitPanes.size === 0 && !document.querySelector('.split-pane-wrap[data-sid="alpha"]')), 8000), "9: its orphaned panes are released on the next poll (none kept, none in the page)");
+  const draft = await page.evaluate((p) => localStorage.getItem(`hadron-draft:${p}`), hPath);
+  r.ok(/UNSAVED-H/.test(draft || ""), "9: the text editor's unsaved text survives as its draft (reopening the file restores it)");
 } catch (e) {
   r.fail(`unexpected error: ${e.stack || e.message}`);
 } finally {

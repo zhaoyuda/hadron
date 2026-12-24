@@ -444,8 +444,11 @@ const READY_POLLS = readyPollsFrom(process.env.HADRON_RESUME_READY_POLLS);
 // "--session-id", which opens the cwd's session with that id).
 // settleMs: the wait for a pane this boot just created (its shell starting); 0
 // for a pane long at its shell (a released resume hold). deliver may answer
-// { refused: why } — nothing was typed (the server's pane check under the pane
-// lock): the attempt is rolled back and { resume: false, refused } returned.
+// { refused: why } — the resume line was not run (the server's pane checks
+// under the pane lock: nothing typed, or the line typed and its Enter kept
+// back): the attempt is rolled back and { resume: false, refused } returned.
+// A released hold guards only that first delivery; the resumeCommand after it
+// is awaited, and a refusal or failure is logged as "not sent".
 export async function performResume(session, tmuxName, { deliver, save, generation = BOOT_GENERATION, log = console.log, launchArgv = ["claude"], readyPolls = READY_POLLS, fileExists = sessionFileExists, cursor = null, settleMs = 1500 }) {
   const rt = session.runtime;
   const runtimeName = cursor ? cursor.runtime || "cursor" : "claude";
@@ -503,8 +506,11 @@ export async function performResume(session, tmuxName, { deliver, save, generati
   const cmd = !cursor && typeof session.resumeCommand === "string" ? session.resumeCommand.replace(/[\x00-\x1f\x7f]/g, "").trim() : "";
   if (cmd) {
     await sleep(6000); // let the resumed conversation finish loading
-    deliver(tmuxName, cmd, true);
-    log(`[resume] ${session.id}: sent resumeCommand ${JSON.stringify(cmd)}`);
+    // Awaited, and a refusal or a failure is logged as one (never as "sent").
+    let r;
+    try { r = await deliver(tmuxName, cmd, true); } catch (e) { r = { refused: e.message }; }
+    if (r && r.refused) log(`[resume] ${session.id}: resumeCommand ${JSON.stringify(cmd)} not sent — ${r.refused}`);
+    else log(`[resume] ${session.id}: sent resumeCommand ${JSON.stringify(cmd)}`);
   }
   return { resume: true, ready: true };
 }

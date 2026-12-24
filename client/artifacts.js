@@ -466,13 +466,13 @@ function renderPaneContent(pane, tabId, session) {
       } else {
         pane.innerHTML = `<div class="artifact-file-loading">Loading...</div>`;
         fetch(`/api/file?path=${encodeURIComponent(art.value)}`)
-          .then((r) => r.ok ? r.text() : Promise.reject("not found"))
-          .then((text) => {
+          .then((r) => r.ok ? r.text().then((text) => ({ text, rev: r.headers.get("X-File-Revision") })) : Promise.reject("not found"))
+          .then(({ text, rev }) => {
             if (isMarimoNotebook(text, art.label || art.value)) {
               if (noteMarimoNotebook(art.value)) renderWorkHeader();
               renderMarimoNotebook(pane, text, art.value);
             } else if (isCSVFile(art.value)) {
-              renderCSVTable(pane, text, art.value);
+              renderCSVTable(pane, text, art.value, rev); // conditional Save, like the tab's (a change on disk → the conflict dialog)
             } else if (isJupyterNotebook(art.value)) {
               renderJupyterNotebook(pane, text, art.value);
             } else if (isMarkdownFile(art.value)) {
@@ -1184,6 +1184,39 @@ function remapSplitPanes(mapTab) {
     if (handle && handle.classList.contains("split-handle")) handle.remove();
     wrap.remove();
   }
+}
+
+// Another dashboard tab's picture (ui-sync.js) arrived before this page's poll
+// and no longer lists a pane's artifact tab: a pane holding unsaved edits is
+// orphaned the same way remapSplitPanes does it (the rebuild that follows would
+// drop a CSV's edit-mode text); the rest are left to the rebuild.
+function orphanDirtyPanesNotIn(sid, tabs) {
+  for (const wrap of document.querySelectorAll(".split-pane-wrap[data-tab-id]")) {
+    const t = wrap.dataset.tabId;
+    if (wrap.dataset.sid !== sid || !t.startsWith("artifact:") || tabs.has(t)) continue;
+    if (wrap.querySelector('.text-edit-area[data-dirty="1"], .csv-edit-area')) { wrap.dataset.tabId = ""; orphanSplitPanes.add(wrap); }
+  }
+}
+
+// An orphaned pane whose agent left the list (archived, deleted) can never be
+// shown again: it is released. A text editor's unsaved text is in its draft
+// (markdown.js editorDrafts → localStorage, flushed here first): opening the
+// file again restores it (M16). A CSV's edit-mode text has no draft and goes
+// with the pane. live: the agent ids of the poll that just answered.
+function releaseOrphanPanes(live) {
+  let released = 0;
+  for (const wrap of [...orphanSplitPanes]) {
+    if (live.has(wrap.dataset.sid)) continue;
+    if (wrap.querySelector(".text-edit-area") && typeof editorDrafts !== "undefined") {
+      for (const [path, d] of editorDrafts) if (d.content !== d.baseline) persistDraftNow(path);
+    }
+    const handle = wrap.previousElementSibling;
+    if (handle && handle.classList.contains("split-handle")) handle.remove();
+    wrap.remove();
+    orphanSplitPanes.delete(wrap);
+    released++;
+  }
+  return released;
 }
 
 // Atomic server-side: DELETE { index, value } under the same per-agent lock as

@@ -174,6 +174,7 @@ if (uiSync) {
       // Re-render only if this tab is currently viewing that same agent — no
       // forced session switch (the whole point of the decouple).
       if (sid === activeSessionId) {
+        if (openTabsChanged && typeof orphanDirtyPanesNotIn === "function") orphanDirtyPanesNotIn(sid, openTabsPerSession[sid]);
         let changed = openTabsChanged;
         if (msg.activeTab && msg.activeTab !== activeTab) { activeTab = msg.activeTab; changed = true; }
         if (msg.layoutMode && msg.layoutMode !== layoutMode) { layoutMode = msg.layoutMode; changed = true; }
@@ -209,6 +210,7 @@ function artTabTranslator(sid, values) {
     const j = arts.findIndex((a) => a && a.value === val);
     if (j >= 0) return `artifact:${j}`;
     const p = (pendingArtTabs[sid] ||= { values: new Set(), active: null, fallback: null, seq: sessionsPollSeq });
+    p.seq = sessionsPollSeq; // every value added waits for a poll that started after it arrived
     p.values.add(val);
     if (isActive) p.active = val;
     return null;

@@ -70,8 +70,9 @@ async function init() {
   initTerminal();
   await fetchWorkspace();
   await fetchSessions();
+  const firstPollSeq = sessionsPollSeq; // the picture below is this poll's: a tab named after it started waits for the next one
   restoreUIState();
-  followArtifactChanges([], sessions, { quiet: true }); // tabs saved by index → the indexes the server has now (init renders below)
+  followArtifactChanges([], sessions, { quiet: true, pollSeq: firstPollSeq }); // tabs saved by index → the indexes the server has now (init renders below)
   // The agent actually shown first (a fresh browser has none saved, a saved one
   // may be archived since), THEN its tab and landing — before, a fresh browser
   // opened the landing for agent null and its first split lost the chat.
@@ -196,6 +197,7 @@ async function fetchSessions() {
     const prev = sessions;
     sessions = await res.json();
     followArtifactChanges(prev, sessions, { pollSeq });
+    releaseOrphanPanes(new Set(sessions.map((s) => s.id))); // an archived/deleted agent's orphaned panes
     sessionsStale = false;
     sessionsOkAt = Date.now();
     sessionsFailures = 0;
