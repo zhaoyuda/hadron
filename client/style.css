@@ -3138,7 +3138,7 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .chat-menu-note { padding: 6px 10px 2px; color: var(--text3); font-size: 11px; border-top: 1px solid var(--border); margin-top: 4px; }
 .chat-draft-off { color: var(--yellow); }
 /* the dialog card (G4): claude's permission / plan / question dialog, parsed from the pane */
-.chat-dialog { flex-shrink: 1; min-height: 120px; display: flex; flex-direction: column; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 45%; overflow: hidden; }
+.chat-dialog { flex-shrink: 1; min-height: 120px; display: flex; flex-direction: column; margin: 0 auto; width: 100%; max-width: 860px; box-sizing: border-box; padding: 0 20px; max-height: 55%; overflow: hidden; }
 .cd-hdr, .cd-foot, .cd-textrow { flex-shrink: 0; }
 .cd-body { flex-shrink: 4; }           /* a short window scrolls the body first, the options last — the buttons are the point */
 .chat-dialog[hidden] { display: none; }
@@ -3155,14 +3155,14 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .cd-code { margin: 4px 0 8px; padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-family: 'JetBrains Mono', Menlo, monospace; font-size: 12px; line-height: 1.5; color: var(--text); white-space: pre-wrap; word-break: break-word; }
 .cd-trunc { font-size: 11px; color: var(--text3); margin: 0 0 6px; }
 .cd-q { font-weight: 600; color: var(--text); margin: 4px 0 2px; }
-.cd-opts { display: flex; flex-wrap: wrap; gap: 6px; min-height: 0; overflow-y: auto; padding: 6px 12px; border-left: 1px solid var(--cd-accent); border-right: 1px solid var(--cd-accent); background: var(--bg2); }
-.cd-sep { flex-basis: 100%; height: 0; border-top: 1px dashed var(--border); margin: 2px 0; }
-.cd-opt { display: inline-flex; align-items: baseline; gap: 8px; max-width: 100%; padding: 6px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg3); color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.cd-opts { display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow-y: auto; padding: 6px 12px; border-left: 1px solid var(--cd-accent); border-right: 1px solid var(--cd-accent); background: var(--bg2); }
+.cd-sep { height: 0; border-top: 1px dashed var(--border); margin: 2px 0; }
+.cd-opt { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 5px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg3); color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .cd-opt:hover:not(:disabled) { border-color: var(--cd-accent); }
 .cd-opt.cd-sel { border-color: var(--cd-accent); box-shadow: inset 0 0 0 1px var(--cd-accent); }
 .cd-opt:disabled, .cd-amend:disabled, .cd-cancel:disabled, .cd-go:disabled { opacity: 0.55; cursor: default; }
-.cd-n { color: var(--text3); font-size: 11px; font-family: 'JetBrains Mono', Menlo, monospace; }
-.cd-lab { min-width: 0; word-break: break-word; }
+.cd-n { flex: none; min-width: 1.2em; text-align: right; color: var(--text3); font-size: 11px; font-family: 'JetBrains Mono', Menlo, monospace; }
+.cd-lab { flex: 1; min-width: 0; word-break: break-word; }
 .cd-detail { display: block; font-size: 11px; color: var(--text3); margin-top: 1px; }
 .cd-textrow { display: flex; gap: 6px; padding: 0 12px 6px; border-left: 1px solid var(--cd-accent); border-right: 1px solid var(--cd-accent); background: var(--bg2); }
 .cd-input { flex: 1; min-width: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; font-size: 13px; outline: none; }
@@ -3175,7 +3175,18 @@ mark.ann-mark.ann-mark-flash { background: rgba(210, 153, 34, .8); outline: 1px 
 .cd-status { flex: 1; min-width: 0; color: var(--text3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cd-answered .cd-status { color: var(--green, #3fb950); }
 .cd-busy .cd-status { color: var(--text2); }
-@media (max-width: 700px) { .chat-dialog { padding-left: 10px; padding-right: 10px; } .cd-opt { flex-basis: 100%; } }
+.cd-receipt { flex: none; padding: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg2); font-size: 12px; }
+@media (max-width: 700px) { .chat-dialog { padding-left: 10px; padding-right: 10px; } }
+/* the live line's one way out of a block (chat.js chatBlockAction) */
+.chat-block-act { padding: 1px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg3); color: var(--blue); font: inherit; font-size: 12px; cursor: pointer; text-decoration: none; }
+.chat-block-act:hover:not(:disabled) { border-color: var(--blue); }
+.chat-block-act:disabled { opacity: 0.55; cursor: default; color: var(--text3); }
+/* Quote: floats by a selection in the conversation (chatQuoteButton) */
+.chat-quote { position: absolute; z-index: 20; padding: 3px 9px; border-radius: 6px; border: 1px solid var(--blue); background: var(--bg3); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+.chat-quote:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+/* large paste attached as a file (chatComposer) */
+.chat-paste-note { grid-column: 1 / -1; font-size: 12px; color: var(--text2); padding: 2px 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-paste-undo { padding: 0; border: none; background: none; color: var(--blue); font: inherit; cursor: pointer; text-decoration: underline; }
 @media (max-width: 700px) { .chat-list, .chat-composer, .chat-outbox, .chat-notice { padding-left: 10px; padding-right: 10px; } }
 
 .img-err-toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 9999; max-width: min(560px, calc(100vw - 32px)); padding: 8px 14px; border-radius: 6px; background: #3d1d1d; color: #ffb4b4; border: 1px solid #6e2b2b; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.4); }
