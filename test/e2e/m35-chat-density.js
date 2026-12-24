@@ -225,13 +225,20 @@ try {
   r.ok(await until(async () => card.locator(".ci-files-changes").isVisible()), "…\"⎇ Changes\" shown: the folder is a git repo");
   await card.evaluate((el) => { el.dataset.mark = "kept"; });
   await card.locator(".ci-files-more").click();
-  r.ok(await until(async () => (await chat.locator(".ci-turn .ci-files-row").count()) === 11 && !(await chat.locator(".ci-turn .ci-files-more").count())), "\"and 3 more\" shows the rest");
+  r.ok(await until(async () => (await chat.locator(".ci-turn .ci-files-row").count()) === 11 && (await chat.locator(".ci-turn .ci-files-more").textContent()) === "Show less"), "\"and 3 more\" shows the rest, then \"Show less\"");
+  r.ok((await chat.locator(".ci-turn .ci-turn-txt").count()) === 0, "…the card re-renders alone (no duration line added under a 30-s turn)");
   await chat.locator(".ci-turn .ci-files").evaluate((el) => { el.dataset.mark = "kept"; });
   appendFileSync(transcript, user("下一步") + asst("f5", { type: "text", text: "好。" }));
   r.ok(await until(async () => (await chat.locator(".ci-md", { hasText: "好。" }).count()) === 1), "…a later exchange lands");
   await wait(2500);
   r.ok((await chat.locator('.ci-turn .ci-files[data-mark="kept"]').count()) === 1 && (await chat.locator(".ci-turn .ci-files-row").count()) === 11, "…the card is the same node after later polls, still expanded");
-  r.ok(await chat.locator(".chat-jump").isHidden() || !/new/.test(await chat.locator(".chat-jump").textContent()), "…the pill is not raised by the card");
+  // Expanding is a hand action: the reader is left where they clicked (no snap
+  // to the tail), so the later exchange may count on the pill — its 2 items,
+  // never the card.
+  const pill = await chat.locator(".chat-jump").isHidden() ? "" : await chat.locator(".chat-jump").textContent();
+  r.ok(!/new/.test(pill) || pill === "↓ 2 new", `…the pill is not raised by the card (${pill || "hidden"})`);
+  await chat.locator(".ci-turn .ci-files-more").click();
+  r.ok(await until(async () => (await chat.locator(".ci-turn .ci-files-row").count()) === 8 && (await chat.locator(".ci-turn .ci-files-more").textContent()) === "and 3 more"), "\"Show less\" folds it back to 8 rows");
   await chat.locator(".ci-turn .ci-files-path", { hasText: "src/app.js" }).click();
   r.ok(await until(async () => (await page.locator(`.wh-tab.active[data-tab="file:${app}"]`).count()) === 1), "a row click opens the file in a file: tab");
   await page.locator(".wh-tab", { hasText: "Chat" }).first().click();

@@ -42,6 +42,7 @@
  */
 import { openSync, readSync, closeSync, statSync } from "fs";
 import { createHash } from "crypto";
+import { posix } from "path";
 import "../client/tool-lines.js"; // one line counter for the chat and the per-turn file list
 const toolLines = globalThis.hadronToolLines;
 
@@ -192,9 +193,10 @@ function noteSetting(conv, raw) {
   if (em && EFFORT_RE.test(em[1].toLowerCase())) conv.effort = em[1].toLowerCase();
 }
 
-export function createConversation({ maxItems = MAX_ITEMS, dialect = "claude" } = {}) {
+export function createConversation({ maxItems = MAX_ITEMS, dialect = "claude", cwd = null } = {}) {
   return {
-    items: [], ord: 0, rev: 0, maxItems, dialect,
+    // cwd: the agent's folder, the base a relative path in a turn's file list is resolved against.
+    items: [], ord: 0, rev: 0, maxItems, dialect, cwd: typeof cwd === "string" && cwd.startsWith("/") ? cwd : null,
     byMsgId: new Map(), toolUse: new Map(), seen: new Map(), noticeSeen: [], queuedPrompt: [],
     title: null, mode: null, permissionMode: null, model: null, effort: null, lastAt: null,
     // Pi: the settings this read has seen a record for ("off" / an empty name set them to null).
@@ -380,65 +382,107 @@ function ingestAssistant(conv, rec) {
 // ── Files a turn changed ───────────────────────────────────────────────────
 // A turn runs from the previous turn end to its own `turn` item. A turn that
 // was cut short (claude's "[Request interrupted by user…" line, an assistant
-// message stopped "aborted" — Pi, codex — or "error" — Pi) writes no turn item
-// and ends there too, so its writes never land on the next turn's card. A
-// queued prompt mid-turn does not cut it. codex records a failed turn's error
-// before its turn item: that error is inside the turn.
+// message stopped "aborted" — Pi, codex) writes no turn item and ends there
+// too, so its writes never land on the next turn's card. An error reply
+// (stopReason "error" — Pi —, an API error record — claude, Pi) ends the turn
+// only when the next prompt comes before any further reply: Pi continues the
+// same run after a retryable error, claude retries inside a turn, and codex
+// records a failed turn's error before its turn item — all inside the turn.
+// A queued prompt mid-turn does not cut it.
 // Counted: file-writing tool calls with a result that is not an error —
 // Edit / MultiEdit / NotebookEdit / Write (claude), Edit / Write / Delete
-// (codex's FileChange), edit / write (Pi). Subagent (sidechain) writes are not
-// in the conversation, so not listed; `subagents` counts the Agent / Task calls
-// of the turn so the card can say so. When the walk reaches the first item held
-// and history before it is unread (tail-first), cut (headCut) or evicted, the
-// list is `partial`; backfillConversation recomputes those.
+// (codex's FileChange), edit / write (Pi). Paths are resolved against the
+// agent's folder (conv.cwd) before they are merged, so "src/a.ts", "./src/a.ts"
+// and the absolute form are one row. Subagent (sidechain) writes are not in the
+// conversation, so not listed; `subagents` counts the subagent calls of the turn
+// that have a result (claude's Agent / Task; codex: distinct sub-agent threads)
+// so the card can say so. When the walk reaches the first item held and history
+// before it is unread (tail-first), cut (headCut) or evicted, the list is
+// `partial`; backfillConversation recomputes the first held turn.
 const FILE_TOOLS = new Set(["Edit", "MultiEdit", "NotebookEdit", "Write", "Delete"]);
 const PI_FILE_TOOLS = new Set(["edit", "write"]);
-function turnBoundary(it) {
+const isPrompt = (it) => it.kind === "user" && !(typeof it.text === "string" && it.text.startsWith("[Request interrupted by user"));
+// Whether items[k] ends a turn; an error reply looks ahead (up to `limit`).
+function turnBoundary(conv, k, limit = conv.items.length) {
+  const it = conv.items[k];
   if (it.kind === "turn") return true;
-  if (it.kind === "assistant" && (it.stopReason === "aborted" || it.stopReason === "error")) return true;
-  return it.kind === "user" && typeof it.text === "string" && it.text.startsWith("[Request interrupted by user");
+  if (it.kind === "user") return !isPrompt(it);
+  if (it.kind !== "assistant") return false;
+  if (it.stopReason === "aborted") return true;
+  if (it.stopReason !== "error" && it.error !== true) return false;
+  for (let j = k + 1; j < limit; j++) {
+    const n = conv.items[j];
+    if (n.kind === "assistant" || n.kind === "turn") return false;
+    if (n.kind === "user") return true;
+  }
+  return false;
 }
-function fileOp(b, dialect) {
+function normPath(conv, raw) {
+  let p = raw.slice(0, 4096);
+  if (conv.cwd) p = posix.resolve(conv.cwd, p);
+  else { p = posix.normalize(p); if (p.startsWith("./")) p = p.slice(2); }
+  return p;
+}
+function fileOp(conv, b) {
+  const dialect = conv.dialect;
   if (!b.result || b.result.isError) return null;
   const pi = dialect === "pi" && PI_FILE_TOOLS.has(b.name);
   if (!pi && !FILE_TOOLS.has(b.name)) return null;
   const i = b.input || {};
   const raw = pi ? i.path : typeof i.file_path === "string" ? i.file_path : i.notebook_path;
   if (typeof raw !== "string" || !raw.trim()) return null;
-  let path = raw.slice(0, 4096), status = null, from = null;
+  let path = normPath(conv, raw), status = null, from = null;
   if (b.name === "Delete") status = "deleted";
   else if (b.name === "Write" && dialect === "codex") status = "created";
   else if (b.name === "Write" && dialect !== "pi") {
+    // claude's Write creates or overwrites: only its result says which. A
+    // wording not recognised stays without a status (the row says nothing
+    // rather than guess).
     const t = b.result.text || "";
-    status = /^File created successfully/.test(t) ? "created" : /has been updated|updated successfully/i.test(t) ? "edited" : null;
-  } else if (b.name === "Edit" && typeof i.move_path === "string" && i.move_path) { status = "moved"; from = path; path = i.move_path.slice(0, 4096); }
+    status = /^File created successfully/.test(t) ? "created" : /has been updated|updated successfully|overwritten/i.test(t) ? "edited" : null;
+  } else if (b.name === "Edit" && typeof i.move_path === "string" && i.move_path) { status = "moved"; from = path; path = normPath(conv, i.move_path); }
   else if (b.name !== "write") status = "edited";
   const d = toolLines.toolLineDelta(b.name, i) || { add: 0, del: 0 };
-  return { path, status, from, add: d.add, del: d.del, approx: b.inputTruncated === true };
+  // A Write over a file that may have existed counts its whole content as
+  // added — not the change: approximate.
+  const whole = (b.name === "Write" || b.name === "write") && status !== "created";
+  return { path, status, from, add: d.add, del: d.del, approx: b.inputTruncated === true || whole };
 }
 // The turn ending at items[idx]: { files } or null.
 export function turnFiles(conv, idx) {
   let i = idx - 1;
-  while (i >= 0 && !turnBoundary(conv.items[i])) i--;
+  while (i >= 0 && !turnBoundary(conv, i, idx)) i--;
   const partial = i < 0 && (conv.headEnd > 0 || conv.headCut || conv.evicted > 0);
-  const byPath = new Map();
+  const byPath = new Map(), order = [];
   let subagents = 0;
+  const threads = new Set();
   for (let k = i + 1; k < idx; k++) {
     const it = conv.items[k];
     if (it.kind !== "assistant") continue;
     for (const b of it.blocks) {
       if (b.type !== "tool_use") continue;
-      if (b.name === "Agent" || b.name === "Task") { subagents++; continue; }
-      const op = fileOp(b, conv.dialect);
+      if (b.name === "Agent" || b.name === "Task") {
+        if (!b.result) continue;
+        // codex writes one SubAgentActivity per step of a sub-agent; its thread id names the sub-agent.
+        const th = conv.dialect === "codex" && b.input && typeof b.input.agent_thread_id === "string" ? b.input.agent_thread_id : null;
+        if (th) threads.add(th); else subagents++;
+        continue;
+      }
+      const op = fileOp(conv, b);
       if (!op) continue;
       let e = byPath.get(op.path);
-      if (!e) { e = { path: op.path, ops: [], add: 0, del: 0, approx: false, from: null }; byPath.set(op.path, e); }
+      // A move carries the row it moved: one row, at the new path.
+      if (!e && op.from && byPath.has(op.from)) {
+        e = byPath.get(op.from); byPath.delete(op.from);
+        e.path = op.path; if (!e.from) e.from = op.from; byPath.set(op.path, e);
+      }
+      if (!e) { e = { path: op.path, ops: [], add: 0, del: 0, approx: false, from: op.from }; byPath.set(op.path, e); order.push(e); }
       e.ops.push(op.status); e.add += op.add; e.del += op.del; e.approx ||= op.approx;
-      if (op.from && !e.from) e.from = op.from;
     }
   }
-  if (!byPath.size) return null;
-  const all = [...byPath.values()].map((e) => {
+  subagents += threads.size;
+  if (!byPath.size && !subagents) return null;
+  const all = order.filter((e) => byPath.get(e.path) === e).map((e) => {
     const last = e.ops[e.ops.length - 1];
     const status = last === "deleted" ? "deleted" : e.ops.includes("created") ? "created" : e.ops.includes("moved") ? "moved" : e.ops.includes("edited") ? "edited" : null;
     return { path: e.path, status, add: e.add, del: e.del, ...(status === "moved" && e.from ? { from: e.from } : {}), ...(e.approx ? { approx: true } : {}) };
@@ -720,7 +764,7 @@ export function codexRecords(conv, rec) {
       return [tool(str(it.kind).slice(0, 60) || "extension", {}), result("", false)];
     }
     case "ImageView": return [tool("Read", { file_path: fileUrlPath(it.path) }), result("(image)", false)];
-    case "SubAgentActivity": return [tool("Agent", { description: `${str(it.kind)} ${str(it.agent_path)}`.trim() }), result("", false)];
+    case "SubAgentActivity": return [tool("Agent", { description: `${str(it.kind)} ${str(it.agent_path)}`.trim(), ...(str(it.agent_thread_id) ? { agent_thread_id: str(it.agent_thread_id).slice(0, 100) } : {}) }), result("", false)];
     // An item type not mapped yet is a card named by its type — never nothing.
     default: return [tool(str(it.type).slice(0, 60) || "item", {}), result("", false)];
   }
@@ -756,7 +800,7 @@ function readRange(file, start, end) {
 // counting: a client holding `after=<old rev>` still gets every new item, and
 // `generation` on the wire tells it the old items are gone (drop and re-page).
 function reset(conv) {
-  const fresh = createConversation({ maxItems: conv.maxItems, dialect: conv.dialect });
+  const fresh = createConversation({ maxItems: conv.maxItems, dialect: conv.dialect, cwd: conv.cwd });
   const { rev, ord, generation } = conv;
   for (const k of Object.keys(fresh)) conv[k] = fresh[k];
   conv.rev = rev; conv.ord = ord; conv.generation = generation + 1;
@@ -871,7 +915,7 @@ export function backfillConversation(file, conv, { chunkBytes = CHUNK_BYTES, max
       headEnd = recStart;
     }
     if (start >= end) { conv.headEnd = headEnd; if (!headEnd) finishHead(conv); return 0; }
-    const tmp = createConversation({ maxItems: Infinity, dialect: conv.dialect });
+    const tmp = createConversation({ maxItems: Infinity, dialect: conv.dialect, cwd: conv.cwd });
     tmp.headEnd = headEnd; // its own boundary orphans are held too
     tmp.stashAll = true;   // …and in the last chunk: its call may be held in conv (read below)
     // Fallback ids (`q<ord>` for records without a uuid) must not repeat across
@@ -957,7 +1001,7 @@ export function backfillConversation(file, conv, { chunkBytes = CHUNK_BYTES, max
     // first turn is computed again by the next chunk.
     for (let k = add.length; k < conv.items.length; k++) {
       const it = conv.items[k];
-      if (!turnBoundary(it)) continue;
+      if (!turnBoundary(conv, k)) continue;
       if (it.kind === "turn" && setTurnFiles(conv, it, k)) touch(conv, it);
       break;
     }

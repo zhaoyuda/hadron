@@ -67,7 +67,7 @@ const CHAT_RULES = {
   agentMessage: { compact: "line",   standard: "line",  verbose: "open" }, // `hadron message` from another agent
   longPrompt:   { compact: "clamp",  standard: "clamp", verbose: "open" }, // the operator's own long prompt / paste
   output:       { compact: "line",   standard: "line",  verbose: "open" }, // slash-command output over CHAT_INLINE_OUTPUT
-  turnFiles:    { compact: "open",   standard: "open",  verbose: "open" }, // the "files changed" card at a finished turn's end
+  turnFiles:    { compact: "clamp",  standard: "clamp", verbose: "clamp" }, // a "files changed" card's rows past CHAT_TURN_FILES_SHOWN
 };
 const CHAT_TURN_FILES_SHOWN = 8;     // rows of a files card drawn before "and N more"
 const CHAT_CLAMP_LINES = 12, CHAT_CLAMP_CHARS = 1500;
@@ -813,7 +813,7 @@ function chatItemEl(m, it) {
       break;
     case "turn":
       if (chatHidden(it)) { div.hidden = true; break; }
-      if (it.files) chatRenderTurnFiles(m, div, it, sess);
+      if (it.files) div.append(chatTurnFilesCard(m, it, sess));
       if (it.durationMs >= CHAT_TURN_SHOWN_MS) div.insertAdjacentHTML("beforeend", `<div class="ci-turn-txt">turn · ${esc(chatDuration(it.durationMs))}</div>`);
       break;
     case "notice": {
@@ -959,7 +959,7 @@ function chatMarkdown(text) {
 // item, computed by the server (conversation.js turnFiles): {list [{path,
 // status, add, del, from?, approx?}], total, truncated?, partial?, subagents?}.
 // Every value goes in through textContent.
-function chatRenderTurnFiles(m, div, it, sess) {
+function chatTurnFilesCard(m, it, sess) {
   const f = it.files, list = Array.isArray(f.list) ? f.list : [];
   const card = document.createElement("div");
   card.className = "ci-files";
@@ -980,28 +980,34 @@ function chatRenderTurnFiles(m, div, it, sess) {
   changes.addEventListener("click", () => { if (typeof switchTab === "function") switchTab("changes"); });
   hd.append(changes);
   card.append(hd);
-  const key = `${it.id}:files`;
-  const all = chatIsOpen(m, key, "line"); // "and N more" opened by hand
-  const shown = all ? list : list.slice(0, CHAT_TURN_FILES_SHOWN);
+  const key = `${it.id}:files`, rule = chatRule("turnFiles");
+  const all = chatIsOpen(m, key, rule === "clamp" ? "line" : rule);
+  const long = list.length > CHAT_TURN_FILES_SHOWN;
+  const shown = all || !long ? list : list.slice(0, CHAT_TURN_FILES_SHOWN);
   for (const r of shown) card.append(chatTurnFileRow(r, sess));
-  if (list.length > shown.length) {
+  if (long) {
     const more = document.createElement("div");
     more.className = "ci-files-more";
-    more.textContent = `and ${list.length - shown.length} more`;
-    more.addEventListener("click", () => { chatHandSet(m, key, true); div.replaceChildren(); chatRenderTurnFiles(m, div, it, sess); if (it.durationMs >= CHAT_TURN_SHOWN_MS) div.insertAdjacentHTML("beforeend", `<div class="ci-turn-txt">turn · ${esc(chatDuration(it.durationMs))}</div>`); });
+    more.setAttribute("role", "button");
+    more.tabIndex = 0;
+    more.textContent = all ? "Show less" : `and ${list.length - shown.length} more`;
+    // A hand action: the tail-follow does not snap the reader down for it.
+    const toggle = () => { chatHandSet(m, key, !all); m.handAt = Date.now(); card.replaceWith(chatTurnFilesCard(m, it, sess)); };
+    more.addEventListener("click", toggle);
+    more.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
     card.append(more);
   }
   const notes = [];
   if (f.truncated && f.total > list.length) notes.push(`${f.total - list.length} more not listed`);
-  if (f.subagents) notes.push(`files written by ${f.subagents === 1 ? "a subagent" : `${f.subagents} subagents`} are not listed`);
+  if (f.subagents) notes.push(`${f.subagents} subagent ${f.subagents === 1 ? "call" : "calls"} — their writes are not listed`);
   if (notes.length) {
     const nt = document.createElement("div");
     nt.className = "ci-files-note ci-dim";
     nt.textContent = notes.join(" · ");
     card.append(nt);
   }
-  div.append(card);
   chatGitProbe(m);
+  return card;
 }
 const CHAT_FILE_STATUS = { edited: "edited", created: "created", deleted: "deleted", moved: "moved" };
 // A path as written (Pi writes paths relative to its folder) → absolute, when
@@ -1041,14 +1047,18 @@ function chatTurnFileRow(r, sess) {
   return row;
 }
 // Whether the agent's folder is a git repo (the Changes view has something to
-// show): asked once per chat model, the cards' "⎇ Changes" shown once known.
+// show), asked when a card is built: a yes is kept for the chat model, a no or
+// a failed request is asked again after CHAT_GIT_RETRY_MS (a later `git init`
+// shows "⎇ Changes"), never more often.
+const CHAT_GIT_RETRY_MS = 60000;
 function chatGitProbe(m) {
-  if (m.git !== undefined) return;
-  m.git = null; // asking
+  if (m.git === true || m.gitAsking || Date.now() - (m.gitAt || 0) < CHAT_GIT_RETRY_MS) return;
+  m.gitAsking = true;
+  m.gitAt = Date.now();
   fetch(`/api/sessions/${encodeURIComponent(m.sessionId)}/changes`).then((r) => (r.ok ? r.json() : null)).then((j) => {
     m.git = !!(j && j.root);
     if (m.git) document.querySelectorAll(".ci-files-changes").forEach((el) => { if (el.closest(`[data-chat-sid]`)?.dataset.chatSid === m.sessionId) el.hidden = false; });
-  }).catch(() => { m.git = undefined; });
+  }).catch(() => { m.git = false; }).finally(() => { m.gitAsking = false; });
 }
 
 const CHAT_PATH_TOOLS = new Set(["Edit", "Write", "Read", "MultiEdit", "NotebookEdit", "Delete"]);

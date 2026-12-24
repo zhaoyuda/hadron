@@ -514,14 +514,22 @@ npm test
 #                            unpolled (was 10 min); files changed per turn: the `turn` item carries `files` {list [{path,
 #                            status edited|created|deleted|moved|null, add, del, from?, approx?}], total, truncated?, partial?,
 #                            subagents?} — the successful file-writing calls (claude Edit/MultiEdit/Write/NotebookEdit, codex
-#                            FileChange Edit/Write/Delete, Pi edit/write) since the turn's start (the previous turn, an aborted /
-#                            errored reply, a "[Request interrupted by user" line), merged per path in first-seen order, +/− from
-#                            client/tool-lines.js (the chat's one line counter, imported by the server), failed calls left out,
-#                            sidechain writes not listed (Agent/Task calls counted as `subagents`), capped at TURN_FILES_MAX (50) with
-#                            truncated; a turn whose start lies beyond the read part (unread head, headCut, evicted) is `partial`, and
-#                            a backfill recomputes the first held turn (rev moves when its list changed) — tail-first + backfill =
-#                            the forward read turn for turn; Pi gets a turn item (durationMs null) after a reply stopped stop|length,
-#                            codex's turn_aborted is an aborted reply (no card))
+#                            FileChange Edit/Write/Delete, Pi edit/write) since the turn's start (the previous turn, an aborted
+#                            reply, a "[Request interrupted by user" line, an error reply — Pi stopReason error, an API error record —
+#                            only when the next prompt comes before any further reply: Pi's retried run, claude's retry inside a turn
+#                            and codex's error before its turn item stay one turn), paths resolved against the agent's cwd
+#                            (createConversation({cwd}); "src/a.ts", "./src/a.ts" and the absolute form are one row), merged per path
+#                            in first-seen order (codex created-then-moved = one "created" row at the new path), +/− from
+#                            client/tool-lines.js (the chat's one line counter, imported by the server; a Write that is not a known
+#                            create counts its whole content and is `approx`; a claude Write whose result wording is not recognised
+#                            has status null), failed calls left out, sidechain writes not listed — `subagents` counts the subagent
+#                            calls that have a result (claude Agent/Task, codex distinct agent_thread_id) and a turn with only those
+#                            gets a card with an empty list, capped at TURN_FILES_MAX (50) with truncated; a turn whose start lies
+#                            beyond the read part (unread head, headCut, evicted) is `partial`, and a backfill recomputes the first
+#                            held turn (rev moves when its list changed) — tail-first + backfill = the forward read turn for turn,
+#                            except at the MAX_ITEMS cut (headCut): there the first held turn stays `partial` and lists only the
+#                            items held; Pi gets a turn item (durationMs null) after a reply stopped stop|length, codex's
+#                            turn_aborted is an aborted reply (no card))
 #   + test-outbox.js        (the composer's outbox — server/outbox.js at the REAL tmux boundary (private socket + a
 #                            process named claude logging what it is typed): POST /api/sessions/:id/message with a
 #                            `requestId` (+ when "now"|"auto", deviceId; enter/force fixed → 400) is an outbox entry on
@@ -1158,10 +1166,14 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            command output of ≤ 2 lines and ≤ 300 chars inline, longer a collapsed line. Compact hides Thinking; Verbose
 #                            opens every card, Thinking, agent message, prompt and output with no run rows; a hand choice (m.open / m.shut)
 #                            holds through every poll and a density switch resets them all; the "files changed" card at a finished
-#                            turn's end (CHAT_RULES.turnFiles, open at every density; the server's turn `files`): "Files changed · 11",
-#                            rows status + path relative to the cwd + "+N −M", a failed Edit not listed, 8 rows then "and 3 more"
-#                            that expands, a row click opens a file: tab, "⎇ Changes" (only when GET …/changes says the cwd is a git
-#                            repo) opens the Changes view, the card is the same node across later polls and raises no pill)
+#                            turn's end (the server's turn `files`; CHAT_RULES.turnFiles clamps it to 8 rows at every density):
+#                            "Files changed · 11", rows status + path relative to the cwd + "+N −M", a failed Edit not listed, 8 rows
+#                            then "and 3 more" that expands to "Show less" and folds back — a hand action (m.handAt: the tail-follow
+#                            does not snap the reader down), the card re-rendered alone; a row click opens a file: tab, "⎇ Changes"
+#                            (only when GET …/changes says the cwd is a git repo — a no or a failed request is asked again after
+#                            CHAT_GIT_RETRY_MS (60 s) when a card is built, never sooner) opens the Changes view, "N subagent calls —
+#                            their writes are not listed" when the turn had any, the card is the same node across later polls and
+#                            raises no pill)
 #   + test/e2e/m36-freeze-log.js (freeze log — client/perf.js: a 100-ms heartbeat, a gap ≥ 200 ms between beats is a freeze
 #                            (ms from the long-animation-frame entry when the browser timed one, else the gap — an upper
 #                            bound, so a 200-ms block is never missed), carrying the perfMark labels set inside it (an

@@ -728,8 +728,8 @@ console.log("\n[files changed per turn — the turn item's `files`]");
   const piFile = join(DIR, "pi-turns.jsonl"); writeFileSync(piFile, piLines.map(line).join(""));
   const pc = createConversation({ dialect: "pi" }); readConversation(piFile, pc);
   const pt = turns(pc);
-  ok(pt.length === 2 && JSON.stringify(pt[0].files?.list) === JSON.stringify([{ path: "src/a.ts", status: "edited", add: 2, del: 1 }, { path: "src/b.ts", status: null, add: 2, del: 0 }]),
-    `Pi: edit (+2 −1) and write (no status: Pi does not say whether it created the file), the failed edit left out (${JSON.stringify(pt[0]?.files?.list)})`);
+  ok(pt.length === 2 && JSON.stringify(pt[0].files?.list) === JSON.stringify([{ path: "src/a.ts", status: "edited", add: 2, del: 1 }, { path: "src/b.ts", status: null, add: 2, del: 0, approx: true }]),
+    `Pi: edit (+2 −1) and write (no status: Pi does not say whether it created the file, its whole content counted as ≈), the failed edit left out (${JSON.stringify(pt[0]?.files?.list)})`);
   ok(!("files" in pt[1]) && !pc.items.some((it) => it.files?.list.some((f) => f.path === "src/x.ts")), "Pi: the aborted run's write is on no card");
 
   // codex: FileChange add / update / delete (+ a failed one), then an aborted turn.
@@ -754,6 +754,93 @@ console.log("\n[files changed per turn — the turn item's `files`]");
   ok(xt.length === 2 && JSON.stringify(xt[0].files?.list) === JSON.stringify([{ path: "/w/n.py", status: "created", add: 2, del: 0 }, { path: "/w/o.py", status: "edited", add: 2, del: 1 }, { path: "/w/p.py", status: "deleted", add: 0, del: 0 }, { path: "/w/s.py", status: "moved", add: 1, del: 1, from: "/w/r.py" }]),
     `codex: add → created, update → edited (+/− from the diff), delete → deleted, a move under its new path, the failed change left out (${JSON.stringify(xt[0]?.files?.list)})`);
   ok(!("files" in xt[1]), "codex: the aborted turn's change is on no card (turn_aborted ends the turn)");
+
+  // An error reply mid-run does not cut the turn (Pi retries in the same run,
+  // claude inside the turn); one followed by the next prompt does.
+  const piRun = (name, recs) => { const f = join(DIR, name); writeFileSync(f, recs.map(line).join("")); const c = createConversation({ dialect: "pi", cwd: "/work/proj" }); readConversation(f, c); return turns(c); };
+  const pe = piRun("pi-err.jsonl", [
+    pi("e1", 0, { role: "user", content: "go" }),
+    pi("e2", 1, { role: "assistant", content: [{ type: "toolCall", id: "ec1", name: "edit", arguments: { path: "a.ts", edits: [{ oldText: "a", newText: "b" }] } }], stopReason: "toolUse" }),
+    pi("e3", 1, { role: "toolResult", toolCallId: "ec1", content: [{ type: "text", text: "ok" }], isError: false }),
+    pi("e4", 2, { role: "assistant", content: [], stopReason: "error", errorMessage: "overloaded" }),
+    pi("e5", 3, { role: "assistant", content: [{ type: "toolCall", id: "ec2", name: "write", arguments: { path: "b.ts", content: "x" } }], stopReason: "toolUse" }),
+    pi("e6", 3, { role: "toolResult", toolCallId: "ec2", content: [{ type: "text", text: "ok" }], isError: false }),
+    pi("e7", 4, { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }),
+    // An errored run the operator leaves: its write stays off the next card.
+    pi("e8", 5, { role: "user", content: "next" }),
+    pi("e9", 6, { role: "assistant", content: [{ type: "toolCall", id: "ec3", name: "write", arguments: { path: "lost.ts", content: "x" } }], stopReason: "toolUse" }),
+    pi("e10", 6, { role: "toolResult", toolCallId: "ec3", content: [{ type: "text", text: "ok" }], isError: false }),
+    pi("e11", 7, { role: "assistant", content: [], stopReason: "error", errorMessage: "quota" }),
+    pi("e12", 8, { role: "user", content: "again" }),
+    pi("e13", 9, { role: "assistant", content: [{ type: "text", text: "hi" }], stopReason: "stop" }),
+  ]);
+  ok(pe.length === 2 && pe[0].files?.list.map((f) => f.path).join() === "/work/proj/a.ts,/work/proj/b.ts" && !("files" in pe[1]),
+    `Pi: an error reply mid-run (the run went on) keeps the turn whole; an errored run followed by the next prompt ends there (${pe.map((t) => t.files?.list.map((f) => f.path))})`);
+  const apiErr = (i) => ({ type: "assistant", uuid: uid(), sessionId: SID, timestamp: T(i), isApiErrorMessage: true, message: { id: uid(), role: "assistant", model: "<synthetic>", content: [{ type: "text", text: "API Error: 529 overloaded" }], stop_reason: "stop_sequence" } });
+  const ce = turns(fwd([
+    user("go", 0),
+    asst([{ type: "tool_use", id: "ce1", name: "Edit", input: { file_path: "/w/a", old_string: "a", new_string: "b" } }], 1, "cem1"), result("ce1", "ok", 1),
+    apiErr(2),
+    asst([{ type: "tool_use", id: "ce2", name: "Edit", input: { file_path: "/w/b", old_string: "a", new_string: "b" } }], 3, "cem2"), result("ce2", "ok", 3),
+    asst([{ type: "text", text: "done" }], 4, "cem3", { stop: "end_turn" }), turnRec(5),
+    user("next", 6),
+    asst([{ type: "tool_use", id: "ce3", name: "Edit", input: { file_path: "/w/lost", old_string: "a", new_string: "b" } }], 7, "cem4"), result("ce3", "ok", 7),
+    apiErr(8),
+    user("again", 9), asst([{ type: "text", text: "hi" }], 10, "cem5", { stop: "end_turn" }), turnRec(11),
+  ]));
+  ok(ce.length === 2 && ce[0].files?.list.map((f) => f.path).join() === "/w/a,/w/b" && !("files" in ce[1]),
+    `claude: an API error record mid-turn (claude retried) keeps the turn whole; one followed by the next prompt ends it (${ce.map((t) => t.files?.list.map((f) => f.path))})`);
+  // codex records a failed turn's error right before its turn item: inside the turn.
+  const cxErrFile = join(DIR, "cx-err.jsonl");
+  writeFileSync(cxErrFile, [
+    done(0, { type: "UserMessage", id: "ceu", content: [{ type: "text", text: "do" }] }),
+    done(1, { type: "FileChange", id: "cef", status: "completed", changes: { "/w/e.py": { type: "add", content: "a" } } }),
+    cx(2, { type: "task_complete", turn_id: "te", duration_ms: 1000, error: { message: "usage limit" } }),
+  ].map(line).join(""));
+  const xe = createConversation({ dialect: "codex" }); readConversation(cxErrFile, xe);
+  ok(turns(xe)[0]?.files?.list.map((f) => f.path).join() === "/w/e.py", "codex: a failed turn's error (recorded before its turn item) is inside the turn, its change listed");
+
+  // Paths: resolved against the agent's folder before merging.
+  const pn = piRun("pi-paths.jsonl", [
+    pi("n1", 0, { role: "user", content: "go" }),
+    pi("n2", 1, { role: "assistant", content: ["src/a.ts", "./src/a.ts", "/work/proj/src/a.ts"].map((path, k) => ({ type: "toolCall", id: `nc${k}`, name: "edit", arguments: { path, edits: [{ oldText: "a", newText: "b" }] } })), stopReason: "toolUse" }),
+    ...[0, 1, 2].map((k) => pi(`nr${k}`, 1, { role: "toolResult", toolCallId: `nc${k}`, content: [{ type: "text", text: "ok" }], isError: false })),
+    pi("n3", 2, { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }),
+  ]);
+  ok(JSON.stringify(pn[0]?.files?.list) === JSON.stringify([{ path: "/work/proj/src/a.ts", status: "edited", add: 3, del: 3 }]), `"src/a.ts", "./src/a.ts" and the absolute form are one row, resolved against the cwd (${JSON.stringify(pn[0]?.files?.list)})`);
+  const nc = turns(fwd([user("go", 0), asst([{ type: "tool_use", id: "nn1", name: "Edit", input: { file_path: "./x/y.js", old_string: "a", new_string: "b" } }, { type: "tool_use", id: "nn2", name: "Edit", input: { file_path: "x/y.js", old_string: "a", new_string: "b" } }], 1, "nnm"), result("nn1", "ok", 1), result("nn2", "ok", 1), turnRec(2)]));
+  ok(nc[0]?.files?.list.map((f) => f.path).join() === "x/y.js", `…with no cwd known, "./x/y.js" and "x/y.js" still merge (${nc[0]?.files?.list.map((f) => f.path)})`);
+  // codex: created then moved in one turn → one row at the new path, created.
+  const cxMvFile = join(DIR, "cx-mv.jsonl");
+  writeFileSync(cxMvFile, [
+    done(0, { type: "UserMessage", id: "cmu", content: [{ type: "text", text: "do" }] }),
+    done(1, { type: "FileChange", id: "cm1", status: "completed", changes: { "/w/m.py": { type: "add", content: "a\nb" } } }),
+    done(2, { type: "FileChange", id: "cm2", status: "completed", changes: { "/w/m.py": { type: "update", unified_diff: "@@\n-a\n+c", move_path: "/w/m2.py" } } }),
+    cx(3, { type: "task_complete", turn_id: "tm", duration_ms: 1000 }),
+  ].map(line).join(""));
+  const xm = createConversation({ dialect: "codex" }); readConversation(cxMvFile, xm);
+  ok(JSON.stringify(turns(xm)[0]?.files?.list) === JSON.stringify([{ path: "/w/m2.py", status: "created", add: 3, del: 1 }]), `codex: a file created then moved in one turn is one row at the new path, created (${JSON.stringify(turns(xm)[0]?.files?.list)})`);
+  // claude: a Write over an existing file counts its whole content — marked ≈;
+  // a result wording not recognised leaves the status out.
+  const cw = turns(fwd([user("go", 0), asst([{ type: "tool_use", id: "ow1", name: "Write", input: { file_path: "/w/o", content: "1\n2" } }, { type: "tool_use", id: "ow2", name: "Write", input: { file_path: "/w/u", content: "1" } }], 1, "owm"), result("ow1", "The file /w/o has been updated successfully.", 1), result("ow2", "Wrote it", 1), turnRec(2)]));
+  ok(JSON.stringify(cw[0]?.files?.list) === JSON.stringify([{ path: "/w/o", status: "edited", add: 2, del: 0, approx: true }, { path: "/w/u", status: null, add: 1, del: 0, approx: true }]), `claude: Write over a file → edited ≈+2, an unknown result wording → no status ≈+1 (${JSON.stringify(cw[0]?.files?.list)})`);
+  // Subagents: a turn whose only writes came through a subagent still gets a
+  // card (empty list); a call without a result is not counted.
+  const sa = turns(fwd([
+    user("go", 0), asst([{ type: "tool_use", id: "sa1", name: "Task", input: { description: "x" } }, { type: "tool_use", id: "sa2", name: "Agent", input: { description: "y" } }], 1, "sam"), result("sa1", "done", 1), turnRec(2),
+    user("go2", 3), asst([{ type: "tool_use", id: "sa3", name: "Agent", input: { description: "z" } }], 4, "sam2"), turnRec(5),
+  ]));
+  ok(JSON.stringify(sa[0]?.files) === JSON.stringify({ list: [], total: 0, subagents: 1 }) && !("files" in sa[1]), `subagent-only turn: a card with an empty list and the count of calls with a result; a call with no result counts nothing (${JSON.stringify(sa.map((t) => t.files || null))})`);
+  const cxSaFile = join(DIR, "cx-sa.jsonl");
+  writeFileSync(cxSaFile, [
+    done(0, { type: "UserMessage", id: "csu", content: [{ type: "text", text: "do" }] }),
+    done(1, { type: "SubAgentActivity", id: "cs1", kind: "started", agent_thread_id: "th-a", agent_path: "/root/a" }),
+    done(2, { type: "SubAgentActivity", id: "cs2", kind: "finished", agent_thread_id: "th-a", agent_path: "/root/a" }),
+    done(2, { type: "SubAgentActivity", id: "cs3", kind: "started", agent_thread_id: "th-b", agent_path: "/root/b" }),
+    cx(3, { type: "task_complete", turn_id: "ts", duration_ms: 1000 }),
+  ].map(line).join(""));
+  const xs = createConversation({ dialect: "codex" }); readConversation(cxSaFile, xs);
+  ok(turns(xs)[0]?.files?.subagents === 2 && turns(xs)[0].files.total === 0, `codex: sub-agents counted by thread, not by activity item (${turns(xs)[0]?.files?.subagents})`);
 
   // Tail-first + backfill = the forward read, turn for turn; a turn whose
   // start lies in the unread head says partial until the backfill reads it.
