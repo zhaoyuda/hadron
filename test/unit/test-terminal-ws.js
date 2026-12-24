@@ -514,6 +514,21 @@ async function main() {
       "?shell=sh7 (the client's shape) still attaches (livePtys 1)");
     good.close(); await waitFor(async () => (await health()).livePtys, 0);
     tmuxQ(["kill-session", "-t", `=hadron-${WS_NAME}-pty-b-sh7`]);
+    // A well-formed name can still collide: agent "pty-b sh4" has the id
+    // pty-b-sh4, so its OWN session is hadron-<ws>-pty-b-sh4 — exactly what
+    // ?session=pty-b&shell=sh4 names. That upgrade is refused (live agent, and
+    // an archived one whose record is on disk), and nothing reaches its pane.
+    const mk = await fetch(`${BASE}/api/sessions`, { method: "POST", headers: { "Content-Type": "application/json", "x-hadron-token": TOKEN }, body: JSON.stringify({ name: "pty-b sh4", launchCommand: "shell" }) });
+    const colId = (await mk.json()).id;
+    ok(mk.status === 201 && colId === "pty-b-sh4", `agent "pty-b sh4" → id pty-b-sh4 (${mk.status} ${colId})`);
+    const col = await attach("pty-b&shell=sh4");
+    ok(col.code !== "timeout" && col.code !== 1000 && col.out.length === 0, `?session=pty-b&shell=sh4 while agent pty-b-sh4 is live → upgrade refused (close ${col.code}, no output)`);
+    ok((await health()).livePtys === 0, "…no pty attached to agent pty-b-sh4's own session");
+    await fetch(`${BASE}/api/sessions/pty-b-sh4`, { method: "DELETE", headers: { "x-hadron-token": TOKEN } });
+    const colArch = await attach("pty-b&shell=sh4");
+    ok(colArch.code !== "timeout" && colArch.code !== 1000 && colArch.out.length === 0, `…and while pty-b-sh4 is archived (its record on disk) (close ${colArch.code})`);
+    let colTmux = false; try { tmuxQ(["has-session", "-t", `=hadron-${WS_NAME}-pty-b-sh4`]); colTmux = true; } catch {}
+    ok(!colTmux, "…and no hadron-<ws>-pty-b-sh4 session was made for it");
   }
 
   console.log("\n[typing into the agent's pane acks its attention; a shell tab does not]");
