@@ -8,7 +8,7 @@
  */
 
 import { parseDialog, optionBlock, DIALOG_HINT_SRC } from "./dialog.js";
-import { findComposer } from "./composer.js";
+import { findComposer, editorChrome, dialogHintRows } from "./composer.js";
 import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
 import { clipRow, clipRows } from "./pane-rows.js";
@@ -780,23 +780,37 @@ function dialogAtBottom(rawLines, dialog) {
 export function claudeDialogHold(lines, opts = {}) {
   const snap = detectState(lines);
   if (snap.state === "blocked" && snap.blockReason === "Needs input") return "Needs input";
-  return parseGuard(lines, opts.pasted) ? "Needs input" : null;
+  return parseGuard(lines, opts.pasted) || hintGuard(lines, opts.pasted) ? "Needs input" : null;
+}
+// The box exactly as the paste wrote it (spacing aside — claude wraps it and
+// indents its continuation rows): every row from the ❯ row to the closing rule.
+const boxIsPaste = (rows, c, pasted) => {
+  if (typeof pasted !== "string") return false;
+  const squash = (t) => t.replace(/\s+/g, "");
+  const shown = squash(rows.slice(c.prompt, c.bottom).map((l, k) => (k ? l : l.replace(/^❯/, ""))).join(""));
+  return !!shown && shown === squash(pasted);
+};
+// A dialog's hint row ("Esc to cancel", "Enter to select · ↑/↓ to navigate")
+// inside the box or among the last drawn rows with no box: a dialog whose
+// options the parser cannot read (a blank row between framed options) still
+// holds the keystrokes — unless the box holds exactly the paste.
+function hintGuard(lines, pasted) {
+  const rows = clipRows(lines);
+  let end = rows.length;
+  while (end > 0 && !rows[end - 1].trim()) end--;
+  const c = findComposer(rows);
+  if (c) return dialogHintRows(rows.slice(c.prompt + 1, c.bottom)) && !boxIsPaste(rows, c, pasted);
+  return dialogHintRows(rows.slice(Math.max(0, end - 5), end));
 }
 function parseGuard(lines, pasted) {
   if (!parseDialog(lines, { draft: true })) return false;
   const rows = clipRows(lines);
-  const c = findComposer(rows), blk = optionBlock(lines);
+  const c = findComposer(rows), blk = optionBlock(lines, { draft: true });
   if (!c || !blk) return true;
   if (blk.end < c.top) return false;
-  if (typeof pasted === "string" && blk.start >= c.prompt && blk.end < c.bottom) {
-    // the box holds exactly the paste: every row of it, from the ❯ row to the
-    // closing rule, is the pasted text (spacing aside — claude wraps it and
-    // indents its continuation rows). A row the paste did not write (a
-    // selection's other options, its hint row) keeps the hold.
-    const squash = (t) => t.replace(/\s+/g, "");
-    const shown = squash(rows.slice(c.prompt, c.bottom).map((l, k) => (k ? l : l.replace(/^❯/, ""))).join(""));
-    if (shown && shown === squash(pasted)) return false;
-  }
+  // the box holds exactly the paste: a row the paste did not write (a
+  // selection's other options, its hint row) keeps the hold.
+  if (blk.start >= c.prompt && blk.end < c.bottom && boxIsPaste(rows, c, pasted)) return false;
   return true;
 }
 
@@ -855,6 +869,14 @@ export function detectState(rawLines, opts = {}) {
   // and findComposer is null there. The rows under the box are still read: a
   // picker claude draws under "❯ /x" is a question.
   const composer = findComposer(rawLines);
+  // Claude's prompt editor (vi / nano on /tmp/claude-prompt-*.md) off the
+  // alternate screen: the file named on a row and the editor's chrome among the
+  // last drawn rows (nano's key rows, vi's "~" filler / mode / file message),
+  // no composer drawn. Read before anything else: the buffer being edited may
+  // hold a ❯ prompt, a "⎿ Waiting…" tool row or a quoted dialog, none of them live.
+  if (!composer && rawLines.slice(0, end).some((l) => PROMPT_EDITOR_RE.test(l)) && rawLines.slice(Math.max(0, end - 3), end).some(editorChrome)) {
+    return { state: "blocked", blockReason: "Needs input", substatus: null };
+  }
   const blk = optionBlock(rawLines);
   const listInComposer = !!composer && !!blk && blk.start > composer.top && blk.start < composer.bottom;
   const bottomDialog = listInComposer ? null : dialogOf();

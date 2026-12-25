@@ -125,8 +125,10 @@ const clip = (s) => (s.length > DIALOG_MAX_LINE ? `${s.slice(0, DIALOG_MAX_LINE 
 
 // Find the option block: the bottom-most run of numbered lines 1..k (or ❯-marked
 // unnumbered lines) with their continuation lines. Returns {start, end, options,
-// numbered} over indices into `lines`, or null.
-function findOptions(lines) {
+// numbered} over indices into `lines`, or null. `gaps`: a single blank row
+// between two numbered options does not end the block (the keystroke gate's
+// reading — a framed dialog can draw one; the card does not read them).
+function findOptions(lines, gaps = false) {
   // bottom-most numbered line
   let last = -1;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 25); i--) {
@@ -150,7 +152,11 @@ function findOptions(lines) {
         continue;
       }
       if (!rows.length) break;
-      if (SOLID_RULE_RE.test(line)) { rows[0].sepAbove = true; continue; }         // "────" between option groups
+      if (SOLID_RULE_RE.test(line)) { rows[0].sepAbove = true; continue; }
+      if (gaps && !line.trim() && !pending.length && i > 0) {
+        const up = lines[i - 1] || "";
+        if (NUMBERED_RE.test(up) || (up.trim() && up.length - up.trimStart().length > numCol)) continue;
+      }         // "────" between option groups
       const indent = line.length - line.trimStart().length;
       if (line.trim() && numCol !== null && indent > numCol) { pending.unshift(line); continue; }
       break;
@@ -166,21 +172,30 @@ function findOptions(lines) {
       if (l.trim() && indent > numCol) { rows[rows.length - 1].detail.push(l); end = j; } else break; // deeper than the number: still the option
     }
     // An option's label is its own row plus the continuation rows that are the
-    // label WRAPPED: the row above reached the pane's edge (it plus the next
-    // row's first word would not fit the width, read off the dialog's rules —
-    // drawn edge to edge — else its longest row). Other continuation rows are
-    // a description (AskUserQuestion draws one under each option, at the
-    // label's own indent). parseDialog takes the text / "(esc)" flags from the
-    // label alone where an option can carry a description.
+    // label WRAPPED. Indentation first: a wrapped label continues at the
+    // label's own text column (past "N. "); a row at any other indent is a
+    // description. A row at that column is a wrap only when the row above
+    // reached the pane's edge (it plus the row's first word would not fit the
+    // width, read off the dialog's rules — drawn edge to edge — else its
+    // longest row). AskUserQuestion draws its description at the same column,
+    // so doubt stays with the description: a row that holds a text-option
+    // phrase ("Type something", "tell Claude what") by itself is a description,
+    // and a phrase counts across the wrap only when it is split by it. A missing
+    // text flag costs a click in Primary; a wrong one types text and Enter.
+    // parseDialog takes the text / "(esc)" flags from the label alone where an
+    // option can carry a description.
     const rules = lines.filter((l) => SOLID_RULE_RE.test(l));
     const width = Math.max(0, ...(rules.length ? rules : lines).map((l) => l.length));
     const labelRows = (r) => {
       const out = [r.label];
       let prev = lines[r.i];
+      const textCol = prev.length - r.label.length - (prev.length - prev.trimEnd().length);
       for (const d of r.detail) {
-        const w = d.trim().split(/\s+/)[0];
+        const t = d.trim(), w = t.split(/\s+/)[0];
+        if (d.length - d.trimStart().length !== textCol) break;
         if (prev.length + 1 + w.length <= width - 2) break;
-        out.push(d.trim()); prev = d;
+        if (TEXT_OPTION_RE.test(t) || /\(esc\)/.test(t)) break;
+        out.push(t); prev = d;
       }
       return out.join(" ");
     };
@@ -215,18 +230,19 @@ function findOptions(lines) {
 // The bottom option block on the pane — {start, end, numbered, inBox} over row
 // indices of rawLines — or null. inBox is listInInputBox's verdict, the one
 // parseDialog drops a draft by: state-detector reads a selection row with it.
-export function optionBlock(rawLines) {
+export function optionBlock(rawLines, opts = {}) {
   if (!Array.isArray(rawLines) || !rawLines.length) return null;
   const lines = clipRows(rawLines).map((l) => l.trimEnd());
   while (lines.length && !lines[lines.length - 1]) lines.pop();
-  const opt = findOptions(lines);
+  const opt = findOptions(lines, !!opts.draft);
   return opt ? { start: opt.start, end: opt.end, numbered: opt.numbered, inBox: opt.inBox } : null;
 }
 
 /**
  * @param {string[]} rawLines  a tmux capture-pane, top to bottom
  * @param {object} [opts]  { draft: true } also reads a list the input box
- *   encloses (the keystroke gates' parse guard, state-detector.js)
+ *   encloses, and a blank row between two options (the keystroke gates'
+ *   parse guard, state-detector.js)
  * @returns {object|null} the dialog, or null when the pane shows no readable one
  */
 export function parseDialog(rawLines, opts = {}) {
@@ -238,7 +254,7 @@ export function parseDialog(rawLines, opts = {}) {
   // the 240-char line clip or the body's line cap are different dialogs, and
   // the answer route must never type into the other one.
   const full = rawLines.slice(0, lines.length).map((l) => String(l ?? "").trimEnd());
-  const opt = findOptions(lines);
+  const opt = findOptions(lines, !!opts.draft);
   if (!opt || (opt.inBox && !opts.draft)) return null;   // a draft the input box encloses is no dialog
 
   // hints: the few non-empty lines right under the options

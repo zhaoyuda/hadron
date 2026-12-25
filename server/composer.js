@@ -3,8 +3,8 @@
 // rest of that rule wrapped), the box's continuation rows
 // (indented two spaces, or blank) under it, a rule row closing the box, and the
 // footer rows below that rule down to the last drawn row — claude's own rows
-// (mode line, statusline, task rows), never an editor's chrome, a row naming
-// its prompt-editor file or a transcript row. claude draws the box
+// (mode line, statusline, task rows), never an editor's chrome or a row naming
+// its prompt-editor file. claude draws the box
 // only while no dialog is up — a dialog replaces it — so with the box on
 // screen, nothing inside it (the draft the operator typed, a message Hadron
 // just pasted) or in its footer (the permission-mode line says "shift+tab")
@@ -28,12 +28,27 @@ const TASK_ROW_RE = /^\s{0,4}(?:❯\s{1,3})?◯\s+\S/;
 const dialogHint = (l) => !HUD_RE.test(l) && !TASK_ROW_RE.test(l) && DIALOG_HINT_RE.test(l);
 // Rows claude never draws under its box: an editor's chrome (nano's key rows
 // "^G Help  ^O Write Out" / "M-U Undo", vi's "~" filler, "-- INSERT --", its
-// '"file" 3L, 40B' message), any row naming claude's prompt-editor file (an
-// editor's title or mode line), and transcript rows (a tool call, its ⎿
-// result). One of them under a rule means the "box" above is text in
-// something else — an editor's buffer — and no composer is drawn.
-const FOREIGN_FOOTER_RE = /^(?:\^.|M-.) \S|^~$|^-- [A-Z ]+ --|^".*" \d+L, \d+B|claude-prompt-[a-f0-9-]+\.md|^[●⏺]\s|^⎿\s/;
-const foreignFooter = (l) => FOREIGN_FOOTER_RE.test((l || "").trim());
+// '"file" 3L, 40B' message) and any row naming claude's prompt-editor file (an
+// editor's title or mode line). One of them under a rule means the "box" above
+// is text in an editor's buffer and no composer is drawn. Only editor chrome is
+// listed: a statusline under the box may begin with any glyph ("● Opus | main").
+const EDITOR_CHROME_RE = /^(?:\^.|M-.) \S|^~$|^-- [A-Z ]+ --|^".*" \d+L, \d+B|claude-prompt-[a-f0-9-]+\.md/;
+export const editorChrome = (l) => EDITOR_CHROME_RE.test((l || "").trim());
+const foreignFooter = editorChrome;
+// A dialog's hint row: a row that begins with one of the hints claude draws
+// under a dialog's options, or carries one after a "·" — read with the row
+// under it joined, since a narrow pane wraps the hint row at any word ("Esc to"
+// / "cancel"). One inside the box or right under it means the "box" may be a
+// dialog's frame (options with a blank row between them read as a draft): the
+// keystroke gate holds on it (state-detector.js claudeDialogHold).
+const HINT_PHRASE = "(?:Esc to cancel|Enter to (?:select|confirm)|Tab to amend|↑\\/↓ to navigate|Use arrow keys to navigate)";
+const HINT_ROW_RE = new RegExp(`^${HINT_PHRASE}|· ${HINT_PHRASE}`);
+const HINT_HEAD_RE = new RegExp(`^${HINT_PHRASE}`);
+export const dialogHintRows = (rows) => rows.some((l, k) => {
+  if (HUD_RE.test(l || "")) return false;
+  const t = (l || "").trim(), next = (rows[k + 1] || "").trim();
+  return HINT_ROW_RE.test(t) || (!!t && !!next && HINT_HEAD_RE.test(`${t} ${next}`));
+});
 const PROMPT_RE = /^❯(?: |\u00a0|$)/;
 const FOOTER_MAX = 14;   // footer rows under the box's bottom rule
 const BOX_MAX = 60;      // rows inside the box (a long draft)

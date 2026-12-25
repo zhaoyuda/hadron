@@ -966,8 +966,14 @@ npm test
 #                            box opened — a picker between rules under "❯ /model" — and the box above is the composer), the closing rule, footer rows to the last drawn row with no dialog
 #                            hint — "shift+tab to cycle" is none, nor is a footer task row "◯ … investigate ctrl+g" — and no
 #                            row claude never draws there (an editor's chrome: nano's "^G Help" / "M-U" key rows, vi's "~",
-#                            "-- INSERT --", '"file" 2L, 40B'; a row naming the prompt-editor file; a "●" / "⎿" transcript
-#                            row): a rule pair over such rows is text in an editor's buffer, no composer; liveDialog
+#                            "-- INSERT --", '"file" 2L, 40B'; a row naming the prompt-editor file — a statusline of any shape,
+#                            "●" / "⏺" / "⎿" / "~" first included, is footer): a rule pair over such rows is text in an editor's
+#                            buffer, no composer; with no composer, the prompt-editor file named on screen and editor chrome
+#                            in the bottom 3 rows is blocked "Needs input" before any step that can read working (a buffer
+#                            holding "⎿ Waiting…" included); a dialog hint row (Esc to cancel / Enter to select|confirm /
+#                            Tab to amend / ↑/↓ to navigate, wrapped over two rows too) inside the box, or in the bottom 5 rows
+#                            with no box, holds the keystroke gate by itself (hintGuard) unless the box is the text just
+#                            pasted; the gate's parse reads a blank row between two options (optionBlock {draft}); liveDialog
 #                            = detectState's card when it reads "Needs input", else null, the dialog key hashed over the
 #                            unclipped rows both ways): claudeDialogHold,
 #                            detectState's selection / "Needs input" steps (rows inside the box only — a picker under
@@ -981,8 +987,9 @@ npm test
 #                            joined text is a hint row ("Esc to" / "cancel", "Tab to" / "amend") right under the options;
 #                            "Esc to cancel" wrapped is still the phrase for step 4; a dialog's own flags read its wrapped
 #                            rows too — the text-field flag and the "(esc)" cancel come from the option's label: its row plus
-#                            the continuation rows that are the label wrapped (the row above reached the dialog's width, read
-#                            off its rules), in a question (☐ title or ↑/↓ hint) never the description rows under an option
+#                            the continuation rows that are the label wrapped (indentation first: a row at the label's text
+#                            column whose row above reached the dialog's width, read off its rules — any other indent, a row
+#                            that alone reads "Type something…" or "(esc)", and every doubtful row is description), in a question (☐ title or ↑/↓ hint) never the description rows under an option
 #                            ("Type something to see suggestions" under option 1 is no text field), in any other dialog every
 #                            continuation row); one quoted above a
 #                            running tool is no verdict and no card (the parse guard holds it), a rule between them too: a "● Tool(" call or "⎿" row under the rule is
@@ -1023,7 +1030,16 @@ npm test
 #                            ❯ box between rules over its key rows has no composer and reads blocked "Needs input", a question
 #                            whose option 1 description says "Type something…" flags only option 3 — each as given and at 40 /
 #                            30 columns, bare and under an exchange; an empty box over claude's mode line / statusline /
-#                            "? for shortcuts" is a composer, not held); the annotation review
+#                            "? for shortcuts" is a composer, not held; fifth review: a numbered paste over a statusline "  ● Opus |
+#                            main | 58%" goes (composer, Enter not held), a question whose option 1 label nearly fills the width
+#                            over a "Type something…" description flags only option 3, nano's buffer on the prompt file holding
+#                            a ❯ prompt and "⎿ Waiting…" is blocked and held, framed options with a blank row between them over
+#                            "Esc to cancel" are held before the paste and the Enter — each as given and at 40 / 30 columns,
+#                            bare and under an exchange; generated panes (3000, seed 20261225, widths 30-120, composed from
+#                            exchange / dialog / framed list / editor / idle box fragments, hint rows wrapped, blank rows
+#                            between options): every dialog, framed list and prompt editor is held before the paste and the
+#                            Enter, an idle empty box is not held, an idle box is not held before the Enter of its own draft;
+#                            the same generator at 200k panes against a5d73e2's keystroke paths runs outside the suite); the annotation review
 #                            trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a turn on
 #                            screen (dispatchError, nothing typed) and reads the screen again 250 ms after typing, before
 #                            its Enter (a dialog up by then → dispatchError, no Enter), a retry types it once; /interrupt

@@ -466,6 +466,78 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
       ok(!!findComposer(L) && st.state === null && st.promptVisible && claudeDialogHold(L) === null, `an empty box over claude's footer "${foot.join(" / ").trim()}": composer, at the prompt, not held`);
     }
   }
+  // Fifth review (2026-12-25): the four panes, as given and re-laid at 40/30.
+  {
+    const R30 = "─".repeat(30), R40 = "─".repeat(40);
+    const status = [R30, "❯ 1. Fix the parser", "  2. Add tests", R30, "  ● Opus | main | 58%"];
+    const wide = [R40, " ☐ Search", "Which interface?", "❯ 1. Smart search box (Recommended)", "     Type something to see suggestions", "  2. Dropdown", "  3. Type something.", "Enter to select · ↑/↓ to navigate"];
+    const nanoTurn = ["GNU nano 8.4  /tmp/claude-prompt-deadbeef.md", "❯ run the deployment", "● Bash(deploy.sh)", "  ⎿  Waiting…", "^G Help       ^O Write Out", "^X Exit       ^R Read File"];
+    const gap = ["Do you want to proceed?", R24, "❯ 1. Yes", "", "  2. No", "  Esc to cancel", R24, "  ⏵⏵ accept edits on (shift+tab to cycle)"];
+    for (const W of [0, 40, 30]) for (const pad of [false, true]) {
+      const tag = `${W ? ` at ${W}` : ""}${pad ? " under an exchange" : ""}`;
+      const re = (L) => (pad ? [...PAD, ...relay(L, W, false)] : relay(L, W, false));
+      const S1 = re(status), paste = "1. Fix the parser\n2. Add tests";
+      ok(!!findComposer(S1) && claudeDialogHold(S1, { pasted: paste }) === null,
+        `a numbered paste over a statusline beginning with "●"${tag}: composer, Enter goes (${claudeDialogHold(S1, { pasted: paste })})`);
+      if (!W) {
+        const Q = re(wide), dq = parseDialog(Q);
+        ok(dq && JSON.stringify(dq.options.map((o) => !!o.text)) === "[false,false,true]",
+          `a question whose option 1 label nearly fills the width and whose description says "Type something…"${tag}: only option 3 opens a text field (${dq?.options.map((o) => !!o.text)})`);
+      }
+      const N = re(nanoTurn), sn = detectState(N);
+      ok(sn.state === "blocked" && sn.blockReason === "Needs input" && claudeDialogHold(N) === "Needs input" && claudeDialogHold(N, { pasted: "1" }) === "Needs input",
+        `nano's buffer on claude's prompt file holding a ❯ prompt and a "⎿ Waiting…" tool row${tag}: blocked "Needs input", held (got ${sn.state}/${sn.blockReason || sn.substatus?.type})`);
+      const G = re(gap);
+      ok(claudeDialogHold(G) === "Needs input" && ["1", "2", "y"].every((p) => claudeDialogHold(G, { pasted: p }) === "Needs input"),
+        `framed options with a blank row between them over "Esc to cancel"${tag}: held before the paste and before the Enter (${claudeDialogHold(G)} / ${claudeDialogHold(G, { pasted: "1" })})`);
+    }
+    // a wrapped label continues at its text column, past the description's doubt
+    const wrapped = [R30, "Which one?", "❯ 1. Smart search box with a", "     long label", "  2. Something else that is", "     Type something.", "Enter to select · ↑/↓ to navigate"];
+    const dw = parseDialog(wrapped);
+    ok(dw && dw.options[0].text === undefined && dw.options[1].text === undefined,
+      `a row holding "Type something." by itself under an option is its description: no text field (${dw?.options.map((o) => !!o.text)})`);
+    const split = [R30, "Which one?", "❯ 1. Red", "  2. Other — we will ask you, Type", "     something.", "Enter to select · ↑/↓ to navigate"];
+    const ds = parseDialog(split);
+    ok(ds && ds.options[1].text === true, `"Type something." split by the label's wrap still opens a text field (${ds?.options.map((o) => !!o.text)})`);
+  }
+  // Differential property (seeded, bounded; the 200k version vs a5d73e2 lives
+  // outside the suite): panes composed from the fragments the reviews used.
+  // A dialog (options under a hint row, or a numbered selection framed by
+  // rules) and claude's prompt editor are held; claude's box at rest with
+  // nothing live above it is not held empty, nor before the Enter of its own
+  // draft pasted.
+  {
+    let a = 20261225 >>> 0;
+    const rnd = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const ri = (x, y) => x + Math.floor(rnd() * (y - x + 1)), pick = (xs) => xs[Math.floor(rnd() * xs.length)], chance = (q) => rnd() < q;
+    const WORDS = "fix the parser add tests run deploy check build smart search box dropdown option file config update review red green blue yes no".split(" ");
+    const phrase = (x, y) => Array.from({ length: ri(x, y) }, () => pick(WORDS)).join(" ");
+    const wrapT = (text, W, first, cont) => { const out = []; let cur = first; for (const w of text.split(" ")) { const b0 = cur === first || cur === cont; if (!b0 && cur.length + 1 + w.length > W) { out.push(cur); cur = cont + w; } else cur = b0 ? cur + w : `${cur} ${w}`; } out.push(cur); return out; };
+    const ruleRows = (W) => { const k = rnd(); if (k < 0.6) return ["─".repeat(W)]; if (k < 0.8) { const c = ri(Math.max(8, W - 12), W - 1); return ["─".repeat(c), "─".repeat(W - c)]; } const side = Math.floor((W - 6) / 2); return [`${"─".repeat(side)} demo ${"─".repeat(side)}`]; };
+    const exchange = (W, calm) => { const rows = []; for (let k = ri(0, 3); k > 0; k--) { const t = rnd(); if (t < 0.25) rows.push(...wrapT(phrase(2, 12), W, "❯ ", "  ")); else if (t < 0.5) rows.push(...wrapT(phrase(3, 20), W, "● ", "  ")); else if (t < 0.7) rows.push(`● Bash(${pick(WORDS)}.sh)`, "  ⎿  Done"); else if (t < 0.85) rows.push("● Pick one:", `  1. ${phrase(1, 4)}`, `  2. ${phrase(1, 4)}`); else if (calm) rows.push(`✻ Worked for ${ri(2, 90)}s`); else rows.push(`● Bash(${pick(WORDS)}.sh)`, "  ⎿  Waiting…"); if (chance(0.5)) rows.push(""); } return rows; };
+    const HINTS = ["Esc to cancel", "Enter to select · ↑/↓ to navigate · Esc to cancel", "Enter to confirm · Esc to cancel", "Tab to amend · ctrl+g to edit"];
+    const hintRows = () => { const h = pick(HINTS), w = h.split(" "), k = ri(1, w.length - 1); return chance(0.6) ? [h] : [w.slice(0, k).join(" "), w.slice(k).join(" ")]; };
+    const optionRows = (W, numbered) => { const n = ri(2, 5), sel = ri(0, n - 1), gapRow = chance(0.15), rows = []; for (let k = 0; k < n; k++) { const head = `${k === sel ? "❯ " : "  "}${numbered ? `${k + 1}. ` : ""}`; rows.push(...wrapT(k === n - 1 && chance(0.3) ? pick(["Type something.", "No, and tell Claude what to do differently (esc)"]) : phrase(1, chance(0.2) ? 14 : 4), W, head, " ".repeat(head.length))); if (chance(0.2)) rows.push(...wrapT(phrase(2, 10), W, " ".repeat(head.length), " ".repeat(head.length))); if (gapRow && numbered && k < n - 1) rows.push(""); } return rows; };
+    const FOOT = [["  ⏵⏵ accept edits on (shift+tab to cycle)"], ["  ? for shortcuts"], ["  ● Opus | main | 58%"], ["  ⏺ ctx 40% · main"], ["  ⎿ odd statusline"], ["Opus 4.8 | ctx 58% | ~/work/demo"], ["  ~ home · Opus"], []];
+    const miss = { dialog: [], editor: [], idleEmpty: [], idleEnter: [] }; let n = 0;
+    for (let i = 0; i < 3000; i++) {
+      const W = ri(30, 120), kind = pick(["dialog", "framed", "editor", "idle", "idle"]);
+      const rows = exchange(W, kind === "idle");
+      if (kind === "dialog") { if (chance(0.5)) rows.push(...ruleRows(W)); rows.push(...wrapT(pick(["Do you want to proceed?", "Which interface?", `${phrase(3, 10)}?`]), W, "", "")); rows.push(...optionRows(W, chance(0.8))); if (chance(0.5)) rows.push(""); rows.push(...hintRows()); }
+      else if (kind === "framed") { rows.push("Do you want to proceed?", ...ruleRows(W), ...optionRows(W, true)); if (chance(0.5)) rows.push(...hintRows().map((h) => `  ${h}`)); rows.push(...ruleRows(W)); if (chance(0.6)) rows.push(...pick(FOOT)); }
+      else if (kind === "editor") { const name = `/tmp/claude-prompt-${ri(1e6, 9e6).toString(16)}.md`; if (chance(0.5)) rows.splice(0, rows.length, `  GNU nano 8.4   ${name}`, ...exchange(W, false), ...(chance(0.5) ? optionRows(W, true) : []), "", "^G Help       ^O Write Out", "^X Exit       ^R Read File"); else rows.push(...optionRows(W, true), "~", "~", `"${name}" 3L, 40B`); }
+      let draft = "";
+      if (kind === "idle") { rows.push(...ruleRows(W)); const d = rnd(); if (d < 0.3) rows.push("❯ "); else if (d < 0.65) { draft = phrase(1, 30); rows.push(...wrapT(draft, W, "❯ ", "  ")); } else { const it = Array.from({ length: ri(2, 4) }, (_, k) => `${k + 1}. ${phrase(1, 6)}`); draft = it.join("\n"); it.forEach((x, k) => rows.push(...wrapT(x, W, k ? "  " : "❯ ", "  "))); } rows.push("─".repeat(W), ...pick(FOOT)); }
+      const L = [...rows, ...Array.from({ length: ri(0, 4) }, () => "")]; n++;
+      const pre = claudeDialogHold(L), enter = claudeDialogHold(L, { pasted: draft || "hello there" });
+      const note = (k) => miss[k].length < 3 && miss[k].push(`W${W}:\n${L.join("\n")}`);
+      if ((kind === "dialog" || kind === "framed") && (!pre || !enter)) note("dialog");
+      if (kind === "editor" && (!pre || !enter)) note("editor");
+      if (kind === "idle" && !draft && pre) note("idleEmpty");
+      if (kind === "idle" && draft && enter) note("idleEnter");
+    }
+    for (const [k, v] of Object.entries(miss)) ok(v.length === 0, `generated panes (${n}, seed 20261225): ${k} ${v.length ? `misread, e.g.\n${v[0]}` : "all read right"}`);
+  }
   // The card's key is the one liveDialog (the answer route) computes: two
   // options that differ only past the row clip (MAX_ROW) are two dialogs.
   const mk = (c) => ["Do you want to proceed?", " ❯ 1. Yes", "   2. " + "e\u0301".repeat(500) + c, " Esc to cancel"];
