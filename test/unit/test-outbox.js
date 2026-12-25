@@ -70,8 +70,11 @@ for (const [to, from] of [["model.txt", "blocked-model-issue.txt"], ["ratelim.tx
   writeFileSync(join(T, "window.txt"), gp.replace("the request was rate limited · send a message to retry", "usage limit reached · send a message after it resets to continue automatic retries"));
   writeFileSync(join(T, "windowdraft.txt"), gp.replace("the request was rate limited · send a message to retry", "usage limit reached · send a message after it resets to continue automatic retries").replace(/^❯[ \u00a0]$/m, "❯ half-typed thought"));
   writeFileSync(join(T, "login.txt"), gp.replace(/^.*Goal paused.*$/m, "● Please run /login · API Error: 401"));
-  // claude's "You've hit your session limit · resets …" screen (test-state-eval fixture).
-  writeFileSync(join(T, "session.txt"), readFileSync(new URL("./fixtures/state-detector/blocked-session-limit.txt", import.meta.url), "utf-8").split("\n").filter((l) => l.trim()).slice(-14).join("\n") + "\n");
+  // claude's "You've hit your session limit · resets …" screen (test-state-eval fixture),
+  // its reply quoting a permission menu: a menu above claude's box is transcript,
+  // no dialog — the reset delivery is not held for it.
+  writeFileSync(join(T, "session.txt"), readFileSync(new URL("./fixtures/state-detector/blocked-session-limit.txt", import.meta.url), "utf-8").split("\n").filter((l) => l.trim()).slice(-14)
+    .flatMap((l) => l === "● Reading the module first." ? [l, "  The menu showed:", "  ❯ 1. Yes", "    2. No", "  Esc to cancel"] : [l]).join("\n") + "\n");
 }
 // claude's Bash permission dialog (the blocked-dialog-bash-v2 shape) — what the
 // fixture paints on a DIALOG line, pinned at the bottom like claude does.

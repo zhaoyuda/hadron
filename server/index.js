@@ -24,7 +24,6 @@ import { collectProvenance } from "./provenance.js";
 import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, readTranscriptFiles, filesWire, FILES_CHUNK_BYTES, FILES_MAX_LINE, FILES_CORE } from "./transcript.js";
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
 import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots, homeRule, cwdGrants, spawnCwdShape, openRegular, readRegular, FILE_READ_MAX } from "./file-jail.js";
-import { parseDialog } from "./dialog.js";
 import { liveDialog } from "./composer.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
 import { detectCodexState, codexPasteHold, codexIsUp, codexStore, resolveCodex } from "./codex-state.js";
@@ -3176,7 +3175,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, sendNow = false, usa
       const dialogHold = !cursor && lines ? claudeDialogHold(lines) : null;
       if (usage) usageHold = !lines ? "the pane could not be captured"
         : behind ? "an earlier message is still queued"
-        : dialogHold || parseDialog(lines) ? "a dialog is on screen"
+        : dialogHold ? "a dialog is on screen"
         : !usageScreen(lines, s.usageWindow) ? "the pane no longer shows the usage limit"
         : !(await atClaudePrompt(tmuxName)) ? "claude's empty prompt is not on screen (a draft in its box, an editor, or the prompt off screen)"
         : await turnOnScreen(tmuxName, lines) ? "a turn or a retry is running"

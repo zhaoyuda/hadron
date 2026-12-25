@@ -45,6 +45,10 @@ export function findComposer(lines) {
         // between is the short rest of that rule wrapped (a border wider than
         // the pane) — any other row there is inside something else's frame
         const top = isRule(lines[p - 1]) ? p - 1 : isRule(lines[p - 2]) && /^─+$/.test(lines[p - 1] || "") ? p - 2 : -1;
+        // a frame whose top rule closes a box with a ❯ row of its own (a
+        // picker claude draws between rules under "❯ /model"): the box above
+        // is the composer, this one is what it opened
+        if (top >= 1 && PROMPT_RE.test(lines[top - 1] || "") && isRule(lines[top - 2])) break;
         if (top >= 0) return { top, prompt: p, bottom: b, end };
         break;
       }

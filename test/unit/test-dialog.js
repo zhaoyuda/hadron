@@ -302,21 +302,28 @@ console.log("1c. verdict, card and keystroke gates agree (review 2026-12-25)");
   };
   const quoted = ["● The captured menu looks like this:", "  ❯ 1. Yes", "    2. No", "  Esc to cancel"];
   const cases = [
-    // [name, lines, state, substatus | null, options | undefined, "bare"]
-    // "bare": not read under an earlier exchange — with no box drawn, the
-    // earlier "❯ earlier prompt" row is taken for the prompt and the quoted
-    // menu under it reads as the question (as it did before this review).
+    // [name, lines, state, substatus | null, options | undefined]
+    // every case is read alone and under an earlier exchange (PAD)
     ["a picker right under a \"❯ /x\" box, no hint row", [R, "❯ /x", R, "❯ 1. Red", "  2. Green", "  3. Blue"], "blocked", null, 3],
     ["a numbered dialog between two rules, \"❯ 2.\" selected, no hint row", ["Do you want to proceed?", R, "  1. Yes", "❯ 2. No", R], "blocked", null, 2],
     ["…with a statusline under its lower rule", ["Do you want to proceed?", R, "  1. Yes", "❯ 2. No", R, "  Opus 4.8  |  ctx 58%"], "blocked", null, 2],
     ["a numbered draft in the box, a task row naming \"ctrl+g\" under it", [R, "❯ 1. fix the parser", "  2. add tests", R, "  ◯ investigate ctrl+g binding 2/3 agents done"], "working", "agents"],
-    ["a quoted menu with a thinking row under it", [...quoted, "", "✢ Thinking… (12s · 856 tokens)"], "working", "thinking", undefined, "bare"],
-    ["a quoted menu, a rule, then a running Bash", [...quoted, R, "● Bash(sleep 60)", "  ⎿  Running… (4s · timeout 2m)"], "working", "tool", undefined, "bare"],
+    ["a quoted menu with a thinking row under it", [...quoted, "", "✢ Thinking… (12s · 856 tokens)"], "working", "thinking"],
+    ["a quoted menu, a rule, then a running Bash", [...quoted, R, "● Bash(sleep 60)", "  ⎿  Running… (4s · timeout 2m)"], "working", "tool"],
     ["a numbered draft with a blank row in the box", [R, "❯ 1. fix the parser", "", "  2. add tests", R], null, null],
     ["an old ❯ prompt above a running tool, the live box's lower rule not drawn", [R, "❯ run the tests", "", "● Bash(npm test)", "  ⎿  Running… (3s)", R, "❯ "], "working", "tool"],
     ["a banner over a box whose borders wrapped", ["  2 local agents still running", "─".repeat(32), "─".repeat(13), "❯ ", "─".repeat(32), "─".repeat(13)], "working", "agents"],
     ["a background wait over a box whose borders wrapped", ["  Waiting for 2 background agents to finish", "─".repeat(32), "─".repeat(13), "❯ ", "─".repeat(32), "─".repeat(13)], "working", "agents"],
     ["a session limit right over a labelled top border", ["● You've hit your session limit · resets 4:50pm (UTC)", "──── refactor-auth ────────────────", "❯ ", "───────────────────────────────────"], "blocked", null],
+    // second review (2026-12-25)
+    ["a picker between rules under a \"❯ /x\" box, statusline under it", [R, "❯ /x", R, "❯ 1. Red", "  2. Green", "  3. Blue", R, "  Opus 4.8 | ctx 58%"], "blocked", null, 3],
+    ["a WebFetch dialog with wrapped option labels, \"(esc)\" on the last row", ["❯ fetch the documentation", "● Fetch(https://docs.example.com)", R, " Fetch", " Do you want to allow Claude to fetch this content?", " ❯ 1. Yes", "   2. Yes, and don't ask", "      again for", "      docs.example.com", "   3. No, and tell Claude", "      what to do differently", "      (esc)"], "blocked", null, 3],
+    ["a reply naming claude's prompt-editor file over an empty box", ["● The temporary editor file was /tmp/claude-prompt-deadbeef.md.", "✻ Worked for 4s · done 6:01 PM", R, "❯ ", R], null, null],
+    ["a draft naming claude's prompt-editor file", ["● Done.", R, "❯ open /tmp/claude-prompt-deadbeef.md again", R], null, null],
+    ["a quoted menu under the operator's prompt, a thinking row under it", ["❯ explain the permission menu", ...quoted, "", "✢ Thinking… (12s · 856 tokens)"], "working", "thinking"],
+    ["…a rule and a running Bash under it", ["❯ explain the permission menu", ...quoted, R, "● Bash(sleep 60)", "  ⎿  Running… (4s · timeout 2m)"], "working", "tool"],
+    ["a quoted menu above a session limit", ["● The menu showed:", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", "● You've hit your session limit · resets 4:50pm (UTC)", R, "❯ ", R], "blocked", null],
+    ["a banner over a box whose labelled top border wrapped", ["  2 local agents still running", "──── session ────────────────────", "────────", "❯ ", R, "  Opus 4.8 | ctx 58%"], "working", "agents"],
     ["a \"* item…\" bullet above the turn's \"Worked for\" row", ["● Here is the remaining checklist:", "* Deploy to staging…", "✻ Worked for 4s · done 6:01 PM", R, "❯ ", R], null, null],
   ];
   for (const [name, L0, state, sub, nopts, bare] of cases) for (const [tag, L] of [["", L0], ...(bare ? [] : [[" (under an earlier exchange)", [...PAD, ...L0]]])]) {
@@ -324,6 +331,35 @@ console.log("1c. verdict, card and keystroke gates agree (review 2026-12-25)");
     const okState = s.state === state && (sub === null || s.substatus?.type === sub) && (nopts === undefined || s.dialog?.options.length === nopts);
     ok(okState && agree(L), `${name}${tag}: ${state}${sub ? `/${sub}` : ""}${nopts ? ` with ${nopts} options` : ""}, gates agree (got ${s.state}/${s.substatus?.type ?? "-"}${s.dialog ? ` card ${s.dialog.options.length}` : ""}, hold ${claudeDialogHold(L)}, live ${liveDialog(L) ? "card" : "null"})`);
   }
+  // Every dialog claude draws holds both gates: the captured fixtures as they
+  // are, and re-laid at 50 and 40 columns the way claude wraps them (an
+  // option's label continues under itself, indented past "N. "; other rows
+  // keep their indent), plain and with every option label made long.
+  const wrapWords = (text, width) => {
+    const out = []; let cur = "";
+    for (const w of text.split(/ +/)) { if (!cur) cur = w; else if ((cur + " " + w).length <= width) cur += " " + w; else { out.push(cur); cur = w; } }
+    if (cur) out.push(cur);
+    return out;
+  };
+  const relay = (lines, W, long) => lines.flatMap((l0) => {
+    let l = l0.trimEnd();
+    if (/^\s*[─━╌]{8,}\s*$/.test(l)) return [l.trim()[0].repeat(W)];
+    const m0 = l.match(/^(\s*(?:❯\s*)?\d+\.\s+)(.*)$/);
+    if (m0 && long && !/Type something/.test(m0[2])) l = m0[1] + m0[2] + " and remember this choice for every later request here";
+    const m = l.match(/^(\s*(?:❯\s*)?\d+\.\s+)(.*)$/);
+    const prefix = m ? m[1] : l.match(/^\s*/)[0], body = m ? m[2] : l.trim();
+    if (l.length <= W || !body) return [l];
+    const parts = wrapWords(body, W - prefix.length);
+    return [prefix + parts[0], ...parts.slice(1).map((p) => " ".repeat(prefix.length) + p)];
+  });
+  const dialogFixtures = readdirSync(FIXDIR).filter((f) => /^blocked-dialog-.*\.txt$/.test(f)).map((f) => f.slice(0, -4)).sort();
+  const misses = [];
+  for (const name of dialogFixtures) for (const [W, long] of [[0, false], [50, false], [40, false], [50, true], [40, true]]) {
+    const L = W ? relay(fixture(name), W, long) : fixture(name);
+    const h = claudeDialogHold(L), d = liveDialog(L);
+    if (h !== "Needs input" || !d) misses.push(`${name}${W ? ` @${W}${long ? " long" : ""}` : ""} (hold ${h}, live ${d ? "card" : "null"})`);
+  }
+  ok(dialogFixtures.length >= 9 && misses.length === 0, `every blocked-dialog fixture (${dialogFixtures.length}), as captured and re-laid at 50/40 columns, holds claudeDialogHold and liveDialog${misses.length ? ` — misses: ${misses.join("; ")}` : ""}`);
   // The card's key is the one liveDialog (the answer route) computes: two
   // options that differ only past the row clip (MAX_ROW) are two dialogs.
   const mk = (c) => ["Do you want to proceed?", " ❯ 1. Yes", "   2. " + "e\u0301".repeat(500) + c, " Esc to cancel"];

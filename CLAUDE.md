@@ -872,7 +872,8 @@ npm test
 #                            the count; idle/done forgets it all; a held attempt never counts. Under the pane lock the attempt is re-judged:
 #                            usageReady again (a block that changed while it waited for the lock → back to queued, nothing typed — proven with
 #                            HADRON_TEST_USAGE_PICK_HOLD, a file whose existence holds the picked delivery inside the lock while the test flips the
-#                            pane to Login needed), then the FRESH capture: still the same kind of usage-window screen, no dialog, claude's empty ❯
+#                            pane to Login needed), then the FRESH capture: still the same kind of usage-window screen, no dialog (claudeDialogHold — a
+#                            reply above claude's box quoting a permission menu is transcript: 2g's session-limit screen carries one), claude's empty ❯
 #                            (a draft holds it, nothing joined), no turn or "Retrying in" banner (the anchored RETRYING_RE, retryBannerLine), nothing
 #                            queued ahead; a hold is s.usageHold {reason, since} (runtime), retried every 2 s; a queued switch (/model, /effort —
 #                            idle-only, judged first during the block) as the dispatcher's next while the head message is due is a hold too
@@ -955,7 +956,8 @@ npm test
 #                            in between gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`; claude's input
 #                            box is never a dialog (server/composer.js findComposer: a column-0 ❯ row under a ──── rule —
 #                            or two rows under it when the row between is the short rest of that rule wrapped —, its
-#                            two-space continuation rows, the closing rule, footer rows to the last drawn row with no dialog
+#                            two-space continuation rows (a frame whose top rule closes a box of its own ❯ row is what that
+#                            box opened — a picker between rules under "❯ /model" — and the box above is the composer), the closing rule, footer rows to the last drawn row with no dialog
 #                            hint — "shift+tab to cycle" is none, nor is a footer task row "◯ … investigate ctrl+g"; liveDialog
 #                            = detectState's card when it reads "Needs input", else null, the dialog key hashed over the
 #                            unclipped rows both ways): claudeDialogHold,
@@ -964,22 +966,31 @@ npm test
 #                            included, is the draft for the state, the card and the keystroke gates alike — the bare
 #                            parseDialog alone still sees a list), /interrupt and the answer route skip it; the task HUD's
 #                            "↑/↓ to select · Enter to view" row in the footer is no dialog hint (HUD_RE); claudeDialogHold
-#                            counts a parsed dialog only at the bottom of the pane (dialogAtBottom — one quoted above a
+#                            counts a parsed dialog only at the bottom of the pane (dialogAtBottom — a wrapped option's
+#                            continuation rows ("(esc)") and a hint row's wrapped rest ("to cancel") are the dialog's own
+#                            rows; one quoted above a
 #                            running tool is no hold, a rule between them too: a "● Tool(" call or "⎿" row under the rule is
-#                            transcript; a list or a dialog phrase above the turn's spinner row is never the question), so text the paste
+#                            transcript; a list or a dialog phrase above the turn's spinner row is never the question; with
+#                            no composer, a ❯ row findBox finds unframed is an old prompt and a spinner or running-tool row
+#                            under it is the live turn; the prompt-editor file name counts only in the bottom two rows with
+#                            no box on screen — a reply or a draft naming it is text; the usage-reset delivery is held by the
+#                            same claudeDialogHold), so text the paste
 #                            just put in the box — wrapped, multi-line, starting "1. ", quoting a dialog — is no hold: with
 #                            `composer` as the fixture's first screen (box + bypass footer, wrapped echo, SUBMIT logged
 #                            base64) each such text via outbox auto, legacy /message and attributed `hadron message` is
 #                            submitted exactly once, and left in the box (enter:false) it reads idle with no card (unit 1b:
 #                            the same on spliced captures, every blocked-dialog-*-v2 fixture still a dialog, an earlier
 #                            "❯ 1. …" prompt or a reply quoting a dialog above an empty box no hold; unit 1c: verdict, card
-#                            and both gates agree on twelve review shapes, bare and under an earlier exchange — a picker
+#                            and both gates agree on twenty review shapes, each alone and under an earlier exchange — a picker
 #                            under "❯ /x" with no hint row and a numbered dialog between two rules ("❯ 2." selected) are
 #                            blocked with their cards; a numbered draft (a blank row in it, or a task row naming ctrl+g under
 #                            the box) is the draft; an open live box ends findBox's search (an older ❯ above is history); a
 #                            wrapped top border is skipped above the box (its banner / wait rows read); a session limit over
 #                            a labelled top border is Usage limit; a "* item…" row above a "✻ Worked for 4s · done …" row
-#                            is no spinner); the annotation review
+#                            is no spinner; a wrapped WebFetch dialog, a picker between rules under "❯ /x" over a statusline,
+#                            a quoted menu under the operator's prompt with a thinking / running-tool row under it, a banner
+#                            over a wrapped labelled top border; every blocked-dialog fixture as captured and re-laid at 50
+#                            and 40 columns, plain and with long option labels, holds claudeDialogHold and liveDialog); the annotation review
 #                            trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a turn on
 #                            screen (dispatchError, nothing typed) and reads the screen again 250 ms after typing, before
 #                            its Enter (a dialog up by then → dispatchError, no Enter), a retry types it once; /interrupt

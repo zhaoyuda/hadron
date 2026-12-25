@@ -692,16 +692,27 @@ const DIALOG_CHROME_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|
 // call "● Bash(…)" or its "⎿" result row is transcript), or
 // chrome-shaped rows with no rule. A ❯ or "!" row in that chrome is a composer
 // (a draft the input box encloses never reaches here: parseDialog drops it).
+const HINT_WORD = "[\\w+/↑↓-]+";
+const HINT_REST_RE = new RegExp(`^(?:(?:${HINT_WORD} )?to [a-z]+(?: [a-z]+)?)(?: · (?:${HINT_WORD} )?to [a-z]+(?: [a-z]+)?)*$`);
 function dialogAtBottom(rawLines, dialog) {
   const isDialogRow = (t) => {
     if (dialog.hints.some((h) => h.trim() === t)) return true;
     const opt = t.replace(/^❯\s*/, "").match(/^(\d+)\.\s+(.*)$/);
-    return !!opt && dialog.options.some((o) => o.n === Number(opt[1]));
+    if (opt) return dialog.options.some((o) => o.n === Number(opt[1]));
+    // a wrapped option's continuation row: words of that option's detail
+    return dialog.options.some((o) => o.detail && (" " + o.detail + " ").includes(" " + t + " "));
   };
   let i = rawLines.length - 1;
   const up = () => { while (i >= 0 && !rawLines[i].trim()) i--; return i >= 0 ? rawLines[i].trim() : null; };
   let t = up();
   if (t === null) return false;
+  // the hint row wrapped at a narrow pane: its rest ("to cancel") under it
+  if (HINT_REST_RE.test(t)) {
+    const keep = i; i--;
+    const above = up();
+    if (above !== null && dialog.hints.some((h) => h.trim() === above)) return true;
+    i = keep; t = rawLines[i].trim();
+  }
   if (isDialogRow(t)) return true;
   let rows = 0, rule = false;
   const chrome = [];
@@ -716,10 +727,11 @@ function dialogAtBottom(rawLines, dialog) {
   return t !== null && isDialogRow(t);
 }
 
-// claude: is a dialog up — one Enter (or a digit) would answer it? Either the
-// dialog parser reads one, or the detector reads the screen as blocked on
-// input ("Needs input": a permission / selection prompt, a question, the
-// prompt editor). An API-error block (Usage limit, Model unavailable, …) is
+// claude: is a dialog up — one Enter (or a digit) would answer it? The
+// detector reads the screen as blocked on input ("Needs input": a parsed
+// dialog at the bottom of the pane outside the composer — detectState's
+// first step, before anything else is read —, a selection prompt, a
+// question, the prompt editor). An API-error block (Usage limit, Model unavailable, …) is
 // no dialog: typing at claude's prompt is how it is left. Shared by every
 // path that types into a claude pane: the outbox, legacy /message, the review
 // trigger, autostart — before the paste and again before the Enter.
@@ -854,7 +866,23 @@ export function detectState(rawLines, opts = {}) {
   }
 
   // 3c. The stale candidate (decided in step 5).
-  const staleWorking = staleIndicator(above, hasPrompt);
+  let staleWorking = staleIndicator(above, hasPrompt);
+
+  // 3d. No composer, and the ❯ row findBox settled on is not one closed by
+  // rules on both sides (`loose`: an old prompt of the transcript): the turn's
+  // own rows under it are the live turn — a tool executing decides at once, a
+  // spinner row is the stale candidate, and a list above either is a reply
+  // quoting one.
+  if (!composer && box.loose) {
+    const below = [];
+    for (let i = promptIdx + 1; i < end; i++) if (rawLines[i].trim()) below.push(rawLines[i]);
+    for (let i = below.length - 1; i >= 0; i--) {
+      if (TOOL_WAITING_RE.test(below[i]) || TOOL_RUNNING_RE.test(below[i])) {
+        return { state: "working", promptVisible: hasPrompt, stale: false, substatus: { type: "tool", tool: _findToolName(below, i) } };
+      }
+    }
+    if (!staleWorking) staleWorking = staleIndicator(below, hasPrompt);
+  }
 
   // ── Step 4: A question claude is asking ──
   // 4a. Selection prompt (❯ 1. Option text) in the last 5 drawn rows.
@@ -945,9 +973,11 @@ export function detectState(rawLines, opts = {}) {
   if (staleWorking) return { ...staleWorking, asked };
 
   // ── Step 6: Other blocks ──
-  // 6c. Prompt editor (vi editing /tmp/claude-prompt-*.md)
-  const allText = rawLines.join("\n");
-  if (PROMPT_EDITOR_RE.test(allText)) {
+  // 6c. Prompt editor (vi editing /tmp/claude-prompt-*.md) off the alternate
+  // screen: the file name in the editor's status / message line — the bottom
+  // two drawn rows — with no composer on screen. The name in a reply or in a
+  // draft the box holds is text.
+  if (!composer && !hasPrompt && rawLines.slice(Math.max(0, end - 2), end).some((l) => PROMPT_EDITOR_RE.test(l))) {
     return { state: "blocked", blockReason: "Needs input", substatus: null };
   }
 
@@ -1112,12 +1142,12 @@ function findBox(rawLines, end) {
   let lastRule = -1;
   for (let i = end - 1; i >= Math.max(0, end - 15); i--) if (isRuleRow(rawLines[i].trim())) { lastRule = i; break; }
   if (promptIdx >= 0) {
-    if (lastRule > promptIdx) return { promptIdx, top: lastRule, chromeFrom: lastRule + 1 };
+    if (lastRule > promptIdx) return { promptIdx, top: lastRule, chromeFrom: lastRule + 1, loose: true };
     let top = promptIdx;
     for (let j = promptIdx - 1; j >= Math.max(0, promptIdx - 2); j--) if (isRuleRow(rawLines[j].trim())) { top = j; break; }
     let chromeFrom = end;
     if (top < promptIdx) for (let j = promptIdx + 1; j < end; j++) if (FOOTER_ROW_RE.test(rawLines[j]) || TASK_ROW_RE.test(rawLines[j])) { chromeFrom = j; break; }
-    return { promptIdx, top, chromeFrom };
+    return { promptIdx, top, chromeFrom, loose: true };
   }
   if (lastRule >= 0) return { promptIdx, top: lastRule, chromeFrom: lastRule + 1 };
   return { promptIdx, top: end, chromeFrom: Math.max(0, end - 15) };
@@ -1157,7 +1187,8 @@ function liveRowsAboveBox(rawLines, top) {
   let need = null;
   let seen = false; // any row read yet: an [Image #N] row counts only directly above the box
   // a top border wider than the pane wraps: its other segment is the row above
-  while (top > 0 && RULE_ROW_RE.test(rawLines[top - 1].trim())) top--;
+  // (the first segment may carry the session's label)
+  while (top > 0 && isRuleRow(rawLines[top - 1].trim())) top--;
   for (let i = top - 1; i >= Math.max(0, top - 24); i--) {
     const line = rawLines[i].trimEnd();
     if (TODO_COL0_RE.test(line)) { if (need && !(need.wrap === 2)) break; need = null; seen = true; continue; }
