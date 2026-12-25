@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -22,6 +23,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -41,10 +43,10 @@ import android.widget.TextView;
  * Hadron on Android: one WebView on the server's phone page (<server>/m).
  * Nothing here knows about agents; every feature is the web page.
  *
- * The first run (and any page load that fails) shows the server screen. The
- * address typed there is loaded as typed once (a ?token=… in it reaches the
- * server, which answers with its session cookie); only scheme://host[:port]/path
- * is stored, never the query. Nothing is logged: no URL, no token.
+ * The first run (and any page load that fails) shows the server screen. Only
+ * scheme://host[:port]/path of the typed address is loaded and stored, never a
+ * query or fragment; the page's own #fragment is remembered on pause and
+ * reopened. Nothing is logged: no URL, no token.
  */
 public class MainActivity extends Activity {
     private static final int BG = 0xFF0D1117;
@@ -54,6 +56,9 @@ public class MainActivity extends Activity {
     private static final int PICK_FILE = 1;
     private static final String PREFS = "hadron";
     private static final String KEY_URL = "serverUrl";
+    private static final String KEY_FRAG = "pageFragment";  // encoded #fragment of the open /m page
+    private static final long RETRY_MS = 3000;
+    private static final long CRASH_LOOP_MS = 10000;
 
     private FrameLayout root;
     private WebView web;
@@ -61,7 +66,11 @@ public class MainActivity extends Activity {
     private EditText urlField;
     private TextView errorText;
     private Uri server;                 // the stored page address (no query); null until set
-    private boolean clearHistoryOnLoad; // drop the typed address (and its query) from history
+    private boolean loading;            // a page load is under way and has not failed
+    private boolean pageFinished;       // the /m page finished loading for the current load
+    private boolean retryLeft;          // one automatic retry left for the current load
+    private long lastCrashReload;       // elapsedRealtime of the last reload after a renderer crash
+    private final Runnable retry = () -> load(false);
     private ValueCallback<Uri[]> fileCallback;
 
     @Override
@@ -81,7 +90,7 @@ public class MainActivity extends Activity {
         String saved = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_URL, null);
         server = saved == null ? null : Uri.parse(saved);
         if (server == null) showSetup(null);
-        else open(server.toString());
+        else load(true);
     }
 
     // ---- WebView -----------------------------------------------------------
@@ -107,38 +116,62 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri u = req.getUrl();
-                if (sameOrigin(u)) return false;
-                openExternally(u);
+                if (!req.isForMainFrame()) {
+                    if (sameOrigin(u)) return false;
+                    openExternally(u);
+                    return true;
+                }
+                if (isPage(u)) return false;
+                if (!pageFinished) {
+                    // a redirect before /m ever showed: opening it elsewhere would leave a blank page
+                    loadFailed("The server redirected to " + (sameOrigin(u) ? u.getPath() : u.getHost()), false);
+                    return true;
+                }
+                openExternally(u); // another origin, or another path on the server
                 return true;
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (clearHistoryOnLoad && !"about:blank".equals(url)) {
-                    clearHistoryOnLoad = false;
-                    view.clearHistory();
+                if (loading && !pageFinished && isPage(Uri.parse(url))) {
+                    pageFinished = true;
+                    view.clearHistory(); // drop about:blank entries left by a failed load
                 }
                 CookieManager.getInstance().flush();
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                if (req.isForMainFrame()) failed(String.valueOf(err.getDescription()));
+                if (req.isForMainFrame()) loadFailed(String.valueOf(err.getDescription()), true);
             }
 
             @Override
             public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse res) {
                 if (req.isForMainFrame()) {
                     int code = res.getStatusCode();
-                    failed("The server answered HTTP " + code
-                        + (code == 403 ? " — is this host name allowed by the server (HADRON_ALLOWED_HOSTS)?" : ""));
+                    loadFailed("The server answered HTTP " + code
+                        + (code == 403 ? " — is this host name allowed by the server (HADRON_ALLOWED_HOSTS)?" : ""),
+                        code >= 500);
                 }
             }
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError err) {
                 handler.cancel();
-                if (sameOrigin(Uri.parse(err.getUrl()))) failed("The server's certificate was refused.");
+                if (sameOrigin(Uri.parse(err.getUrl()))) loadFailed("The server's certificate was refused.", false);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (view != web) return true; // already replaced
+                rememberFragment();
+                replaceWebView();
+                long now = SystemClock.elapsedRealtime();
+                boolean again = lastCrashReload != 0 && now - lastCrashReload < CRASH_LOOP_MS;
+                if (server == null || setup.getVisibility() == View.VISIBLE) showSetup(null);
+                else if (again) showSetup("The page stopped again right after reopening. Connect to try once more.");
+                else { lastCrashReload = now; load(true); }
+                return true;
             }
         });
 
@@ -170,6 +203,11 @@ public class MainActivity extends Activity {
             && port(u) == port(server);
     }
 
+    /** The stored page itself: same origin and exactly its path. */
+    private boolean isPage(Uri u) {
+        return sameOrigin(u) && server.getPath() != null && server.getPath().equals(u.getPath());
+    }
+
     private static boolean eq(String a, String b) {
         return a != null && a.equalsIgnoreCase(b);
     }
@@ -190,16 +228,53 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void open(String url) {
+    /** Load the stored page with the remembered #fragment; one automatic retry when asked. */
+    private void load(boolean withRetry) {
+        root.removeCallbacks(retry);
         hideSetup();
-        clearHistoryOnLoad = true;
-        web.loadUrl(url);
+        loading = true;
+        pageFinished = false;
+        retryLeft = withRetry;
+        String frag = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_FRAG, null);
+        web.loadUrl(server.buildUpon().clearQuery().encodedFragment(frag).build().toString());
     }
 
-    private void failed(String why) {
+    /** A main-frame failure: retry once after RETRY_MS when it may pass, else the server screen. */
+    private void loadFailed(String why, boolean mayPass) {
+        if (!loading) return; // this load already failed
+        loading = false;
         web.stopLoading();
         web.loadUrl("about:blank");
+        if (mayPass && retryLeft) {
+            retryLeft = false;
+            root.postDelayed(retry, RETRY_MS);
+            return;
+        }
         showSetup(why);
+    }
+
+    /** Keep the open page's #fragment (same-origin /m only) for the next start. */
+    private void rememberFragment() {
+        if (!pageFinished || setup.getVisibility() == View.VISIBLE) return; // keep what was stored
+        String url = web.getUrl();
+        Uri u = url == null ? null : Uri.parse(url);
+        SharedPreferences.Editor e = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        if (u != null && isPage(u) && u.getEncodedFragment() != null) e.putString(KEY_FRAG, u.getEncodedFragment());
+        else e.remove(KEY_FRAG);
+        e.apply();
+    }
+
+    /** After a renderer crash: a fresh WebView in the old one's place, under the server screen. */
+    private void replaceWebView() {
+        int at = root.indexOfChild(web);
+        root.removeView(web);
+        web.destroy();
+        web = new WebView(this);
+        web.setBackgroundColor(BG);
+        configureWebView();
+        root.addView(web, at, match());
+        loading = false;
+        pageFinished = false;
     }
 
     @Override
@@ -226,8 +301,7 @@ public class MainActivity extends Activity {
         box.addView(title);
 
         TextView help = text("The address of the Hadron server, reachable from this phone "
-            + "(for example over your tailnet). Paste it with ?token=… if the server asks for one; "
-            + "only the address is kept.", 14, FG2);
+            + "(for example over your tailnet).", 14, FG2);
         help.setPadding(0, dp(8), 0, dp(16));
         box.addView(help);
 
@@ -237,7 +311,7 @@ public class MainActivity extends Activity {
         urlField.setTextColor(FG);
         urlField.setSingleLine(true);
         urlField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        urlField.setImeOptions(EditorInfo.IME_ACTION_GO);
+        urlField.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         urlField.setOnEditorActionListener((v, action, ev) -> {
             boolean enter = ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN;
             if (action == EditorInfo.IME_ACTION_GO || enter) { connect(); return true; }
@@ -259,6 +333,8 @@ public class MainActivity extends Activity {
     }
 
     private void showSetup(String error) {
+        root.removeCallbacks(retry);
+        loading = false;
         if (server != null && urlField.getText().length() == 0) urlField.setText(server.toString());
         errorText.setText(error == null ? "" : error);
         errorText.setVisibility(error == null ? View.GONE : View.VISIBLE);
@@ -283,12 +359,13 @@ public class MainActivity extends Activity {
         if (u.getHost() == null || u.getHost().isEmpty()) { showSetup("That is not a web address."); return; }
         String path = u.getPath();
         if (path == null || path.isEmpty() || path.equals("/")) path = "/m";
-        Uri load = u.buildUpon().path(path).fragment(null).build();         // keeps a ?token=… for this one load
-        Uri keep = load.buildUpon().clearQuery().build();                    // what is stored
+        Uri keep = u.buildUpon().path(path).clearQuery().fragment(null).build(); // never a query or fragment
+        SharedPreferences.Editor e = getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_URL, keep.toString());
+        if (!keep.equals(server)) e.remove(KEY_FRAG); // another server: the remembered page does not apply
+        e.apply();
         server = keep;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_URL, keep.toString()).apply();
-        urlField.setText(keep.toString());                                   // the token leaves the field too
-        open(load.toString());
+        urlField.setText(keep.toString());
+        load(false);
     }
 
     // ---- Window insets -----------------------------------------------------
@@ -323,6 +400,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        rememberFragment();
         web.onPause();
         CookieManager.getInstance().flush();
     }
@@ -336,6 +414,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (fileCallback != null) { fileCallback.onReceiveValue(null); fileCallback = null; }
+        root.removeCallbacks(retry);
         root.removeView(web);
         web.destroy();
         super.onDestroy();

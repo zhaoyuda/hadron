@@ -16,7 +16,8 @@ platform android-35; `core-lambda-stubs.jar` from build-tools lets javac compile
 lambdas, d8 desugars them). It prints the badging facts and copies the signed APK
 back. The signing key is a debug keystore made on the first build at
 `C:\src\hadron-android\keystore\debug.keystore` and kept there (the same key lets a
-new build install over the old one); it is not in git.
+new build install over the old one); it is not in git. That keystore exists only on the
+PC at `C:\src\hadron-android\keystore` — losing it means an uninstall before the next update.
 
 Version: `android:versionName` / `versionCode` in `AndroidManifest.xml`. Icon:
 `python3 shell/android/make-icon.py` regenerates the adaptive-icon foreground from
@@ -25,20 +26,25 @@ Version: `android:versionName` / `versionCode` in `AndroidManifest.xml`. Icon:
 ## First run and the server address
 
 The first launch asks for the server address, e.g. `https://host.example` (`/m` is
-added when no path is given). HTTPS only. The address is loaded as typed once —
-paste it with `?token=…` if you have one — and only `scheme://host[:port]/path` is
-stored (SharedPreferences), never the query. Today's server needs no token for the
-page itself: `GET /m` answers with the workspace token in the page
-(`window.HADRON_TOKEN`) and sets its HttpOnly session cookie to anyone the server's
-Host guard lets in, so on a tailnet host the bare address is enough.
+added when no path is given). HTTPS only. Only `scheme://host[:port]/path` is loaded
+and stored (SharedPreferences); a query or fragment typed with it is dropped. `GET /m`
+answers with the workspace token in the page (`window.HADRON_TOKEN`) and sets its
+HttpOnly session cookie for anyone the server's Host guard lets in, so on a tailnet
+host the bare address is enough. The open page's `#fragment` (the conversation) is
+remembered on pause and reopened on the next start.
 
-Whenever the page itself fails to load (no network, DNS, certificate, an HTTP error
-such as the Host guard's 403), the server screen comes back with the error and the
-stored address filled in: Connect retries it or takes a new one. To start over:
-Android Settings → Apps → Hadron → Storage → Clear data.
+When the page fails to load with a network error or an HTTP 5xx, the app retries once
+after 3 s; then, or at once for a certificate error, another HTTP error (such as the
+Host guard's 403) or a redirect off the page before it ever loaded, the server screen
+comes back with the error and the stored address filled in: Connect retries it or takes
+a new one. If Android kills the page's renderer, a fresh WebView reopens the page; a
+second crash within 10 s shows the server screen instead. To start over: Android
+Settings → Apps → Hadron → Storage → Clear data. Nothing is backed up or moved to a new
+phone (`allowBackup="false"` + `dataExtractionRules`).
 
-Behaviour: back = page history back, then exit; links to another origin open in the
-system browser; `<input type=file>` opens the system picker; the soft keyboard
+Behaviour: back = page history back, then exit; the WebView navigates only to the
+stored page path (`/m`) — links to another origin or another path on the server open
+in the system browser; `<input type=file>` opens the system picker; the soft keyboard
 shrinks the page (window insets on API 30+, adjustResize below); no zoom, text zoom
 100 %; cookies flushed on pause. Nothing is logged — no address, no token, and the
 page's console is kept out of logcat.
