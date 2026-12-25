@@ -44,7 +44,9 @@ client/
   index.html          # Single page app shell
   app.js              # All frontend logic (vanilla JS, no framework)
   chat.js             # Chat view (tab "chat"): the conversation from claude's transcript, polled via /conversation
+  chat.css            # Chat view styles (loaded by the desktop page and the phone page)
   style.css           # Dark theme styles
+  m/                  # Phone page at /m (index.html, m.js, m.css): agent list + conversation over chat.js, no terminal
 examples/             # Demo artifact files (md, py, csv, sql, ipynb) + sample-agent.json
 scripts/
   setup-workspace.js  # Interactive workspace initializer
@@ -52,7 +54,7 @@ shell/
   macos/              # Hadron.app: Swift + WKWebView around the web client (build.sh on a Mac, no Xcode project)
 test/
   unit/               # detectState/nextState fixtures + security HTTP suite (npm test)
-  e2e/                # Playwright browser modules M1-M34 (npm run test:e2e)
+  e2e/                # Playwright browser modules M1-M46 (npm run test:e2e)
 ```
 
 ## Conventions
@@ -309,7 +311,11 @@ npm test
 #                            again on the next boot — a one-time acceptance), a spawnCwd of /, HOME or /etc grants nothing and doctor
 #                            lists it, a malformed one grants nothing and is kept; writes of .mcp.json / .claude.json (any level),
 #                            .cursor/mcp.json, .codex/config.toml and ~/.gitconfig + ~/.config/git/** → 403 agent-config, reads 200;
-#                            a hard link in the workspace to .hadron/config.json or .hadron/agents/<id>.json → 403, HEAD too)
+#                            a hard link in the workspace to .hadron/config.json or .hadron/agents/<id>.json → 403, HEAD too;
+#                            the phone page /m, /m/ and /m/index.html is served like / — token injected, session cookie set,
+#                            no-cache, SAMEORIGIN, loads /m/m.js and never /app.js, 403 for a foreign Host; GET
+#                            /m/manifest.webmanifest is open, no-cache, the same allowlisted fields with id/start_url/scope "/m",
+#                            named "Hadron — <workspace>", never the token, and the page links it)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
 #                            bare-shell pane is refused 409 unless force — no paste into zsh; an annotation on a file
 #                            outside the workspace is 403 until the file is pinned, then scope external, stored absolute;
@@ -2069,6 +2075,19 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
 #                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,
 #                            gone once the file parses), and a group the user creates is refused with one alert naming the file)
+#   + test/e2e/m46-mobile.js (phone page /m — client/m/m.js over chat.js, 412×915 dpr 3 touch: the agent list puts "Needs
+#                            you" first (unread raise younger than 3 d), then working, then the rest by last activity, a 5-day-old
+#                            agent folds behind "1 quiet ›" (opens and closes), each row shows the last reply; nothing overflows
+#                            412 or 360 px; a tap opens the conversation at /m#<id> (the prompts drawn, the header ring shows the
+#                            context number), history.back returns to the list, a reload restores the open agent; Enter is a
+#                            newline and only ↑ sends — the message reaches claude (fixture claude-m33.sh) once and comes back as a
+#                            bubble; working → "Send after this turn", delivered on idle, ■ replaces ↑ while the box is empty and
+#                            POSTs /interrupt (Escape logged), text brings ↑ back; the composer chip reads "<model> · <effort>"
+#                            and opens a bottom sheet with Model / Effort tabs, a tap above it closes it; ⋮ offers only Continue in
+#                            <handoffTo>, Detail (Compact / Standard / Verbose) and Open desktop view; a permission card
+#                            (fixture claude-m34.sh) draws its options ≥ 44 px tall and a tap types "1"; an unread agent is acked
+#                            after a 1-s dwell and leaves "Needs you", a shell agent says it has no conversation and is not acked;
+#                            no request for app.js or xterm; the page links /m/manifest.webmanifest; m46-*.png)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

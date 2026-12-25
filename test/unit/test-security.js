@@ -211,6 +211,17 @@ async function main() {
       const h = await rawGet(p);
       ok(h.status === 200 && h.headers["content-security-policy"] === "frame-ancestors 'self'" && h.headers["x-frame-options"] === "SAMEORIGIN", `${p} carries the same framing headers (${h.status})`);
     }
+    // The phone page (/m) is the same shell route: token injected the same way, same cookie, same no-cache.
+    for (const p of ["/m", "/m/", "/m/index.html"]) {
+      const m = await rawGet(p, { Host: `localhost:${PORT}` });
+      const mc = [].concat(m.headers["set-cookie"] || []).find((c) => c.startsWith(`hadron_token_${PORT}=`)) || "";
+      ok(m.status === 200 && m.body.includes(`window.HADRON_TOKEN=${JSON.stringify(TOKEN)}`) && m.body.includes('src="/m/m.js"') && !m.body.includes('src="/app.js"'),
+        `GET ${p} → the phone page with the token injected, without app.js (${m.status})`);
+      ok(cookieIn(m) === CV && /;\s*HttpOnly/i.test(mc) && /no-cache|no-store/.test(m.headers["cache-control"] || "") && m.headers["x-frame-options"] === "SAMEORIGIN",
+        `GET ${p} sets the same session cookie, no-cache, framing headers`);
+    }
+    r = await rawGet("/m", { Host: "evil.example.com" });
+    ok(r.status === 403 && !r.body.includes(TOKEN), `GET /m with a foreign Host → 403, no token in the body (${r.status})`);
     r = await rawGet("/", { Host: `localhost:${PORT}`, "X-Forwarded-Proto": "https" });
     ok([].concat(r.headers["set-cookie"] || []).some((c) => /;\s*Secure/i.test(c)), "behind an https proxy the cookie is Secure");
     const ck = `other=1; hadron_token_${PORT}=${CV}`;
@@ -313,6 +324,20 @@ async function main() {
     ok(!text.includes(TOKEN) && !/groups|kernel|token/i.test(text), "manifest carries neither the token nor the rest of the workspace config");
     const html = await (await fetch(`${BASE}/`)).text();
     ok(html.includes(`<meta name="apple-mobile-web-app-title" content="${WS.split("/").pop()}" />`) && html.includes('<link rel="manifest" href="/manifest.webmanifest" />'), "index.html links the manifest and carries the workspace name as the web-app title");
+  }
+
+  console.log("\n[phone web app manifest]");
+  {
+    const r = await fetch(`${BASE}/m/manifest.webmanifest`);
+    const text = await r.text();
+    let m = null; try { m = JSON.parse(text); } catch {}
+    ok(r.status === 200 && /^application\/manifest\+json/.test(r.headers.get("content-type") || "") && /no-cache/.test(r.headers.get("cache-control") || "") && m, "GET /m/manifest.webmanifest is open, no-cache, application/manifest+json");
+    const allowed = ["id", "name", "short_name", "start_url", "scope", "display", "background_color", "theme_color", "icons"];
+    ok(m && Object.keys(m).every((k) => allowed.includes(k)) && allowed.every((k) => k in m), `phone manifest fields are exactly the allowlist (${m && Object.keys(m).join(",")})`);
+    ok(m && m.id === "/m" && m.start_url === "/m" && m.scope === "/m" && m.display === "standalone" && m.name === `Hadron — ${WS.split("/").pop()}`, `phone manifest: id/start_url/scope /m, standalone, "${m && m.name}"`);
+    ok(!text.includes(TOKEN) && !/groups|kernel|token/i.test(text), "phone manifest carries neither the token nor the rest of the workspace config");
+    const html = await (await fetch(`${BASE}/m`)).text();
+    ok(html.includes('<link rel="manifest" href="/m/manifest.webmanifest"'), "the phone page links its own manifest");
   }
 
   console.log("\n[notebook proxy guard]");

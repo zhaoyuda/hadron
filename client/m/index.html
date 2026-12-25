@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <title>Hadron</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="/m/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/assets/icons/apple-touch-icon.png" />
+  <meta name="theme-color" content="#0d1117" />
+  <meta name="color-scheme" content="dark" />
+  <link rel="stylesheet" href="/chat.css" />
+  <link rel="stylesheet" href="/m/m.css" />
+</head>
+<body>
+  <!-- Agent list (home) -->
+  <section id="m-list" class="m-screen">
+    <header class="m-top">
+      <h1 class="m-h1">Agents</h1>
+      <div id="m-quota" class="m-quota" hidden></div>
+    </header>
+    <div class="m-search-wrap"><input id="m-search" class="m-search" type="search" placeholder="Search agents" autocomplete="off" autocapitalize="off" spellcheck="false" /></div>
+    <div id="m-offline" class="m-offline" hidden></div>
+    <div id="m-rows" class="m-rows"></div>
+  </section>
+
+  <!-- Conversation -->
+  <section id="m-conv" class="m-screen" hidden>
+    <header class="m-hdr">
+      <button id="m-back" class="m-round" type="button" aria-label="Back to agents">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="m-hdr-title"><div id="m-title" class="m-title"></div><div id="m-sub" class="m-sub"></div></div>
+      <span id="m-ring" class="m-ring" hidden></span>
+      <button id="m-more" class="m-round" type="button" aria-label="More">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="19" r="1.8" fill="currentColor"/></svg>
+      </button>
+    </header>
+    <main id="m-panel" class="m-panel"></main>
+  </section>
+
+  <div id="m-scrim" class="m-scrim" hidden></div>
+  <div id="m-pop" class="m-pop" role="menu" hidden></div>
+  <div id="m-toast" class="m-toast" role="status" hidden></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js" integrity="sha384-948ahk4ZmxYVYOc+rxN1H2gM1EJ2Duhp7uHtZ4WSLkV4Vtx5MUqnV+l7u9B+jFv+" crossorigin="anonymous"></script>
+  <script src="/perf.js"></script>
+  <script src="/markdown.js"></script>
+  <script src="/tool-lines.js"></script>
+  <script src="/chat.js"></script>
+  <script src="/m/m.js"></script>
+</body>
+</html>

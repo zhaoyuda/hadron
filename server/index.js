@@ -228,15 +228,17 @@ const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", 
 // No service worker on purpose: a live terminal dashboard has no offline
 // state worth caching, and a cache would fight the no-cache shell + max-age=0
 // app.js; Safari never needed one and Chrome no longer requires one.
-app.get("/manifest.webmanifest", (req, res) => {
+// One manifest per page: the dashboard at "/" and the phone page at "/m" are
+// two installable apps (their own id, start_url and scope), named alike.
+function sendManifest(res, { id, start, scope, label }) {
   const name = workspaceDisplayName();
   res.set("Cache-Control", "no-cache");
   res.type("application/manifest+json").send(JSON.stringify({
-    id: "/",
-    name: `Hadron — ${name}`,
+    id,
+    name: `Hadron${label ? ` ${label}` : ""} — ${name}`,
     short_name: name,
-    start_url: "/",
-    scope: "/",
+    start_url: start,
+    scope,
     display: "standalone",
     background_color: "#0d1117",
     theme_color: "#0d1117",
@@ -246,7 +248,10 @@ app.get("/manifest.webmanifest", (req, res) => {
       { src: "/assets/icons/icon-maskable-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
     ],
   }, null, 2));
-});
+}
+app.get("/manifest.webmanifest", (req, res) => sendManifest(res, { id: "/", start: "/", scope: "/" }));
+// The phone page (client/m/): the same allowlisted fields, its own app.
+app.get("/m/manifest.webmanifest", (req, res) => sendManifest(res, { id: "/m", start: "/m", scope: "/m" }));
 
 // Serve index.html with the workspace token injected, so the browser app can
 // authenticate its own API/WS calls without the user ever copy-pasting a token.
@@ -257,20 +262,28 @@ app.get("/manifest.webmanifest", (req, res) => {
 // SameSite=Strict, Path=/ (+ Secure behind an https proxy). It is what an
 // <img src>, an iframe navigation, a download link and the notebook proxies
 // authenticate with — requests that cannot carry the X-Hadron-Token header.
-app.get(["/", "/index.html"], (req, res, next) => {
-  try {
-    let html = readFileSync(join(__dirname, "..", "client", "index.html"), "utf-8");
-    const inject = `<meta name="apple-mobile-web-app-title" content="${escapeHtml(workspaceDisplayName())}" />`
-      + `<script>window.HADRON_TOKEN=${JSON.stringify(AUTH_TOKEN || "")};</script>`;
-    // Function replacement: a `$&`/`$\`` in the workspace name must never act as a substitution pattern.
-    html = html.includes("</head>") ? html.replace("</head>", () => `${inject}</head>`) : inject + html;
-    // Revalidate the shell on every load so a new app.js is picked up without a hard-refresh.
-    // (app.js itself is served by express.static with max-age=0, which already revalidates.)
-    res.set("Cache-Control", "no-cache");
-    if (AUTH_TOKEN) res.append("Set-Cookie", sessionCookie(req));
-    res.type("html").send(html);
-  } catch { next(); }
-});
+// sendShell(file) is that load for any page shell: the dashboard (client/index.html)
+// and the phone page (client/m/index.html, at /m) get the same injection, the
+// same cookie and the same no-cache.
+function sendShell(rel) {
+  return (req, res, next) => {
+    try {
+      let html = readFileSync(join(__dirname, "..", "client", rel), "utf-8");
+      const inject = `<meta name="apple-mobile-web-app-title" content="${escapeHtml(workspaceDisplayName())}" />`
+        + `<script>window.HADRON_TOKEN=${JSON.stringify(AUTH_TOKEN || "")};</script>`;
+      // Function replacement: a `$&`/`$\`` in the workspace name must never act as a substitution pattern.
+      html = html.includes("</head>") ? html.replace("</head>", () => `${inject}</head>`) : inject + html;
+      // Revalidate the shell on every load so a new app.js is picked up without a hard-refresh.
+      // (app.js itself is served by express.static with max-age=0, which already revalidates.)
+      res.set("Cache-Control", "no-cache");
+      if (AUTH_TOKEN) res.append("Set-Cookie", sessionCookie(req));
+      res.type("html").send(html);
+    } catch { next(); }
+  };
+}
+app.get(["/", "/index.html"], sendShell("index.html"));
+// Registered before express.static, which would serve client/m/index.html raw (no token).
+app.get(["/m", "/m/", "/m/index.html"], sendShell("m/index.html"));
 
 // Serve static files from client/
 app.use(express.static(join(__dirname, "..", "client")));
