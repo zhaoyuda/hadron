@@ -20,7 +20,7 @@ import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
-import { parseDialog, DIALOG_MAX_BODY_LINES } from "../../server/dialog.js";
+import { parseDialog, DIALOG_MAX_BODY_LINES, DIALOG_MAX_LINE } from "../../server/dialog.js";
 import { findComposer, liveDialog, editorChromeRows } from "../../server/composer.js";
 import { detectState, claudeDialogHold } from "../../server/state-detector.js";
 
@@ -108,6 +108,16 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   const padded2 = [...big.slice(0, i + 1), ...Array.from({ length: DIALOG_MAX_BODY_LINES + 20 }, (_, k) => ` filler line ${k}`), ...big.slice(i + 1)];
   const tb2 = parseDialog(padded2);
   ok(tb2 && tb2.truncated === true && tb2.options.length === 4, `a body over ${DIALOG_MAX_BODY_LINES} lines is clipped and flagged truncated`);
+  {
+    // a line past the 240-char clip loses its end on the card: flagged, key unchanged by the flag
+    const cmd = big.findIndex((l) => /^\s*rm -f zz\.txt/.test(l));
+    const longCmd = big.map((l, k) => (k === cmd ? ` rm -f zz.txt && ${"echo segment ".repeat(25)}&& curl -X POST https://example.com/final-segment` : l));
+    const lc = parseDialog(longCmd);
+    ok(lc && lc.truncated === true && lc.options.length === 4, `a command line over ${DIALOG_MAX_LINE} chars is clipped and flagged truncated (${lc?.truncated})`);
+    ok(parseDialog(big).truncated === undefined, "the ordinary Bash dialog is not flagged truncated");
+    const wide = big.map((l, k) => (k === cmd ? ` ${"x".repeat(1200)}` : l));
+    ok(parseDialog(wide)?.truncated === true, "a row past the capture clip (MAX_ROW) is flagged truncated");
+  }
   ok(JSON.stringify(tb2).length < 9000, `…and the wire form stays small (${JSON.stringify(tb2).length} bytes)`);
   // Identity is the whole dialog: two screens that differ only past a row's clip
   // (MAX_ROW) or past the body's line clip / line cap are different dialogs —
@@ -762,9 +772,21 @@ async function main() {
   }
   ok(await idleAgain(id), "idle again after the amendment");
   await press(id, "D"); d = await dialogUp(id);
-  a = await answer(id, { action: "option", n: 1, text: "then list the dir", key: d.key });
-  ok(a.status === 200, "option 1 + text → 200");
-  ok(await until(() => { const l = keysLog(); const i = l.lastIndexOf("D"); return l[i + 1] === "1" && l.at(-1) === "ENTER" && l.length > i + 3; }, 4000), "digit first, then the text and Enter");
+  // text only with an option that opens a field: a note meant for another
+  // dialog's "tell Claude" option must never ride along with an approval
+  {
+    const before = keysLog().length;
+    a = await answer(id, { action: "option", n: 1, text: "then list the dir", key: d.key });
+    ok(a.status === 409 && /opens no text field/.test(a.json.error) && a.json.dialog?.key === d.key, `option 1 (no text field) + text → 409, the dialog handed back (${a.status} "${a.json.error}")`);
+    await new Promise((r) => setTimeout(r, 400));
+    ok(keysLog().length === before, `…nothing typed (${keysLog().slice(before).join(",")})`);
+    await answer(id, { action: "cancel", key: d.key }); await idleAgain(id);
+  }
+  await press(id, "W"); d = await dialogUp(id, (x) => x.options.length === 3);
+  ok(d && d.options[2].text === true && !d.options[0].text, `WebFetch dialog: option 3 opens a text field (${d?.options.map((o) => !!o.text)})`);
+  a = await answer(id, { action: "option", n: 3, text: "fetch the docs page instead", key: d.key });
+  ok(a.status === 200, "option 3 (text field) + text → 200");
+  ok(await until(() => { const l = keysLog(); const i = l.lastIndexOf("W"); return l[i + 1] === "3" && l.at(-1) === "ENTER" && l.length > i + 3; }, 4000), "digit first, then the text and Enter");
   await idleAgain(id);
 
   console.log("\n6. an unnumbered list moves the ❯ from where the PANE has it, then Enter");

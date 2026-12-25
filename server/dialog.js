@@ -20,7 +20,7 @@
  * test/unit/fixtures/state-detector/blocked-dialog-*.txt.
  */
 
-import { clipRows } from "./pane-rows.js";
+import { clipRows, MAX_ROW } from "./pane-rows.js";
 
 export const DIALOG_MAX_BODY_LINES = 40;
 export const DIALOG_MAX_LINE = 240;
@@ -309,9 +309,13 @@ export function parseDialog(rawLines, opts = {}) {
   for (const l of body) {
     if (DASHED_RULE_RE.test(l)) { flush(); code = !code; continue; }
     if (!code && SOLID_RULE_RE.test(l)) { flush(); continue; }
-    cur.push(code ? clip(l) : clip(l.trim()));
+    const raw = code ? l : l.trim();
+    if (raw.length > DIALOG_MAX_LINE) truncated = true;   // the card does not show the whole line
+    cur.push(clip(raw));
   }
   flush();
+  // a captured row longer than MAX_ROW (clipRows) lost its end before parsing
+  if (full.slice(bodyFrom, opt.end + 1).some((l) => l.length > MAX_ROW)) truncated = true;
   const textSecs = sections.filter((s) => !s.code);
   const title = textSecs.length ? textSecs[0].text.split("\n")[0] : "";
   const lastText = textSecs.length ? textSecs[textSecs.length - 1].text.split("\n").filter(Boolean) : [];

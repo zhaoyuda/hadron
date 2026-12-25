@@ -13,7 +13,9 @@
 # the next printable key" (a dialog that comes up while a paste lands: the rest
 # of the paste is logged, not drawn). An optional second argument picks the
 # first screen: idle (the ❯ prompt) or trust (the folder-trust list); default
-# the Bash dialog. "composer" is claude's input box instead: a rule, the ❯ row
+# the Bash dialog. W shows a WebFetch dialog whose option 3 opens a text field
+# ("No, and tell Claude what to do differently"; the digit takes it, then text
+# and Enter). "composer" is claude's input box instead: a rule, the ❯ row
 # with what was typed (wrapped at 60 columns, continuation rows indented two
 # spaces, a pasted newline starts a new indented row), a rule, and the bypass-
 # permissions footer ("shift+tab to cycle"); bracketed paste is on, Enter
@@ -43,6 +45,18 @@ dialog_bash() { MODE=bash; fresh; [ -n "$1" ] && printf '%s\n' "$1"; cat <<'EOT'
    4. No
 
  Esc to cancel · Tab to amend
+EOT
+}
+dialog_fetch() { MODE=fetch; fresh; cat <<'EOT'
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Fetch
+ Claude wants to fetch content from example.com
+ Do you want to allow Claude to fetch this content?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for example.com
+   3. No, and tell Claude what to do differently (esc)
+
+ Esc to cancel
 EOT
 }
 dialog_trust() { MODE=trust; fresh; cat <<'EOT'
@@ -114,6 +128,7 @@ while IFS= read -rsN1 ch; do
     [0-9]) log "$ch"; answered;;
     D) log D; dialog_bash;;
     T) log T; SEL=0; dialog_trust;;
+    W) log W; dialog_fetch;;
     A) log A; REPEAT=1;;
     I) log I; IGNORE=1;;
     M) log M; MODE=miss; fresh; printf '\n Do you want to proceed? (y/n) \n';;

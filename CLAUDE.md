@@ -911,16 +911,18 @@ npm test
 #                            the ❯ marker blanked — the same screen is the same key, options that differ only past a row's
 #                            1000-char clip, the 240-char line clip or the 40-line cap are different keys; `render` hashes
 #                            the unclipped screen)}; the Tip line and the preamble above the first ──── are dropped, a body over 40
-#                            lines keeps its LAST lines (the question) and says truncated, non-dialog panes → null; on
+#                            lines keeps its LAST lines (the question) and says truncated, so does a line cut at the 240-char clip or a row
+#                            cut at MAX_ROW (the phone shows such a dialog incomplete), non-dialog panes → null; on
 #                            the 5a/5b blocked verdicts, `session.dialog` runtime-only (refreshed every capture while
 #                            blocked, `at` kept across captures of the same screen, cleared when the state leaves blocked,
 #                            never on the record), on the token-bearing list only. POST /api/sessions/:id/dialog/answer
 #                            {action option|cancel|amend, n?, text?, key} at the REAL tmux boundary (private socket +
 #                            test/e2e/fixtures/claude-m34.sh, a process named claude showing the Bash dialog and logging
-#                            each key): the pane is captured and parsed AGAIN under withPaneLock and the keystrokes
+#                            each key; W shows a WebFetch dialog whose option 3 opens a text field): the pane is captured and parsed AGAIN under withPaneLock and the keystrokes
 #                            come from that fresh read (a screen that no longer shows the key → 409 and the wire takes
 #                            the fresh picture); a numbered option types its digit (a digit submits in claude's dialogs;
-#                            n > 9 → 409, two digits would pick option 1), + text → the text and Enter after the screen
+#                            n > 9 → 409, two digits would pick option 1), text on an option that opens no text field → 409 "option N opens
+#                            no text field — the text was not sent" (checked before and again under the lock, nothing typed), + text → the text and Enter after the screen
 #                            changed (the field opened; bounded wait, else 409 + answerError); an unnumbered row →
 #                            Down/Up from where the ❯ IS in the pane (the operator moved it in the terminal → the wire
 #                            and the card follow, the click still lands on the row it names), then Enter; cancel →
@@ -2079,24 +2081,39 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            (every outside request is aborted in the test and must not happen; markdown must really parse), its own
 #                            sanitizer over an inert <template> (no script/iframe/style/form, no on*, no javascript:/data: URLs; past
 #                            a node/depth budget plain text), no desktop JS/CSS. 412×915 dpr 3 touch: the list (backend mark
-#                            C/X/R/π/$, state, last reply, blocked → done-unread → working → idle, polled every 3 s); a tap opens
-#                            /m#<id>: user bubbles, assistant markdown, thinking hidden, a run of tool calls ONE row "Ran 2 commands,
-#                            edited 1 file · 1 failed" → rows with the whole argument → a row's full result (scrolls; server-cut
-#                            flagged); the header's sub line only for Working / Needs input / Done; the app height follows
-#                            --app-h (visualViewport); follows the tail, "↓ New" pill (44 px) when scrolled up, Load earlier
-#                            anchored on the first visible message; composer (only ↑ sends, a Send during IME composition waits for
-#                            compositionend, local draft) → pending bubble kept in localStorage until recorded: a lost POST "Not sure
-#                            this was sent", still there after a reload and never resent, Retry replays the SAME requestId → typed
-#                            once; a lost RESPONSE likewise once (double-tapped Retry included); a refused send whose DELETE 409s
-#                            never sticks on "Sending…"; a queued message whose text is already in the conversation is not taken as
-#                            delivered (only handed rows, each recorded item claimed once); the permission card (claude-m34.sh)
-#                            answered by a tap, a stale card's 409 repaints, the folder-trust card shows the folder, its text and
-#                            both choices; ■ → /interrupt → one Escape; offline banner; codex rollout paints (m38's); a hostile reply
-#                            renders inert; Back frees the conversation DOM; "no transcript yet" → "Waiting for …'s first turn"; a
-#                            new generation with the same item ids repaints; a conversation answering 500 is never acked, once it
-#                            shows a 1-s dwell acks it; a hung GET /api/sessions times out (8 s) and polling goes on; 360×780 has
-#                            no horizontal overflow; none of chat.js/markdown.js/tool-lines.js/chat.css/app.js/style.css/xterm
-#                            requested; m46-{list,conversation,permission,composer,360}.png)
+#                            C/X/R/π/$, state, last reply, blocked → done-unread → working → idle, polled every 3 s; orange only for
+#                            blocked, done-unread a neutral dot); a tap opens /m#<id>: user bubbles, assistant markdown, thinking
+#                            hidden, a run of tool calls ONE row "3 tool calls · 1 failed" → rows with the whole argument → a row's
+#                            full result (14 px, scrolls; server-cut flagged); the header's sub line only for Working / Needs input /
+#                            Done; the app height follows --app-h (visualViewport); follows the tail, "↓ New" pill (44 px) when
+#                            scrolled up, Load earlier anchored on the first visible message and gone once a page (an empty one
+#                            included) says earlier:false; scrolled up while 1500 items arrive the held window stays ≤ 450 nodes with
+#                            the reader's item in place and the pill up; an empty conversation "No messages yet", readable:false
+#                            "Showing an older copy — transcript unreadable" over the held picture; composer (only ↑ sends; a Send
+#                            during IME composition waits for compositionend — not proven on a device; local draft) → pending bubble
+#                            kept in localStorage (rows merged by id, written on change) until recorded: a POST answered 502 with an
+#                            unreadable body (or none) is "Not sure this was sent — HTTP 502", still there after a reload and never
+#                            resent; not in the server's outbox nor in the conversation after the send point → "Send again", which
+#                            asks once ("may arrive twice") and sends the same requestId — declined, nothing sent; an unsure row the
+#                            conversation records after the send goes by itself (typed once); a refused send (readable 409 + failed
+#                            entry) → Retry DELETEs it (a DELETE 409 leaves the row answerable, never "Sending…"), then a fresh id
+#                            persisted before the POST; Discard drops the row only on 200/404 (an aborted DELETE → "not discarded",
+#                            row kept); a queued message whose text is already in the conversation is not taken as delivered (only
+#                            handed rows, matched against items recorded after the send, each claimed once); the permission card
+#                            (claude-m34.sh) answered by a tap, "Answered · waiting…" bound to the showing (key@at), a stale card's
+#                            409 repaints, the folder-trust card shows the folder, its text and both choices; WebFetch (fixture W)
+#                            option 3 opens a note field (maxlength 500, the composer hidden, the note kept across polls of the same
+#                            showing) and the pane switching to the Bash dialog (D) closes it with nothing posted; with the list
+#                            frozen on WebFetch, Send re-checks and the server answers 409 (text on an option with no text field),
+#                            nothing typed; a truncated dialog says "Shown incomplete — answer in the terminal" with every
+#                            non-cancel option disabled, a "Needs input" with no dialog "Answer this in the terminal"; ■ beside ↑
+#                            while working (text in the box too) → /interrupt → one Escape, disabled while in flight, a 409 shows the
+#                            server's error; offline banner; codex rollout paints (m38's); a hostile reply renders inert; Back frees
+#                            the conversation DOM; "no transcript yet" → "Waiting for …'s first turn"; a new generation with the
+#                            same item ids repaints; a conversation answering 500 is never acked, once it shows (complete, readable)
+#                            a 1-s dwell acks that attentionRev; a hung GET /api/sessions times out (8 s, body read included) and
+#                            polling goes on; 360×780 has no horizontal overflow; none of chat.js/markdown.js/tool-lines.js/
+#                            chat.css/app.js/style.css/xterm requested; m46-{list,conversation,permission,composer,360}.png)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

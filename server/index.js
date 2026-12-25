@@ -2775,6 +2775,9 @@ app.post("/api/sessions/:id/dialog/answer", async (req, res) => {
     if (!opt) return res.status(409).json({ error: `no option ${n}`, ...current() });
     if (opt.disabled) return res.status(409).json({ error: `option ${n} is disabled in claude — its digit is ignored`, ...current() });
     if (d.numbered && n > 9) return res.status(409).json({ error: `option ${n} takes two digits — choose it in the terminal`, ...current() });
+    // text goes only with an option that opens a field: typed after any other
+    // option's digit it would land in claude's next screen
+    if (text && text.trim() && !opt.text) return res.status(409).json({ error: `option ${n} opens no text field — the text was not sent`, ...current() });
   }
   const tmuxName = tmuxSessionName(id);
   const keys = (...k) => tmuxAsync(["send-keys", "-t", tmuxName, ...k]);
@@ -2810,6 +2813,7 @@ app.post("/api/sessions/:id/dialog/answer", async (req, res) => {
         if (action === "cancel") await keys("Escape");
         else if (action === "amend") { await keys("Tab"); await waitFieldOpen(lines.join("\n"), "amend line"); await literal(text); await pause(100); await keys("Enter"); }
         else {
+          if (text && text.trim() && !fresh.options.find((o) => o.n === n)?.text) throw stale(`option ${n} opens no text field — the text was not sent`);
           if (fresh.numbered) await literal(String(n));
           else {
             // an unnumbered list (folder trust): move the ❯ from where it IS, then Enter

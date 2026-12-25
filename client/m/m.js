@@ -12,15 +12,25 @@ const $ = (id) => document.getElementById(id);
 const STALE_MS = 3 * 864e5;
 const PAGE = 200;
 const LIVE_MAX = 400; // items held while following the tail; older ones come back via Load earlier
+const HELD_MAX = 2 * LIVE_MAX; // the most held while scrolled up
 const SAFE_URL = /^(https?:|mailto:|#)/i;
 
-function api(path, opts = {}) {
+// One timer covers the headers AND the body. Resolves { status, ok, data,
+// lost }: lost = the response came but its body could not be read (so a
+// POST may well have been taken). Rejects only when no response came.
+async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (TOKEN) headers["x-hadron-token"] = TOKEN;
   if (opts.body !== undefined) headers["content-type"] = "application/json";
   const ac = new AbortController(), t = setTimeout(() => ac.abort(), opts.timeout || 8000);
-  return fetch(path, { ...opts, headers, signal: ac.signal, body: opts.body === undefined ? undefined : JSON.stringify(opts.body) })
-    .finally(() => clearTimeout(t));
+  try {
+    const res = await fetch(path, { ...opts, headers, signal: ac.signal, body: opts.body === undefined ? undefined : JSON.stringify(opts.body) });
+    let text = null;
+    try { text = await res.text(); } catch { return { status: res.status, ok: res.ok, data: null, lost: true }; }
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch {}
+    return { status: res.status, ok: res.ok, data, lost: false };
+  } finally { clearTimeout(t); }
 }
 const enc = encodeURIComponent;
 function el(tag, cls, text) {
@@ -137,8 +147,8 @@ const lastAt = (s) => Date.parse(s.transcript?.lastActivityAt || s.attentionAt |
 async function getJson(path) {
   const r = await api(path);
   if (r.status === 401) { authLost = true; throw new Error("401"); }
-  if (!r.ok) throw new Error(String(r.status));
-  return r.json();
+  if (!r.ok || r.lost || !r.data) throw new Error(String(r.status));
+  return r.data;
 }
 async function pollSessions() {
   const from = Date.now();
@@ -193,7 +203,7 @@ $("rows").addEventListener("click", (e) => { const r = e.target.closest(".row");
 
 // ── the conversation model ──
 let openId = null, conv = null;
-function freshConv(id) { return { id, items: new Map(), rev: null, generation: null, conversationId: null, earlier: false, reason: null, readable: true, dirty: true, nodes: new Map(), open: new Set(), toolOpen: new Set(), sigs: new Map(), claimed: new Set(), loaded: false, lastWorking: undefined, tailSince: 0 }; }
+function freshConv(id) { return { id, items: new Map(), rev: null, generation: null, conversationId: null, earlier: false, reason: null, readable: true, dirty: true, nodes: new Map(), open: new Set(), toolOpen: new Set(), sigs: new Map(), claimed: new Set(), loaded: false, lastWorking: undefined, tailSince: 0, tailRev: null, complete: true, tailCut: false, unitOrd: new Map() }; }
 // A different conversation or generation, or a rev going backwards: drop the
 // whole picture — items, rendered nodes, sigs, the DOM, follow state. Which
 // tool runs are open is kept only within the same conversation.
@@ -226,23 +236,41 @@ function applyPage(c, data, fromCursor) {
   c.rev = data.more ? data.nextAfter : data.rev;
   setField(c, "readable", data.readable !== false); setField(c, "reason", null);
   if (!fromCursor) setField(c, "earlier", data.earlier === true || data.more === true);
-  const f = fromCursor ? firstOrd(c) : null;
-  putItems(c, (data.items || []).filter((it) => f === null || it.ord >= f || c.items.has(it.id)));
+  const f = fromCursor ? firstOrd(c) : null, l = c.tailCut ? lastOrd(c) : null;
+  putItems(c, (data.items || []).filter((it) => c.items.has(it.id) || ((f === null || it.ord >= f) && (l === null || it.ord <= l))));
   return true;
 }
-// While the reader follows the tail only the newest LIVE_MAX items are held;
-// the sig and expansion caches are pruned with them.
+// Following the tail, only the newest LIVE_MAX items are held. Scrolled up,
+// items more than 50 above the reader go first; past HELD_MAX the newest are
+// cut too (tailCut: no more are taken in, and reaching the bottom refetches
+// the tail). The sig and expansion caches are pruned with them.
+function readerOrd(c) {
+  const top = scroller.getBoundingClientRect().top;
+  const n = [...$("items").children].find((x) => x.getBoundingClientRect().bottom > top);
+  return n ? c.unitOrd.get(n.dataset.key) : undefined;
+}
 function trimWindow(c) {
-  if (c.items.size <= LIVE_MAX + 50 || !atBottom) return;
-  const drop = [...c.items.values()].sort((a, b) => a.ord - b.ord).slice(0, c.items.size - LIVE_MAX);
-  for (const it of drop) { c.items.delete(it.id); c.claimed.delete(it.id); }
+  if (c.items.size <= LIVE_MAX + 50) return;
+  const all = [...c.items.values()].sort((a, b) => a.ord - b.ord);
+  let start = all.length - LIVE_MAX, end = all.length;
+  if (!atBottom) {
+    const o = readerOrd(c); if (o === undefined) return;
+    const i = all.findIndex((it) => it.ord >= o);
+    start = Math.max(0, Math.min(i - 50, start));
+    if (end - start > HELD_MAX) { end = start + LIVE_MAX; c.tailCut = true; }
+  }
+  if (start === 0 && end === all.length) return;
+  for (const it of [...all.slice(0, start), ...all.slice(end)]) { c.items.delete(it.id); c.claimed.delete(it.id); }
   for (const [k, v] of c.sigs) if (!c.items.has(v.id)) c.sigs.delete(k);
   const tools = new Set();
   for (const it of c.items.values()) for (const b of it.blocks || []) if (b.type === "tool_use") tools.add(b.id);
   for (const k of c.open) if (!tools.has(k.slice(2))) c.open.delete(k);
   for (const k of c.toolOpen) if (!tools.has(k)) c.toolOpen.delete(k);
-  c.earlier = true; c.dirty = true;
+  if (start) c.earlier = true;
+  c.dirty = true;
 }
+// the reader reached the bottom of a cut tail: start again from the tail
+function atTail() { if (conv?.tailCut) { resetConv(conv, conv.conversationId); refreshNow(); } }
 async function pollConv() {
   const c = conv; if (!c) return;
   let after = c.rev, pages = 0;
@@ -256,29 +284,22 @@ async function pollConv() {
         c.conversationId = data.conversationId || null;
         setField(c, "reason", data.reason || "no conversation");
         if (c.items.size) setField(c, "readable", false);
+        c.complete = false;
         break;
       }
       if (!applyPage(c, data, after !== null)) { after = null; continue; }
+      c.complete = data.complete !== false && !data.more;
       after = data.more && data.nextAfter !== data.rev ? data.nextAfter : null;
       if (after === null) break;
     }
     trimWindow(c);
-    if (conv === c) c.okAt = Date.now();
+    if (!c.okAt) c.dirty = true; // the first answer turns "Loading…" into what it says
+    c.okAt = Date.now();
   } catch { if (conv === c) { fail("c"); c.okAt = 0; c.tailSince = 0; } }
   if (conv === c) { renderItems(); syncPending(); maybeAck(); }
 }
 
 // ── items → units → DOM ──
-const CAT = [
-  [/^(Bash|BashOutput|KillShell|KillBash|exec_command|shell)$/, "cmd"],
-  [/^(Read|NotebookRead|ImageView|LS)$/, "read"],
-  [/^(Edit|MultiEdit|Write|NotebookEdit|Delete|apply_patch)$/, "edit"],
-  [/^(Grep|Glob|WebSearch|WebFetch)$/, "search"],
-  [/^(Task|Agent)$/, "agent"],
-];
-const catOf = (name) => (CAT.find(([re]) => re.test(name)) || [null, "other"])[1];
-const PHRASE = { cmd: ["ran", "command"], read: ["read", "file"], edit: ["edited", "file"], search: ["ran", "search"], agent: ["ran", "agent"], other: ["used", "tool"] };
-const plural = (n, w) => `${n} ${w}${n === 1 ? "" : w.endsWith("h") ? "es" : "s"}`;
 function toolArg(t) {
   const i = t.input || {};
   let a = i.command ?? i.file_path ?? i.notebook_path ?? i.path ?? i.pattern ?? i.url ?? i.query ?? i.description ?? i.prompt ?? "";
@@ -289,12 +310,8 @@ function toolArg(t) {
   return a.trim().slice(0, 4000);
 }
 function groupSummary(tools, working) {
-  const n = {}, order = [];
-  for (const t of tools) { const k = catOf(t.name); if (!n[k]) { n[k] = 0; order.push(k); } n[k]++; }
-  let s = order.map((k) => `${PHRASE[k][0]} ${plural(n[k], PHRASE[k][1])}`).join(", ");
-  s = s.charAt(0).toUpperCase() + s.slice(1);
-  const failed = tools.filter((t) => t.result?.isError).length;
-  return { text: s, failed, running: working && !tools[tools.length - 1].result };
+  const n = tools.length;
+  return { text: `${n} tool call${n === 1 ? "" : "s"}`, failed: tools.filter((t) => t.result?.isError).length, running: working && !tools[n - 1].result };
 }
 const INTERRUPTED = /^\[Request interrupted by user/;
 function itemSig(c, key, it, text) {
@@ -309,21 +326,22 @@ function buildUnits(c, working) {
     if (it.kind === "assistant") {
       (it.blocks || []).forEach((b, i) => {
         if (b.type === "tool_use") {
-          if (!group) { group = { key: `g:${b.id}`, kind: "tools", tools: [] }; units.push(group); }
+          if (!group) { group = { key: `g:${b.id}`, kind: "tools", tools: [], ord: it.ord }; units.push(group); }
           group.tools.push(b);
         } else if (b.type === "text" && b.text && b.text.trim()) {
           group = null;
           const key = `t:${it.id}:${i}`;
-          units.push({ key, kind: "md", text: b.text, err: !!it.error, sig: itemSig(c, key, it, b.text) + (it.error ? "e" : "") });
+          units.push({ key, kind: "md", ord: it.ord, text: b.text, err: !!it.error, sig: itemSig(c, key, it, b.text) + (it.error ? "e" : "") });
         }
       });
-      if (it.stopReason === "aborted") { group = null; units.push({ key: `x:${it.id}`, kind: "note", text: "Aborted", sig: "x" }); }
+      if (it.stopReason === "aborted") { group = null; units.push({ key: `x:${it.id}`, kind: "note", ord: it.ord, text: "Aborted", sig: "x" }); }
       continue;
     }
     const u = itemUnit(it);
     if (!u) continue;
-    group = null; units.push(u);
+    group = null; u.ord = it.ord; units.push(u);
   }
+  c.unitOrd = new Map(units.map((u) => [u.key, u.ord]));
   for (const u of units) if (u.kind === "tools") {
     const open = c.open.has(u.key);
     u.sum = groupSummary(u.tools, working && u === units[units.length - 1]);
@@ -392,34 +410,51 @@ $("items").addEventListener("click", (e) => {
 const scroller = $("scroll");
 let atBottom = true, unseen = false;
 const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
-scroller.addEventListener("scroll", () => { atBottom = nearBottom(); if (atBottom && unseen) { unseen = false; $("pill").hidden = true; } if (conv && !atBottom) conv.tailSince = 0; maybeAck(); }, { passive: true });
-function toBottom() { scroller.scrollTop = scroller.scrollHeight; atBottom = true; unseen = false; $("pill").hidden = true; }
+scroller.addEventListener("scroll", () => { atBottom = nearBottom(); if (atBottom && unseen) { unseen = false; $("pill").hidden = true; } if (atBottom) atTail(); else if (conv) conv.tailSince = 0; maybeAck(); }, { passive: true });
+function toBottom() { scroller.scrollTop = scroller.scrollHeight; atBottom = true; unseen = false; $("pill").hidden = true; atTail(); }
 $("pill").addEventListener("click", toBottom);
 // The composer growing, the permission card appearing, a reply's layout
 // settling (content-visibility) — none of them scrolls; follow them here.
 new ResizeObserver(() => { if (openId && atBottom) toBottom(); }).observe($("items"));
 new ResizeObserver(() => { if (openId && atBottom) requestAnimationFrame(() => { if (atBottom) toBottom(); }); }).observe(document.querySelector(".dock"));
 
-function renderItems(keepPlace) {
+// Not following, the reader's place is kept by the first message on screen
+// (not by scrollHeight): items trimmed or loaded above it do not move it.
+function renderItems(quiet) {
   const c = conv; if (!c) return;
   const s = sess(c.id), working = s?.state === "working";
   if (c.lastWorking !== working) { c.lastWorking = working; c.dirty = true; }
   if (c.dirty) {
     c.dirty = false;
-    const follow = atBottom && !keepPlace;
+    const follow = atBottom && !quiet;
+    let anchor = null, y0 = 0;
+    if (!follow) {
+      const top = scroller.getBoundingClientRect().top;
+      anchor = [...$("items").children].find((n) => n.getBoundingClientRect().bottom > top) || null;
+      if (anchor) y0 = anchor.getBoundingClientRect().top;
+    }
     const units = buildUnits(c, working);
     const { fresh, changed } = reconcile($("items"), units, c.nodes, renderUnit);
     $("earlier").hidden = !c.earlier;
     const empty = $("empty");
     empty.hidden = c.items.size > 0;
-    if (!c.items.size) empty.textContent = c.reason === "no transcript yet" ? `Waiting for ${NAME[backendOf(s || {})] || "the agent"}'s first turn` : c.reason ? "No conversation to show" : "Loading…";
+    if (!c.items.size) empty.textContent = c.reason === "no transcript yet" ? `Waiting for ${NAME[backendOf(s || {})] || "the agent"}'s first turn` : c.reason ? "No conversation to show" : c.okAt || c.loaded ? "No messages yet" : "Loading…";
     const last = units.length ? units[units.length - 1].key : null;
     if (follow) toBottom();
-    else if (!keepPlace && c.loaded && (fresh.length || changed.includes(last))) { unseen = true; $("pill").hidden = false; }
+    else {
+      const a = anchor && c.nodes.get(anchor.dataset.key);
+      if (a && a.isConnected) scroller.scrollTop += a.getBoundingClientRect().top - y0;
+      if (!quiet && c.loaded && (fresh.length || changed.includes(last))) { unseen = true; $("pill").hidden = false; }
+    }
     if (c.okAt) c.loaded = true;
   }
-  // the dwell before an ack starts once a successful, readable picture shows its tail
-  if (c.okAt && c.readable && atBottom && !c.tailSince) c.tailSince = Date.now();
+  const note = $("note"), old = c.items.size > 0 && !c.readable;
+  note.hidden = !old; if (old) note.textContent = "Showing an older copy — transcript unreadable";
+  // The dwell before an ack starts once a successful, complete, readable
+  // picture of a real conversation shows its tail, for this attentionRev.
+  const rev = s?.attentionRev ?? null;
+  if (c.tailRev !== rev) { c.tailRev = rev; c.tailSince = 0; }
+  if (c.okAt && c.readable && c.complete && !c.reason && atBottom && !c.tailSince) c.tailSince = Date.now();
 }
 $("earlier").addEventListener("click", async () => {
   const c = conv, b = $("earlier"), f = firstOrd(c);
@@ -428,16 +463,10 @@ $("earlier").addEventListener("click", async () => {
   try {
     const data = await getJson(`/api/sessions/${enc(c.id)}/conversation?before=${f}&limit=${PAGE}`);
     if (conv === c && data.generation === c.generation && data.conversationId === c.conversationId) {
-      // keep the reader's place by the first message on screen, not by scrollHeight
-      const top = scroller.getBoundingClientRect().top;
-      const anchor = [...$("items").children].find((n) => n.getBoundingClientRect().bottom > top);
-      const y0 = anchor ? anchor.getBoundingClientRect().top : 0;
       atBottom = false;
-      c.earlier = data.earlier === true || data.more === true;
+      setField(c, "earlier", data.earlier === true || data.more === true);
       putItems(c, data.items || []);
       renderItems(true);
-      const a = anchor && c.nodes.get(anchor.dataset.key);
-      if (a) scroller.scrollTop += a.getBoundingClientRect().top - y0;
     }
   } catch {}
   delete b.dataset.busy; b.textContent = "Load earlier";
@@ -478,46 +507,63 @@ function canStop(s) {
   const be = backendOf(s);
   return be === "pi" ? !!s.piControl?.connected : be === "claude" || be === "codex";
 }
+// Stop sits beside Send while a turn runs, text in the box or not.
+let stopping = false;
 function renderSendStop() {
-  const stop = canStop(sess(openId)) && !input.value.trim();
-  $("stop").hidden = !stop; $("send").hidden = stop;
+  $("stop").hidden = !canStop(sess(openId)); $("stop").disabled = stopping;
+  $("send").hidden = !$("stop").hidden && !input.value.trim();
   $("send").disabled = !input.value.trim();
 }
 for (const id of ["send", "stop"]) $(id).addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard up
 $("send").addEventListener("click", () => { if (composing) sendAfterIme = openId; else send(); });
 $("stop").addEventListener("click", async () => {
+  if (stopping) return;
+  stopping = true; renderSendStop();
   try {
     const r = await api(`/api/sessions/${enc(openId)}/interrupt`, { method: "POST", body: {}, timeout: 15000 });
-    toast(r.ok ? "Stopping…" : "Nothing to stop");
+    toast(r.ok ? "Stopping…" : r.data?.error || `Not stopped (HTTP ${r.status})`);
   } catch { toast("Could not reach the server"); }
+  stopping = false; renderSendStop();
   refreshNow();
 });
 
-// Pending messages (this device). Same requestId semantics as chat.js: a
-// replay of an id is never pasted twice, so a send whose outcome is unknown is
-// retried under the SAME id; nothing is resent on its own. Rows are kept in
-// localStorage so a reload shows them again (as "not sure", never resent).
-//   row: {id, text, at, state, error, handedAt, ord0, server, stale, t}
+// Pending messages (this device). A requestId is replayed only while the
+// server still holds the entry in its outbox (handed entries are forgotten
+// after 15 min), so a send whose outcome is unknown keeps its id and asks
+// before it goes again: nothing is resent on its own. A fresh id is used only
+// after a confirmed failure. Rows are kept in localStorage (merged by id with
+// what other tabs stored) so a reload shows them again, never resent.
+//   row: {id, text, at, srvAt, state, error, handedAt, ord0, server, stale, gone, t}
 //   state = what the server said (sending|queued|handed|failed|uncertain);
+//   gone  = an uncertain row the server's outbox no longer holds;
 //   busy  = a request of ours is in flight (separate: a row never sticks on Sending)
 const pending = new Map(); // agentId → rows
 const pendNodes = new Map();
 const busy = new Set(); // row ids with a request in flight
+const dropped = new Set(); // row ids this tab removed (never merged back)
+const written = new Map(); // agentId → what was last stored
 const newId = () => `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const deviceId = (() => { try { let d = localStorage.getItem("hadron-m-device"); if (!d) { d = `m-${Math.random().toString(36).slice(2, 10)}`; localStorage.setItem("hadron-m-device", d); } return d; } catch { return "m-phone"; } })();
 const pendKey = (id) => `hadron-m-pending-${id}`;
+const ROW_KEYS = ["id", "text", "at", "srvAt", "state", "error", "handedAt", "ord0", "server", "stale", "gone"];
 function rowsOf(id) {
   if (!pending.has(id)) {
     const saved = store.get(pendKey(id));
-    pending.set(id, (Array.isArray(saved) ? saved : []).map((r) => ({ ...r, state: r.state === "sending" ? "uncertain" : r.state, server: r.state === "sending" ? false : r.server, t: 0 })));
+    pending.set(id, (Array.isArray(saved) ? saved : []).filter((r) => r && r.id).map((r) => ({ ...r, state: r.state === "sending" ? "uncertain" : r.state, server: r.state === "sending" ? false : r.server, t: 0 })));
   }
   return pending.get(id);
 }
-function savePending(id) { store.set(pendKey(id), rowsOf(id).map(({ id: i, text, at, state, error, handedAt, ord0, server, stale }) => ({ id: i, text, at, state, error, handedAt, ord0, server, stale }))); }
-function dropRow(agent, row) { pending.set(agent, rowsOf(agent).filter((x) => x !== row)); savePending(agent); }
+function savePending(id) {
+  const mine = rowsOf(id).map((r) => Object.fromEntries(ROW_KEYS.map((k) => [k, r[k] ?? null])));
+  const ids = new Set(mine.map((r) => r.id)), stored = store.get(pendKey(id));
+  const rows = [...(Array.isArray(stored) ? stored : []).filter((r) => r && r.id && !ids.has(r.id) && !dropped.has(r.id)), ...mine];
+  const json = JSON.stringify(rows);
+  if (written.get(id) !== json) { written.set(id, json); store.set(pendKey(id), rows); }
+}
+function dropRow(agent, row) { dropped.add(row.id); pending.set(agent, rowsOf(agent).filter((x) => x !== row)); savePending(agent); }
 function applyEntry(row, e) {
-  Object.assign(row, { state: e.state, error: e.error || null, handedAt: e.handedAt || row.handedAt || null, server: e.state === "uncertain", stale: !!e.stale });
-  if (e.at) row.at = e.at;
+  Object.assign(row, { state: e.state, error: e.error || null, handedAt: e.handedAt || row.handedAt || null, server: e.state === "uncertain", stale: !!e.stale, gone: false });
+  if (e.at) { row.at = e.at; row.srvAt = true; }
 }
 async function outboxOf(agent) {
   const o = await getJson(`/api/sessions/${enc(agent)}/outbox`);
@@ -530,7 +576,7 @@ async function refreshOutbox(agent, adopt) {
   try { list = await outboxOf(agent); } catch { return; }
   const rows = rowsOf(agent);
   for (const row of rows) { const e = list.find((x) => x.id === row.id); if (e && !busy.has(row.id)) applyEntry(row, e); }
-  if (adopt) for (const e of list) if (e.deviceId === deviceId && !rows.some((r) => r.id === e.id)) { const r = { id: e.id, text: e.text, t: 0 }; applyEntry(r, e); rows.push(r); }
+  if (adopt) for (const e of list) if (e.deviceId === deviceId && !dropped.has(e.id) && !rows.some((r) => r.id === e.id)) { const r = { id: e.id, text: e.text, t: 0 }; applyEntry(r, e); rows.push(r); }
   savePending(agent);
   if (openId === agent) renderPending();
 }
@@ -538,64 +584,97 @@ function send() {
   const text = input.value.replace(/\s+$/, "");
   if (!text.trim() || !openId) return;
   const agent = openId;
-  const row = { id: newId(), text, at: new Date().toISOString(), state: "sending", ord0: conv?.id === agent ? lastOrd(conv) : null, t: Date.now() };
+  const row = { id: newId(), text, at: new Date().toISOString(), state: "sending", ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : null, t: Date.now() };
   rowsOf(agent).push(row); savePending(agent); // kept before the composer is cleared
   input.value = ""; autosize();
   try { localStorage.removeItem(draftKey(agent)); } catch {}
   renderSendStop();
   post(agent, row);
 }
+// Only a refusal the server answered in full (a 4xx with its body) proves the
+// message was not taken; anything else — no answer, a body that broke off, a
+// 5xx from a proxy — is "not sure".
 async function post(agent, row) {
   if (busy.has(row.id)) return;
-  busy.add(row.id); row.state = "sending"; row.error = null; renderPending(true);
-  let res = null, j = null, entry = null;
+  busy.add(row.id); row.state = "sending"; row.error = null; row.gone = false; renderPending(true);
+  let r = null, entry = null;
   try {
-    try { res = await api(`/api/sessions/${enc(agent)}/message`, { method: "POST", body: { text: row.text, requestId: row.id, when: "auto", deviceId }, timeout: 20000 }); j = await res.json().catch(() => null); } catch {}
-    entry = j?.entry || null;
+    try { r = await api(`/api/sessions/${enc(agent)}/message`, { method: "POST", body: { text: row.text, requestId: row.id, when: "auto", deviceId }, timeout: 20000 }); } catch {}
+    entry = r?.data?.entry || null;
     if (!entry) { try { entry = (await outboxOf(agent)).find((e) => e.id === row.id) || null; } catch {} }
     if (entry) applyEntry(row, entry);
-    else if (res) Object.assign(row, { state: "failed", error: j?.error || `HTTP ${res.status}`, server: false });
-    else Object.assign(row, { state: "uncertain", server: false }); // the outcome is unknown: retry replays this id
+    else if (r && !r.lost && r.data && r.status >= 400 && r.status < 500) Object.assign(row, { state: "failed", error: r.data?.error || `HTTP ${r.status}`, server: false });
+    else Object.assign(row, { state: "uncertain", server: false, error: r && !r.ok ? `HTTP ${r.status}` : null });
   } finally {
     busy.delete(row.id); row.t = Date.now(); savePending(agent);
     if (openId === agent) renderPending();
     refreshNow();
   }
 }
+const TWICE = "Hadron cannot tell whether the agent got this — it may arrive twice. Send it again?";
 async function retry(agent, row) {
   if (busy.has(row.id)) return;
-  if (row.state === "uncertain" && !row.server) { post(agent, row); return; }
+  if (row.state === "uncertain" && !row.server) {
+    // the outcome is unknown: the server's outbox still holding the id means a
+    // replay is safe; gone, the conversation may already show it
+    busy.add(row.id); renderPending();
+    let list = null;
+    try { list = await outboxOf(agent); } catch { toast("Could not reach the server"); }
+    busy.delete(row.id);
+    const e = list?.find((x) => x.id === row.id);
+    if (e) { applyEntry(row, e); savePending(agent); renderPending(); return; }
+    if (list && conv?.id === agent && observed(conv, row)) { dropRow(agent, row); renderPending(); return; }
+    if (!list) { renderPending(); return; }
+    row.gone = true; savePending(agent); renderPending();
+    if (confirm(TWICE)) post(agent, row);
+    return;
+  }
   // the server holds a failed entry, or one it recorded as uncertain (the
   // paste may have landed): remove it, then send under a fresh id
-  if (row.server && !confirm("Hadron is not sure the agent got this — it may already have it. Send it again?")) return;
-  busy.add(row.id); renderPending();
-  let gone = false;
-  try {
-    const r = await api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 });
-    gone = r.ok || r.status === 404;
-    if (r.status === 409) toast("This message is being delivered right now");
-    else if (!gone) toast(`Could not retry (HTTP ${r.status})`);
-  } catch { toast("Could not reach the server"); }
-  busy.delete(row.id);
-  if (!gone) { await refreshOutbox(agent); renderPending(); return; }
-  row.id = newId(); row.at = new Date().toISOString(); row.server = false; row.ord0 = conv?.id === agent ? lastOrd(conv) : row.ord0;
+  if (row.server && !confirm(TWICE)) return;
+  { // a 404 (never held) counts as removed
+    busy.add(row.id); renderPending();
+    let gone = false;
+    try {
+      const r = await api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 });
+      gone = r.ok || r.status === 404;
+      if (r.status === 409) toast("This message is being delivered right now");
+      else if (!gone) toast(`Could not retry (HTTP ${r.status})`);
+    } catch { toast("Could not reach the server"); }
+    busy.delete(row.id);
+    if (!gone) { await refreshOutbox(agent); renderPending(); return; }
+  }
+  dropped.add(row.id);
+  Object.assign(row, { id: newId(), at: new Date().toISOString(), srvAt: false, server: false, ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : row.ord0 });
+  savePending(agent); // the new id is stored before it is sent
   post(agent, row);
 }
+// The row goes only once the server confirms the entry is cancelled or was
+// never there; otherwise it stays with the reason.
 async function discard(agent, row) {
   if (busy.has(row.id)) return;
+  busy.add(row.id); renderPending();
+  let ok = false;
   try {
     const r = await api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 });
-    if (r.status === 409) { toast("This message is being delivered right now"); return; }
-  } catch {}
-  dropRow(agent, row); renderPending();
+    ok = r.ok || r.status === 404;
+    if (r.status === 409) toast("This message is being delivered right now");
+    else if (!ok) toast(`Not discarded (HTTP ${r.status})`);
+  } catch { toast("Could not reach the server — not discarded"); }
+  busy.delete(row.id);
+  if (ok) dropRow(agent, row);
+  renderPending();
 }
 // A handed row is seen once the conversation records it: a user item with the
-// same text (or a command with the same name and args) written after the send,
-// each recorded item claimed by one row at most. Queued rows are never "seen".
+// same text (or a command with the same name and args) written after the send
+// — after the last item held when it was sent, and not before the server's own
+// time for the entry — each recorded item claimed by one row at most.
 function observed(c, row) {
-  const t0 = Date.parse(row.at || "") - 5000, cmd = /^[/!]/.test(row.text) ? row.text.trim().match(/^(!|\/?[^\s]+)\s*([\s\S]*)$/) : null;
+  const t0 = row.srvAt ? Date.parse(row.at || "") : NaN, cmd = /^[/!]/.test(row.text) ? row.text.trim().match(/^(!|\/?[^\s]+)\s*([\s\S]*)$/) : null;
+  if (row.ord0 == null && Number.isNaN(t0)) return false;
   for (const it of [...c.items.values()].sort((a, b) => a.ord - b.ord)) {
-    if (c.claimed.has(it.id) || (row.ord0 != null && it.ord <= row.ord0) || (it.at && Date.parse(it.at) < t0)) continue;
+    if (c.claimed.has(it.id) || (row.ord0 != null && it.ord <= row.ord0)) continue;
+    if (!Number.isNaN(t0) && (!it.at || Date.parse(it.at) < t0)) continue;
     let hit = false;
     if (cmd && it.kind === "command") hit = (it.name || "").replace(/^\//, "") === cmd[1].replace(/^[/]/, "") && (it.args || "") === cmd[2].trim();
     else if (it.kind === "user" && typeof it.text === "string") hit = it.text === row.text || (it.truncated && row.text.startsWith(it.text));
@@ -604,8 +683,9 @@ function observed(c, row) {
   return false;
 }
 // Follow this device's rows: the sessions list's outbox moves queued → handed;
-// a row the outbox no longer holds was cancelled (queued) or delivered long ago
-// (handed); the conversation recording a handed row removes it.
+// a queued or handed row the outbox no longer holds was cancelled or delivered
+// long ago; a sending or uncertain one is "not sure" with Send again; the
+// conversation recording a handed (or unsure) row removes it.
 function syncPending() {
   if (!openId) return;
   const agent = openId, s = sess(agent), rows = rowsOf(agent), wire = s?.outbox || [];
@@ -613,11 +693,11 @@ function syncPending() {
     if (busy.has(row.id)) continue;
     const w = wire.find((e) => e.id === row.id), fresh = s && sessionsFrom > row.t;
     if (w && fresh) applyEntry(row, w);
-    const seen = row.state === "handed" && conv && conv.id === agent && observed(conv, row);
+    const seen = (row.state === "handed" || (row.state === "uncertain" && !w)) && conv && conv.id === agent && observed(conv, row);
     if (seen || (!w && fresh && (row.state === "queued" || row.state === "handed"))) {
       if (w) api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE" }).catch(() => {});
       dropRow(agent, row);
-    }
+    } else if (!w && fresh && (row.state === "sending" || row.state === "uncertain")) Object.assign(row, { state: "uncertain", server: false, gone: true });
   }
   savePending(agent);
   renderPending();
@@ -627,7 +707,7 @@ function renderPending(follow) {
   const rows = openId ? rowsOf(openId) : [];
   const units = rows.map((r) => {
     const b = busy.has(r.id), slow = r.state === "handed" && r.t && Date.now() - r.t > 20000;
-    return { key: r.id, row: r, b, slow, sig: `${r.id}|${r.state}|${r.error}|${slow}|${b}|${r.stale}` };
+    return { key: r.id, row: r, b, slow, sig: `${r.id}|${r.state}|${r.error}|${slow}|${b}|${r.stale}|${r.gone}` };
   });
   const was = atBottom;
   const fr = reconcile($("pending"), units, pendNodes, (u) => {
@@ -637,7 +717,7 @@ function renderPending(follow) {
     const label = u.b ? "Sending…" : r.stale ? "Written for an earlier conversation" : u.slow ? "Sent · not in the conversation yet" : (r.server ? "Not sure the agent got this" : LABEL[r.state] || r.state) + (r.error ? ` — ${r.error}` : "");
     meta.appendChild(el("span", "", label));
     if (!u.b && (r.state === "failed" || r.state === "uncertain" || r.stale)) {
-      if (!r.stale) { const a = el("button", "link", "Retry"); a.type = "button"; a.addEventListener("click", () => retry(openId, r)); meta.appendChild(a); }
+      if (!r.stale) { const a = el("button", "link", r.gone ? "Send again" : "Retry"); a.type = "button"; a.addEventListener("click", () => retry(openId, r)); meta.appendChild(a); }
       const d = el("button", "link", "Discard"); d.type = "button"; d.addEventListener("click", () => discard(openId, r));
       meta.appendChild(d);
     }
@@ -649,14 +729,31 @@ function renderPending(follow) {
 
 // ── permission card ──
 // Every section of the dialog is shown, in order, as text: what is being
-// authorised is never clipped (the card scrolls).
-let answered = null; // { key, at }
-let cardField = null; // { mode: "option"|"amend", n }
+// authorised is never clipped (the card scrolls). Everything the card holds
+// (an open note field and its text, a request in flight, "answered") belongs
+// to one showing of one dialog — agent + key@at — and is dropped when that
+// changes; a note is sent only if the current dialog still opens a field there.
+const showing = (d) => `${d.key}@${d.at || ""}`;
+let cardSt = null; // { id, field: {mode, n, label}|null, note, focus, inflight, answered }
+function cardState(d) {
+  const id = `${openId}|${showing(d)}`;
+  if (!cardSt || cardSt.id !== id) cardSt = { id, field: null, note: "", focus: false, inflight: false, answered: false };
+  return cardSt;
+}
+const isCancel = (o) => /\(esc\)/i.test(o.label || "");
 function renderCard() {
   const card = $("card"), s = sess(openId), d = s && s.state === "blocked" ? s.dialog : null;
-  if (!d || !d.key) { card.hidden = true; card._sig = ""; cardField = null; card.replaceChildren(); return; }
-  const wait = !!(answered && answered.key === d.key && Date.now() - answered.at < 10000);
-  const sig = `${d.key}|${wait}|${cardField ? cardField.mode + cardField.n : ""}|${(d.options || []).map((o) => o.selected ? 1 : 0).join("")}`;
+  if (!d || !d.key) {
+    cardSt = null; card.parentElement.classList.remove("noting");
+    const plain = s?.state === "blocked" && (!s.blockReason || s.blockReason === "Needs input");
+    const sig = plain ? "plain" : "";
+    card.hidden = !plain;
+    if (card._sig !== sig) { card._sig = sig; card.replaceChildren(); if (plain) card.appendChild(el("div", "card-note", "Answer this in the terminal")); }
+    return;
+  }
+  const cs = cardState(d), done = !!d.answeredAt || cs.answered, lock = done || cs.inflight;
+  card.parentElement.classList.toggle("noting", !!cs.field && !lock);
+  const sig = `${cs.id}|${done}|${cs.inflight}|${cs.field ? cs.field.mode + cs.field.n : ""}|${(d.options || []).map((o) => o.selected ? 1 : 0).join("")}`;
   card.hidden = false;
   if (card._sig === sig) return;
   card._sig = sig;
@@ -664,11 +761,12 @@ function renderCard() {
   const head = el("div", "card-head");
   head.append(el("span", "badge", { permission: "Permission", plan: "Plan", question: "Question", select: "Choose" }[d.kind] || "Needs input"), el("span", "card-title", d.title || ""));
   card.appendChild(head);
-  if (d.truncated) card.appendChild(el("div", "card-warn", "Long dialog, shown in part — check the terminal before answering"));
+  if (d.truncated) card.appendChild(el("div", "card-warn", "Shown incomplete — answer in the terminal"));
   for (const x of d.sections || []) {
-    let t = String(x.text || "");
-    if (!x.code && d.title && t.startsWith(d.title)) t = t.slice(d.title.length).replace(/^\s+/, "");
-    if (t.trim() && !(!x.code && t.trim() === (d.question || "").trim())) card.appendChild(el(x.code ? "pre" : "div", x.code ? "card-code" : "card-text", t));
+    // a text line that IS the title or the question (drawn above / below) is left out
+    const dup = new Set([d.title, d.question].filter(Boolean).map((v) => v.trim()));
+    const t = x.code ? String(x.text || "") : String(x.text || "").split("\n").filter((l) => !dup.has(l.trim())).join("\n").trim();
+    if (t.trim()) card.appendChild(el(x.code ? "pre" : "div", x.code ? "card-code" : "card-text", t));
   }
   if (d.question) card.appendChild(el("div", "card-q", d.question));
   const opts = el("div", "card-opts");
@@ -676,44 +774,50 @@ function renderCard() {
     const b = el("button", `opt${o.selected ? " sel" : ""}`); b.type = "button";
     b.appendChild(el("span", "opt-label", o.label));
     if (o.detail) b.appendChild(el("span", "opt-detail", o.detail));
-    b.disabled = wait || !!o.disabled || (d.numbered && o.n > 9);
-    b.addEventListener("click", () => { if (o.text) { cardField = { mode: "option", n: o.n }; renderCard(); } else answer(d, { action: "option", n: o.n }); });
+    b.disabled = lock || !!o.disabled || (d.numbered && o.n > 9) || (!!d.truncated && !isCancel(o));
+    b.addEventListener("click", () => { if (o.text) { cs.field = { mode: "option", n: o.n, label: o.label }; cs.focus = true; renderCard(); } else answer(d, { action: "option", n: o.n }); });
     opts.appendChild(b);
   }
   card.appendChild(opts);
-  if (cardField) {
+  if (cs.field && !lock) {
     const f = el("div", "card-field"), inp = el("input"), go = el("button", "go", "Send");
-    inp.placeholder = cardField.mode === "amend" ? "Tell it what to do instead" : "Optional note"; go.type = "button";
+    inp.placeholder = cs.field.mode === "amend" ? "Tell it what to do instead" : "Optional note"; go.type = "button";
+    inp.maxLength = 500; inp.value = cs.note;
+    inp.addEventListener("input", () => { cs.note = inp.value; });
     go.addEventListener("click", () => {
-      const t = inp.value.trim().slice(0, 500);
-      if (cardField.mode === "amend") { if (t) answer(d, { action: "amend", text: t }); }
-      else answer(d, { action: "option", n: cardField.n, ...(t ? { text: t } : {}) });
+      const t = cs.note.trim(), cur = sess(openId)?.dialog, field = cs.field;
+      const o = cur && showing(cur) === showing(d) ? (cur.options || []).find((x) => x.n === field.n) : null;
+      const still = cur && showing(cur) === showing(d) && (field.mode === "amend" ? cur.amend : o && o.label === field.label && (!t || o.text));
+      if (!still) { cs.field = null; renderCard(); toast("The dialog changed — the note was not sent"); return; }
+      if (field.mode === "amend") { if (t) answer(d, { action: "amend", text: t }); }
+      else answer(d, { action: "option", n: field.n, ...(t ? { text: t } : {}) });
     });
     f.append(inp, go); card.appendChild(f);
-    setTimeout(() => inp.focus(), 0);
+    if (cs.focus) { cs.focus = false; setTimeout(() => inp.focus(), 0); }
   }
   const foot = el("div", "card-foot");
-  if (d.amend) { const a = el("button", "link", "Amend…"); a.type = "button"; a.disabled = wait; a.addEventListener("click", () => { cardField = { mode: "amend" }; renderCard(); }); foot.appendChild(a); }
-  if (d.cancel) { const c = el("button", "link", "Cancel"); c.type = "button"; c.disabled = wait; c.addEventListener("click", () => answer(d, { action: "cancel" })); foot.appendChild(c); }
-  if (wait) foot.appendChild(el("span", "card-note", "Answered · waiting…"));
+  if (d.amend && !d.truncated) { const a = el("button", "link", "Amend…"); a.type = "button"; a.disabled = lock; a.addEventListener("click", () => { cs.field = { mode: "amend" }; cs.focus = true; renderCard(); }); foot.appendChild(a); }
+  if (d.cancel) { const c = el("button", "link", "Cancel"); c.type = "button"; c.disabled = lock; c.addEventListener("click", () => answer(d, { action: "cancel" })); foot.appendChild(c); }
+  if (done) foot.appendChild(el("span", "card-note", "Answered · waiting…"));
   if (foot.childNodes.length) card.appendChild(foot);
 }
 async function answer(d, body) {
-  const id = openId;
-  answered = { key: d.key, at: Date.now() }; cardField = null; renderCard();
-  try {
-    const r = await api(`/api/sessions/${enc(id)}/dialog/answer`, { method: "POST", body: { ...body, key: d.key }, timeout: 15000 });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      answered = null;
-      const s = sess(id);
-      if (r.status === 409 && s) {
-        if (j.state) s.state = j.state;
-        s.dialog = j.dialog || null;
-        toast(s.state === "blocked" && s.dialog ? "The dialog changed — showing the current one" : "Already answered");
-      } else toast(j.error || `Not answered (HTTP ${r.status})`);
-    }
-  } catch { answered = null; toast("Could not reach the server"); }
+  const id = openId, cs = cardState(d);
+  if (cs.inflight) return;
+  cs.inflight = true; renderCard();
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(id)}/dialog/answer`, { method: "POST", body: { ...body, key: d.key }, timeout: 15000 }); } catch {}
+  cs.inflight = false;
+  if (r?.ok) { cs.answered = true; cs.field = null; }
+  else if (!r) toast("Could not reach the server — check the terminal before answering again");
+  else {
+    const s = sess(id), j = r.data || {};
+    if (r.status === 409 && s) {
+      if (j.state) s.state = j.state;
+      s.dialog = j.dialog || null;
+      toast(s.state === "blocked" && s.dialog ? "The dialog changed — showing the current one" : "Already answered");
+    } else toast(j.error || `Not answered (HTTP ${r.status})`);
+  }
   if (openId === id) { renderCard(); renderChrome(); }
   refreshNow();
 }
@@ -723,7 +827,7 @@ const acked = new Map();
 function maybeAck() {
   const s = sess(openId), c = conv;
   if (!s || !c || c.id !== s.id || document.hidden || !needsMe(s) || s.state === "blocked" || !atBottom) return;
-  if (!c.tailSince || Date.now() - c.tailSince < 1000 || acked.get(s.id) === s.attentionRev) return;
+  if (!c.tailSince || c.tailRev !== s.attentionRev || Date.now() - c.tailSince < 1000 || acked.get(s.id) === s.attentionRev) return;
   acked.set(s.id, s.attentionRev);
   const rev = s.attentionRev;
   api(`/api/sessions/${enc(s.id)}`, { method: "PATCH", body: { ackRev: rev } })
@@ -737,9 +841,9 @@ function openConv(id, push) {
   const fresh = openId !== id || !conv;
   if (fresh) {
     sendAfterIme = null;
-    openId = id; conv = freshConv(id);
+    openId = id; conv = freshConv(id); health.c = 0; renderOffline();
     $("items").replaceChildren(); $("pending").replaceChildren(); pendNodes.clear();
-    atBottom = true; unseen = false; $("pill").hidden = true; answered = null; cardField = null; $("card")._sig = "";
+    atBottom = true; unseen = false; $("pill").hidden = true; cardSt = null; $("card")._sig = "";
     let draft = ""; try { draft = localStorage.getItem(draftKey(id)) || ""; } catch {}
     input.value = draft;
   }
@@ -750,9 +854,9 @@ function openConv(id, push) {
 }
 function showList() {
   sendAfterIme = null;
-  openId = null; conv = null;
+  openId = null; conv = null; health.c = 0; renderOffline();
   $("items").replaceChildren(); $("pending").replaceChildren(); pendNodes.clear();
-  const card = $("card"); card.replaceChildren(); card.hidden = true; card._sig = "";
+  const card = $("card"); card.replaceChildren(); card.hidden = true; card._sig = ""; cardSt = null; card.parentElement.classList.remove("noting");
   $("conv-screen").hidden = true; $("list-screen").hidden = false;
   renderList(); refreshNow();
 }

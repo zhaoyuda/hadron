@@ -23,7 +23,7 @@ button:disabled { opacity: .45; cursor: default; }
 .scroller { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 
 .offline {
-  position: fixed; z-index: 20; left: 12px; right: 12px; top: calc(var(--sat) + 8px);
+  position: fixed; z-index: 20; left: 12px; right: 12px; top: calc(var(--sat) + 68px); /* under the header: Back and the title stay visible */
   padding: 10px 14px; border-radius: 14px; background: #4a2a22; color: #ffd9cc;
   font-size: 14px; text-align: center; box-shadow: 0 6px 24px #0008; pointer-events: none;
 }
@@ -57,10 +57,11 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .row-state { font-weight: 600; margin-right: 6px; }
 .row-state::after { content: " ·"; font-weight: 400; color: var(--muted); }
-.st-need .row-state, .st-done .row-state { color: var(--accent); }
-.st-work .row-state { color: var(--text); }
-.dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
-.st-work .dot { background: var(--muted); }
+.st-need .row-state { color: var(--accent); }
+.st-work .row-state, .st-done .row-state { color: var(--text); }
+.dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.st-need .dot { background: var(--accent); }
+.st-done .dot { background: var(--text); }
 .empty { color: var(--muted); text-align: center; padding: 48px 20px; }
 
 /* ── conversation ── */
@@ -72,7 +73,7 @@ button:disabled { opacity: .45; cursor: default; }
 .bar-title { flex: 1; min-width: 0; text-align: left; }
 #title { font-size: 18px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #sub { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#sub.st-need, #sub.st-done { color: var(--accent); }
+#sub.st-need { color: var(--accent); }
 .ring { flex: none; position: relative; width: 44px; height: 44px; display: grid; place-items: center; }
 .ring svg { transform: rotate(-90deg); }
 .ring b { position: absolute; font-size: 12px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
@@ -115,7 +116,7 @@ button:disabled { opacity: .45; cursor: default; }
   background: #141413; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px;
   overflow-x: auto; overscroll-behavior-x: contain;
 }
-.md pre code { background: none; padding: 0; border-radius: 0; font-size: 13.5px; white-space: pre; }
+.md pre code { background: none; padding: 0; border-radius: 0; font-size: 14px; white-space: pre; }
 .md table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 14.5px; }
 .md th, .md td { border: 1px solid var(--line); padding: 6px 10px; }
 .md hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
@@ -123,7 +124,7 @@ button:disabled { opacity: .45; cursor: default; }
 
 .out pre {
   margin: 0; max-height: 9.5em; overflow: auto; padding: 10px 14px; border-radius: 14px;
-  background: #141413; color: var(--muted); font: 13px/1.45 var(--mono); white-space: pre-wrap;
+  background: #141413; color: var(--muted); font: 14px/1.45 var(--mono); white-space: pre-wrap;
 }
 .note { color: var(--muted); font-size: 13.5px; text-align: center; }
 .note.err { color: var(--bad); }
@@ -148,7 +149,7 @@ button:disabled { opacity: .45; cursor: default; }
 .tool-mark.bad { color: var(--bad); }
 .tool-out {
   margin: 2px 0 8px 14px; padding: 10px 12px; border-radius: 12px; background: #141413;
-  color: var(--muted); font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--muted); font: 14px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
   max-height: 35dvh; overflow: auto; overscroll-behavior: contain;
 }
 .tool-cut { margin: -4px 0 8px 14px; color: var(--muted); font-size: 12.5px; font-style: italic; }
@@ -200,7 +201,10 @@ button:disabled { opacity: .45; cursor: default; }
   flex: 1; min-width: 0; resize: none; border: 0; outline: 0; background: none; color: var(--text);
   font-family: inherit; font-size: 18px; line-height: 27px; padding: 9px 0; max-height: min(216px, 32dvh); min-height: 45px; box-sizing: border-box;
 }
+.composer textarea:focus { max-height: 50dvh; }
 .composer textarea::placeholder { color: var(--muted); }
+.dock.noting .composer { display: none; }
+#note { padding: 0 16px 6px; }
 .send {
   flex: none; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
   background: var(--text); color: var(--bg); transition: opacity .15s, transform .1s;
