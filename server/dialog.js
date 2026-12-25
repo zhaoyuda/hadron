@@ -309,7 +309,10 @@ export function parseDialog(rawLines, opts = {}) {
   for (const l of body) {
     if (DASHED_RULE_RE.test(l)) { flush(); code = !code; continue; }
     if (!code && SOLID_RULE_RE.test(l)) { flush(); continue; }
-    const raw = code ? l : l.trim();
+    // a code row (the command, the diff) goes out whole: a row is at most MAX_ROW
+    // chars (clipRows), and the card must show what is being approved
+    if (code) { cur.push(l); continue; }
+    const raw = l.trim();
     if (raw.length > DIALOG_MAX_LINE) truncated = true;   // the card does not show the whole line
     cur.push(clip(raw));
   }

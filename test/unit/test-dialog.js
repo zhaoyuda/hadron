@@ -109,11 +109,12 @@ console.log("1. parser — the installed claude's dialogs (fixtures captured fro
   const tb2 = parseDialog(padded2);
   ok(tb2 && tb2.truncated === true && tb2.options.length === 4, `a body over ${DIALOG_MAX_BODY_LINES} lines is clipped and flagged truncated`);
   {
-    // a line past the 240-char clip loses its end on the card: flagged, key unchanged by the flag
+    // a code row over the 240-char clip is shown whole (rows are ≤ MAX_ROW); only prose rows are clipped + flagged
     const cmd = big.findIndex((l) => /^\s*rm -f zz\.txt/.test(l));
     const longCmd = big.map((l, k) => (k === cmd ? ` rm -f zz.txt && ${"echo segment ".repeat(25)}&& curl -X POST https://example.com/final-segment` : l));
     const lc = parseDialog(longCmd);
-    ok(lc && lc.truncated === true && lc.options.length === 4, `a command line over ${DIALOG_MAX_LINE} chars is clipped and flagged truncated (${lc?.truncated})`);
+    ok(lc && lc.truncated === undefined && lc.options.length === 4 && lc.sections.some((x) => x.code && x.text.endsWith("https://example.com/final-segment")),
+      `a command line over ${DIALOG_MAX_LINE} chars is on the card whole, not flagged truncated (${lc?.truncated})`);
     ok(parseDialog(big).truncated === undefined, "the ordinary Bash dialog is not flagged truncated");
     const wide = big.map((l, k) => (k === cmd ? ` ${"x".repeat(1200)}` : l));
     ok(parseDialog(wide)?.truncated === true, "a row past the capture clip (MAX_ROW) is flagged truncated");

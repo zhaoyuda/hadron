@@ -911,7 +911,7 @@ npm test
 #                            the ❯ marker blanked — the same screen is the same key, options that differ only past a row's
 #                            1000-char clip, the 240-char line clip or the 40-line cap are different keys; `render` hashes
 #                            the unclipped screen)}; the Tip line and the preamble above the first ──── are dropped, a body over 40
-#                            lines keeps its LAST lines (the question) and says truncated, so does a line cut at the 240-char clip or a row
+#                            lines keeps its LAST lines (the question) and says truncated, so does a prose line cut at the 240-char clip (a code row — the command, the diff — goes out whole) or a row
 #                            cut at MAX_ROW (the phone shows such a dialog incomplete), non-dialog panes → null; on
 #                            the 5a/5b blocked verdicts, `session.dialog` runtime-only (refreshed every capture while
 #                            blocked, `at` kept across captures of the same screen, cleared when the state leaves blocked,

@@ -288,7 +288,7 @@ async function pollConv() {
         break;
       }
       if (!applyPage(c, data, after !== null)) { after = null; continue; }
-      c.complete = data.complete !== false && !data.more;
+      c.complete = data.complete !== false && !(after !== null && data.more);   // on a tail page `more` = earlier items
       after = data.more && data.nextAfter !== data.rev ? data.nextAfter : null;
       if (after === null) break;
     }
