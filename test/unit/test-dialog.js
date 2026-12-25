@@ -746,11 +746,16 @@ async function main() {
   ok(a.status === 409 && /not showing/.test(a.json.error) && a.json.dialog === null, `answering while idle → 409 (${a.status} "${a.json.error}")`);
 
   console.log("\n4. the same dialog again is the same key; a second answer is refused");
+  const at1 = d.at;
   await press(id, "D");
   d = await dialogUp(id);
   ok(d && d.key === key, `D brings the dialog back with the same key (${d?.key})`);
-  a = await answer(id, { action: "option", n: 4, key });
-  ok(a.status === 200, "option 4 (No) → 200");
+  ok(d.at && d.at !== at1, `…as a new showing: another \`at\` (${at1} → ${d.at})`);
+  a = await answer(id, { action: "option", n: 4, key, at: at1 });
+  ok(a.status === 409 && /shown again/.test(a.json.error) && a.json.dialog?.at === d.at, `an answer carrying the earlier showing's \`at\` → 409 with the current one (${a.status} "${a.json.error}")`);
+  ok(keysLog().join(",") === "2,D", `…nothing typed (${keysLog().join(",")})`);
+  a = await answer(id, { action: "option", n: 4, key, at: d.at });
+  ok(a.status === 200, "option 4 (No) with this showing's `at` → 200");
   const b = await answer(id, { action: "option", n: 1, key });
   ok(b.status === 409 || b.status === 200 && false, `a second answer to the same dialog → 409 (${b.status} "${b.json.error}")`);
   ok(await until(() => keysLog().join(",") === "2,D,4", 3000), `keys so far: ${keysLog().join(",")}`);
@@ -868,6 +873,7 @@ async function main() {
     [{ action: "amend", key: d.key }, "amend without text"],
     [{ action: "amend", text: "a\nb", key: d.key }, "text with a newline"],
     [{ action: "option", n: 1, text: "x".repeat(501), key: d.key }, "text too long (send-keys -l is reliable only for short text)"],
+    [{ action: "option", n: 1, key: d.key, at: 5 }, "at not a string"],
   ];
   for (const [body, what] of bad) { const x = await answer(id, body); ok(x.status === 400, `${what} → 400 (${x.status})`); }
   a = await answer(id, { action: "option", n: 9, key: d.key });

@@ -453,9 +453,12 @@ function renderItems(quiet) {
   // The dwell before an ack starts once a successful, complete, readable
   // picture of a real conversation shows its tail, for this attentionRev.
   const rev = s?.attentionRev ?? null;
-  if (c.tailRev !== rev) { c.tailRev = rev; c.tailSince = 0; }
-  if (c.okAt && c.readable && c.complete && !c.reason && atBottom && !c.tailSince) c.tailSince = Date.now();
+  if (c.tailRev !== rev || !readPicture(c)) { c.tailRev = rev; c.tailSince = 0; }
+  if (readPicture(c) && atBottom && !c.tailSince) c.tailSince = Date.now();
 }
+// a picture worth acking: answered, readable, complete, with something in it
+// and its latest item held (not trimmed off)
+function readPicture(c) { return !!(c.okAt && c.readable && c.complete && !c.reason && c.items.size && !c.tailCut); }
 $("earlier").addEventListener("click", async () => {
   const c = conv, b = $("earlier"), f = firstOrd(c);
   if (f === null || b.dataset.busy) return;
@@ -546,19 +549,26 @@ const newId = () => `c-${Date.now().toString(36)}-${Math.random().toString(36).s
 const deviceId = (() => { try { let d = localStorage.getItem("hadron-m-device"); if (!d) { d = `m-${Math.random().toString(36).slice(2, 10)}`; localStorage.setItem("hadron-m-device", d); } return d; } catch { return "m-phone"; } })();
 const pendKey = (id) => `hadron-m-pending-${id}`;
 const ROW_KEYS = ["id", "text", "at", "srvAt", "state", "error", "handedAt", "ord0", "server", "stale", "gone"];
+const seen = new Map(); // agentId → row ids last found in storage
+const storedIds = (id) => { const v = store.get(pendKey(id)); return new Set(Array.isArray(v) ? v.map((r) => r?.id) : []); };
 function rowsOf(id) {
   if (!pending.has(id)) {
     const saved = store.get(pendKey(id));
+    seen.set(id, storedIds(id));
     pending.set(id, (Array.isArray(saved) ? saved : []).filter((r) => r && r.id).map((r) => ({ ...r, state: r.state === "sending" ? "uncertain" : r.state, server: r.state === "sending" ? false : r.server, t: 0 })));
   }
   return pending.get(id);
 }
 function savePending(id) {
+  // a row this tab found stored that is gone from storage now was removed by another tab
+  const now = storedIds(id), away = [...(seen.get(id) || [])].filter((x) => !now.has(x) && !busy.has(x));
+  if (away.length) { away.forEach((x) => dropped.add(x)); pending.set(id, rowsOf(id).filter((r) => !away.includes(r.id))); }
   const mine = rowsOf(id).map((r) => Object.fromEntries(ROW_KEYS.map((k) => [k, r[k] ?? null])));
   const ids = new Set(mine.map((r) => r.id)), stored = store.get(pendKey(id));
   const rows = [...(Array.isArray(stored) ? stored : []).filter((r) => r && r.id && !ids.has(r.id) && !dropped.has(r.id)), ...mine];
   const json = JSON.stringify(rows);
   if (written.get(id) !== json) { written.set(id, json); store.set(pendKey(id), rows); }
+  seen.set(id, storedIds(id));
 }
 function dropRow(agent, row) { dropped.add(row.id); pending.set(agent, rowsOf(agent).filter((x) => x !== row)); savePending(agent); }
 function applyEntry(row, e) {
@@ -645,8 +655,8 @@ async function retry(agent, row) {
     if (!gone) { await refreshOutbox(agent); renderPending(); return; }
   }
   dropped.add(row.id);
-  Object.assign(row, { id: newId(), at: new Date().toISOString(), srvAt: false, server: false, ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : row.ord0 });
-  savePending(agent); // the new id is stored before it is sent
+  Object.assign(row, { id: newId(), at: new Date().toISOString(), srvAt: false, server: false, state: "sending", error: null, gone: false, ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : row.ord0 });
+  savePending(agent); // stored as sending before it is sent: a reload makes it "not sure"
   post(agent, row);
 }
 // The row goes only once the server confirms the entry is cancelled or was
@@ -806,7 +816,7 @@ async function answer(d, body) {
   if (cs.inflight) return;
   cs.inflight = true; renderCard();
   let r = null;
-  try { r = await api(`/api/sessions/${enc(id)}/dialog/answer`, { method: "POST", body: { ...body, key: d.key }, timeout: 15000 }); } catch {}
+  try { r = await api(`/api/sessions/${enc(id)}/dialog/answer`, { method: "POST", body: { ...body, key: d.key, ...(d.at ? { at: d.at } : {}) }, timeout: 15000 }); } catch {}
   cs.inflight = false;
   if (r?.ok) { cs.answered = true; cs.field = null; }
   else if (!r) toast("Could not reach the server — check the terminal before answering again");
@@ -827,7 +837,7 @@ const acked = new Map();
 function maybeAck() {
   const s = sess(openId), c = conv;
   if (!s || !c || c.id !== s.id || document.hidden || !needsMe(s) || s.state === "blocked" || !atBottom) return;
-  if (!c.tailSince || c.tailRev !== s.attentionRev || Date.now() - c.tailSince < 1000 || acked.get(s.id) === s.attentionRev) return;
+  if (!c.tailSince || !readPicture(c) || c.tailRev !== s.attentionRev || Date.now() - c.tailSince < 1000 || acked.get(s.id) === s.attentionRev) return;
   acked.set(s.id, s.attentionRev);
   const rev = s.attentionRev;
   api(`/api/sessions/${enc(s.id)}`, { method: "PATCH", body: { ackRev: rev } })

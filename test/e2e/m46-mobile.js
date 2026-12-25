@@ -286,6 +286,26 @@ try {
   r.ok(await until(() => count("失败的消息") === 1, 15000) && await until(async () => (await pend.count()) === 0), "Retry again: removed, sent under a fresh id, recorded");
   await page.unroute("**/api/sessions/alpha/message"); await page.unroute("**/api/sessions/alpha/outbox/*");
 
+  // ── a reload while Retry's send is in flight: the row is "not sure", never "Not delivered" again ──
+  let first = true;
+  await page.route("**/api/sessions/alpha/message", (route) => {
+    if (!first) return; // Retry's send never answers before the reload
+    first = false;
+    const id = route.request().postDataJSON().requestId;
+    return route.fulfill({ status: 409, json: { error: "pane gone (test)", entry: { id, text: "x", at: now(), state: "failed", error: "pane gone (test)" } } });
+  });
+  await ta.type("重试中刷新", { delay: 15 });
+  await page.locator("#send").tap();
+  r.ok(await until(async () => /Not delivered/.test(await pend.textContent().catch(() => ""))), "a refused send to retry");
+  await pend.locator("button", { hasText: "Retry" }).tap();
+  r.ok(await until(async () => /Sending/.test(await pend.textContent().catch(() => ""))), "Retry: removed, sending under a fresh id");
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.unroute("**/api/sessions/alpha/message");
+  r.ok(await until(async () => (await pend.count()) === 1 && /Send again/.test(await pend.textContent())), `…reloaded mid-send: the row asks before sending again (${(await pend.textContent().catch(() => "")).trim()})`);
+  r.ok(!/Not delivered/.test(await pend.textContent()), "…and does not say Not delivered");
+  await pend.locator("button", { hasText: "Discard" }).tap();
+  r.ok(await until(async () => (await pend.count()) === 0) && count("重试中刷新") === 0, "…discarded, nothing typed");
+
   // ── Discard: the row goes only once the server confirms ──
   await page.route("**/api/sessions/alpha/message", (route) => {
     const id = route.request().postDataJSON().requestId;
@@ -302,6 +322,25 @@ try {
   await pend.locator("button", { hasText: "Discard" }).tap();
   r.ok(await until(async () => (await pend.count()) === 0), "Discard answered (404: the server never held it) → the row goes");
   r.ok(count("丢弃的消息") === 0, "…nothing typed");
+
+  // ── another tab removed a row: this tab's next save does not bring it back ──
+  await page.route("**/api/sessions/alpha/message", (route) => {
+    const id = route.request().postDataJSON().requestId;
+    return route.fulfill({ status: 409, json: { error: "pane gone (test)", entry: { id, text: "x", at: now(), state: "failed", error: "pane gone (test)" } } });
+  });
+  const storedTexts = () => page.evaluate(() => (JSON.parse(localStorage.getItem("hadron-m-pending-alpha") || "[]")).map((x) => x.text));
+  await ta.type("别的标签删了", { delay: 15 });
+  await page.locator("#send").tap();
+  r.ok(await until(async () => /Not delivered/.test(await pend.textContent().catch(() => "")) && (await storedTexts()).includes("别的标签删了")), "a failed row, stored");
+  await page.evaluate(() => { const k = "hadron-m-pending-alpha"; localStorage.setItem(k, JSON.stringify(JSON.parse(localStorage.getItem(k)).filter((x) => x.text !== "别的标签删了"))); });
+  await ta.type("这一个留下", { delay: 15 });
+  await page.locator("#send").tap();
+  r.ok(await until(async () => (await storedTexts()).includes("这一个留下")), "this tab saves its next row");
+  const afterSave = await storedTexts();
+  r.ok(!afterSave.includes("别的标签删了") && await until(async () => (await pend.count()) === 1 && /这一个留下/.test(await pend.textContent())), `…the row the other tab removed stays removed (${JSON.stringify(afterSave)})`);
+  await page.unroute("**/api/sessions/alpha/message");
+  await pend.locator("button", { hasText: "Discard" }).tap();
+  r.ok(await until(async () => (await pend.count()) === 0), "…discarded");
 
   // ── ■ stop ──
   tmux(["send-keys", "-t", tmuxOf("alpha"), "M33WORK", "Enter"]);
@@ -350,8 +389,10 @@ try {
   r.ok(carlBox.length === 1 && carlBox[0].state === "queued" && /Will send after this turn/.test(await pend.textContent().catch(() => "")), `…an earlier identical prompt never counts as its delivery (${carlBox.map((e) => e.state).join(",")})`);
   for (const e of carlBox) await api("DELETE", `/api/sessions/carl/outbox/${e.id}`);
   r.ok(await until(async () => (await pend.count()) === 0, 8000), "…cancelled elsewhere: the row goes");
+  const shownAt = (await agentRec("carl")).dialog?.at;
   await card.locator(".opt").first().tap();
   r.ok(await until(() => keys().join(",") === "1", 5000), `a tap on Yes → claude got "1" (${keys().join(",")})`);
+  r.ok(shownAt && answers.at(-1)?.at === shownAt, `…the answer names the showing it was drawn for (at ${answers.at(-1)?.at})`);
   r.ok(await until(() => card.isHidden(), 10000), "…the card goes once the pane is idle");
 
   // stale card: the list is frozen with the dialog, the terminal answers it first
@@ -521,6 +562,23 @@ try {
   await sleep(3500);
   r.ok((await agentRec("beta")).ackRev === 0, "a conversation that does not load is not acked");
   await page.unroute("**/api/sessions/beta/conversation*");
+  await page.locator("#back").tap();
+  // the picture is judged when the ack would go, not only when the dwell began
+  const bItem = { id: "b1", kind: "assistant", ord: 1, rev: 1, blocks: [{ type: "text", text: "看过了 READ" }] };
+  for (const [what, later] of [["empty", null], ["readable:false", { readable: false }], ["complete:false", { complete: false, more: false }]]) {
+    let n = 0;
+    await page.route("**/api/sessions/beta/conversation*", (route) => {
+      const base = { conversationId: "conv-b", generation: 1, rev: 1, more: false, earlier: false, readable: true, complete: true };
+      if (!later) return route.fulfill({ json: { ...base, rev: 0, items: [] } });
+      return route.fulfill({ json: n++ ? { ...base, items: [], ...later } : { ...base, items: [bItem] } });
+    });
+    await rows.locator('.row[data-id="beta"]').tap();
+    await sleep(4500);
+    r.ok((await agentRec("beta")).ackRev === 0, `a conversation that turns ${what} is not acked`);
+    await page.unroute("**/api/sessions/beta/conversation*");
+    await page.locator("#back").tap();
+  }
+  await rows.locator('.row[data-id="beta"]').tap();
   r.ok(await until(async () => (await agentRec("beta")).ackRev === 2, 8000), "…once it shows, a second on it acks it");
 
   // ── a request that never answers does not stop the polling ──

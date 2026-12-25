@@ -2757,16 +2757,20 @@ app.post("/api/sessions/:id/dialog/answer", async (req, res) => {
   if (!isValidId(id)) return res.status(400).json({ error: "invalid id" });
   const s = sessions.get(id);
   if (!s) return res.status(404).json({ error: "session not found" });
-  const { action, n, text, key } = req.body || {};
+  const { action, n, text, key, at } = req.body || {};
   if (!["option", "cancel", "amend"].includes(action)) return res.status(400).json({ error: "action must be option, cancel or amend" });
   if (typeof key !== "string" || !/^[0-9a-f]{8}$/.test(key)) return res.status(400).json({ error: "key (the dialog's key) required" });
   if (text !== undefined && (typeof text !== "string" || text.length > DIALOG_TEXT_MAX || /[\x00-\x1f\x7f]/.test(text))) return res.status(400).json({ error: `text must be one line of at most ${DIALOG_TEXT_MAX} characters` });
   if (action === "amend" && !(text && text.trim())) return res.status(400).json({ error: "amend needs text" });
+  if (at !== undefined && (typeof at !== "string" || at.length > 40)) return res.status(400).json({ error: "at must be the showing's timestamp" });
   if (action === "option" && !(Number.isInteger(n) && n >= 1 && n <= 99)) return res.status(400).json({ error: "n (option number) required" });
   const d = s.dialog;
   const current = () => ({ state: s.state, blockReason: s.blockReason, dialog: s.dialog || null });
   if (s.state !== "blocked" || !d) return res.status(409).json({ error: "claude is not showing a dialog", ...current() });
   if (d.key !== key) return res.status(409).json({ error: "the dialog changed — read it again", ...current() });
+  // `at` (optional) names the showing the click was made on: the same dialog
+  // shown again since is another question with the same key
+  if (at !== undefined && d.at !== at) return res.status(409).json({ error: "the dialog was shown again — read it again", ...current() });
   if (d.answeredAt) return res.status(409).json({ error: "already answered — waiting for claude", ...current() });
   if (action === "amend" && !d.amend) return res.status(409).json({ error: "this dialog cannot be amended", ...current() });
   let opt = null;

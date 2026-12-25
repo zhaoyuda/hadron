@@ -916,7 +916,8 @@ npm test
 #                            the 5a/5b blocked verdicts, `session.dialog` runtime-only (refreshed every capture while
 #                            blocked, `at` kept across captures of the same screen, cleared when the state leaves blocked,
 #                            never on the record), on the token-bearing list only. POST /api/sessions/:id/dialog/answer
-#                            {action option|cancel|amend, n?, text?, key} at the REAL tmux boundary (private socket +
+#                            {action option|cancel|amend, n?, text?, key, at?} (at, optional: the showing answered — another
+#                            showing of the same key → 409 "the dialog was shown again", nothing typed; not a string → 400) at the REAL tmux boundary (private socket +
 #                            test/e2e/fixtures/claude-m34.sh, a process named claude showing the Bash dialog and logging
 #                            each key; W shows a WebFetch dialog whose option 3 opens a text field): the pane is captured and parsed AGAIN under withPaneLock and the keystrokes
 #                            come from that fresh read (a screen that no longer shows the key → 409 and the wire takes
@@ -2097,10 +2098,11 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            asks once ("may arrive twice") and sends the same requestId — declined, nothing sent; an unsure row the
 #                            conversation records after the send goes by itself (typed once); a refused send (readable 409 + failed
 #                            entry) → Retry DELETEs it (a DELETE 409 leaves the row answerable, never "Sending…"), then a fresh id
-#                            persisted before the POST; Discard drops the row only on 200/404 (an aborted DELETE → "not discarded",
+#                            persisted as "sending" before the POST (a reload during it → "Not sure this was sent", never Retry);
+#                            a row another tab removed from storage is not written back by this tab's next save; Discard drops the row only on 200/404 (an aborted DELETE → "not discarded",
 #                            row kept); a queued message whose text is already in the conversation is not taken as delivered (only
 #                            handed rows, matched against items recorded after the send, each claimed once); the permission card
-#                            (claude-m34.sh) answered by a tap, "Answered · waiting…" bound to the showing (key@at), a stale card's
+#                            (claude-m34.sh) answered by a tap, "Answered · waiting…" bound to the showing (key@at), the answer POST carries that `at`, a stale card's
 #                            409 repaints, the folder-trust card shows the folder, its text and both choices; WebFetch (fixture W)
 #                            option 3 opens a note field (maxlength 500, the composer hidden, the note kept across polls of the same
 #                            showing) and the pane switching to the Bash dialog (D) closes it with nothing posted; with the list
@@ -2110,8 +2112,8 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            while working (text in the box too) → /interrupt → one Escape, disabled while in flight, a 409 shows the
 #                            server's error; offline banner; codex rollout paints (m38's); a hostile reply renders inert; Back frees
 #                            the conversation DOM; "no transcript yet" → "Waiting for …'s first turn"; a new generation with the
-#                            same item ids repaints; a conversation answering 500 is never acked, once it shows (complete, readable)
-#                            a 1-s dwell acks that attentionRev; a hung GET /api/sessions times out (8 s, body read included) and
+#                            same item ids repaints; a conversation answering 500, empty, readable:false or complete:false is never acked (re-checked when the
+#                            ack would go), once it shows (complete, readable, non-empty) a 1-s dwell acks that attentionRev; a hung GET /api/sessions times out (8 s, body read included) and
 #                            polling goes on; 360×780 has no horizontal overflow; none of chat.js/markdown.js/tool-lines.js/
 #                            chat.css/app.js/style.css/xterm requested; m46-{list,conversation,permission,composer,360}.png)
 ```
