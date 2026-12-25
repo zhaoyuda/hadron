@@ -21,7 +21,7 @@ import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "net";
 import { parseDialog, DIALOG_MAX_BODY_LINES } from "../../server/dialog.js";
-import { findComposer, liveDialog } from "../../server/composer.js";
+import { findComposer, liveDialog, editorChromeRows } from "../../server/composer.js";
 import { detectState, claudeDialogHold } from "../../server/state-detector.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -355,7 +355,9 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
   {
     // a flag word on an option's wrapped continuation row, or a hint wrapped onto two rows, still counts
     const wf = parseDialog(["● Fetch(https://docs.example.com)", R, " Fetch", " Do you want to allow Claude to fetch this content?", " ❯ 1. Yes", "   2. Yes, and don't ask", "      again for", "      docs.example.com", "   3. No, and tell Claude", "      what to do differently", "      (esc)"]);
-    ok(wf && wf.cancel && wf.options[2].text && !wf.options[0].text, `wrapped WebFetch card: cancel from "(esc)" on a continuation row, option 3 opens a text field (${wf?.cancel} ${wf?.options.map((o) => !!o.text)})`);
+    // the text flag reads the option's first label row only: "tell Claude" /
+    // "what to do differently" wrapped has none — the field is typed in Primary
+    ok(wf && wf.cancel && wf.options.every((o) => !o.text), `wrapped WebFetch card: cancel from "(esc)" on a continuation row; "tell Claude what" wrapped over two rows opens no text field (a click in Primary) (${wf?.cancel} ${wf?.options.map((o) => !!o.text)})`);
     const bq = parseDialog(["Do you want to proceed?", " ❯ 1. Yes", "   2. No", "", " Esc to cancel · Tab to", " amend"]);
     ok(bq && bq.cancel && bq.amend, `hint row wrapped as "Tab to" / "amend": cancel and amend (${bq?.cancel} ${bq?.amend})`);
   }
@@ -404,8 +406,10 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
       combos++;
       if (claudeDialogHold(L) !== "Needs input") misses.push(tag);
       for (const pasted of ["1", "2", "y", "Yes"]) if (claudeDialogHold(L, { pasted }) !== "Needs input") pasteMisses.push(`${tag} pasted "${pasted}"`);
-      const flags = JSON.stringify(parseDialog(L)?.options.map((o) => !!o.text) ?? null);
-      if (flags !== capturedFlags[name]) flagMisses.push(`${tag} ${flags}`);
+      // a phrase the narrow width wraps off the first label row loses the flag
+      // (a click in Primary); a flag the capture does not have is a miss
+      const got = parseDialog(L)?.options.map((o) => !!o.text) ?? null, want = JSON.parse(capturedFlags[name]);
+      if (!got || !want || got.length !== want.length || got.some((f, i) => f && !want[i]) || (!W && got.some((f, i) => f !== want[i]))) flagMisses.push(`${tag} ${JSON.stringify(got)}`);
       const s = detectState(L), d = liveDialog(L);
       if (!(s.state === "blocked" && s.dialog && d && d.key === s.dialog.key)) cardMisses.push(tag);
     });
@@ -413,7 +417,7 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
   ok(dialogFixtures.length >= 9 && combos >= 1000 && misses.length === 0, `property: claudeDialogHold holds every blocked-dialog fixture (${dialogFixtures.length}) × widths × long labels × under an exchange × hint split (${combos} screens)${misses.length ? ` — ${misses.length} misses: ${misses.slice(0, 12).join("; ")}` : ""}`);
   ok(cardMisses.length === 0, `…and the verdict is "Needs input" with the card liveDialog returns on every one${cardMisses.length ? ` — ${cardMisses.length} misses: ${cardMisses.slice(0, 12).join("; ")}` : ""}`);
   ok(pasteMisses.length === 0, `…and holds every one read before the Enter of a paste "1" / "2" / "y" / "Yes" (${combos * 4} reads)${pasteMisses.length ? ` — ${pasteMisses.length} misses: ${pasteMisses.slice(0, 12).join("; ")}` : ""}`);
-  ok(flagMisses.length === 0, `…and every option's text flag equals the fixture's as captured on every one${flagMisses.length ? ` — ${flagMisses.length} misses: ${flagMisses.slice(0, 12).join("; ")}` : ""}`);
+  ok(flagMisses.length === 0, `…and no option gets a text flag the capture lacks (as captured: equal; a phrase wrapped off the first label row may lose it) on every one${flagMisses.length ? ` — ${flagMisses.length} misses: ${flagMisses.slice(0, 12).join("; ")}` : ""}`);
   const idleFixtures = readdirSync(FIXDIR).filter((f) => /^idle-.*\.txt$/.test(f)).map((f) => f.slice(0, -4)).sort();
   const idleHeld = idleFixtures.filter((n) => claudeDialogHold(fixture(n)) !== null || liveDialog(fixture(n)) !== null);
   ok(idleFixtures.length >= 20 && idleHeld.length === 0, `reverse: no idle fixture (${idleFixtures.length}) is held or carded${idleHeld.length ? ` — held: ${idleHeld.join(", ")}` : ""}`);
@@ -498,14 +502,65 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
       `a row holding "Type something." by itself under an option is its description: no text field (${dw?.options.map((o) => !!o.text)})`);
     const split = [R30, "Which one?", "❯ 1. Red", "  2. Other — we will ask you, Type", "     something.", "Enter to select · ↑/↓ to navigate"];
     const ds = parseDialog(split);
-    ok(ds && ds.options[1].text === true, `"Type something." split by the label's wrap still opens a text field (${ds?.options.map((o) => !!o.text)})`);
+    ok(ds && !ds.options.some((o) => o.text), `"Type something." split by the label's wrap opens no text field — the flag reads the first label row only; the field is typed in Primary (${ds?.options.map((o) => !!o.text)})`);
+  }
+  // Sixth review (2026-12-25): the rows under the box's closing rule are the
+  // operator's statusline — arbitrary text, never read for a hint, a dialog
+  // phrase or options; only strong editor chrome there (two nano key tokens, a
+  // whole-row vi mode/message row, the prompt file name, two "~" rows) makes
+  // the box no composer. The text flag reads an option's first label row only.
+  {
+    const R40 = "─".repeat(40), R36 = "─".repeat(36);
+    const c1 = [R40, "❯ ", R40, "● Opus · Enter to select a task"];
+    const c2 = [R40, "❯ 1. Fix the flaky test", "  2. Run the suite", R40, "● Opus | ctrl+g to edit"];
+    const c2pre = [R40, "❯ ", R40, "● Opus | ctrl+g to edit"];
+    const c3 = [R36, "☐ Return type", "❯ 1. Use inferred return type", "     Something TS can infer", "  2. Explicit annotation", "  3. Type something", "↑/↓ to navigate · Enter to select"];
+    const paste2 = "1. Fix the flaky test\n2. Run the suite";
+    for (const W of [0, 40, 30]) for (const pad of [false, true]) {
+      const tag = `${W ? ` @${W}` : ""}${pad ? " under an exchange" : ""}`;
+      const lay = (L) => { const X = relay(L, W, false); return pad ? [...PAD, ...X] : X; };
+      const L1 = lay(c1), L2 = lay(c2), L2p = lay(c2pre), L3 = lay(c3);
+      ok(!!findComposer(L1) && detectState(L1).state === null && claudeDialogHold(L1) === null && claudeDialogHold(L1, { pasted: "hello" }) === null,
+        `an empty box over the statusline "● Opus · Enter to select a task"${tag}: composer, not held before the paste nor before its Enter (${claudeDialogHold(L1)} / ${claudeDialogHold(L1, { pasted: "hello" })})`);
+      ok(!!findComposer(L2) && claudeDialogHold(L2, { pasted: paste2 }) === null,
+        `a numbered paste in the box over "● Opus | ctrl+g to edit"${tag}: composer, its Enter goes (${claudeDialogHold(L2, { pasted: paste2 })})`);
+      ok(!!findComposer(L2p) && claudeDialogHold(L2p) === null, `an empty box over "● Opus | ctrl+g to edit"${tag}: not held before the paste (${claudeDialogHold(L2p)})`);
+      const d3 = parseDialog(L3);
+      ok(d3 && d3.options.length === 3 && !d3.options[0].text && !d3.options[1].text && claudeDialogHold(L3) === "Needs input",
+        `AskUserQuestion with "Use inferred return type" over the description "Something TS can infer"${tag}: option 1 opens no text field, held (${d3?.options.map((o) => !!o.text)})`);
+    }
+    // a single phrase or a single "~" under the box is statusline; two "~" rows,
+    // nano's key pairs or vi's whole-row mode line are an editor
+    for (const foot of [["  ~"], ["● Opus | ctrl+g to edit"], ["  ~ main · Opus"], ["Esc to cancel"], ["  ❯ Enter to select"], ["Do you want to proceed? · Allow once"], ["^G Help"], ["  -- INSERT -- mode · Opus"]]) {
+      const L = [R40, "❯ ", R40, ...foot];
+      ok(!!findComposer(L) && detectState(L).state === null && claudeDialogHold(L) === null && claudeDialogHold(L, { pasted: "x" }) === null,
+        `an empty box over the statusline ${JSON.stringify(foot)}: composer, at the prompt, not held (${detectState(L).state} / ${claudeDialogHold(L)})`);
+    }
+    // structure, never phrases: a picker under the box is consecutively numbered
+    // rows with one marked ❯ (its hint and effort rows then read with it); one
+    // list cut by its own rule — "❯ 1." … "4." in the box, "5." under it — is a
+    // dialog's frame; a numbered word or two in a statusline is neither
+    const picker = [R40, "❯ /model", R40, "  Select model", "    1. Default", "  ❯ 2. Opus ✔", "    3. Haiku", "", "  ◐ Medium effort ←/→ to adjust", "", "  Enter to set as default · Esc to cancel"];
+    ok(detectState(picker).state === "blocked" && claudeDialogHold(picker) === "Needs input", `a picker under "❯ /model" over an effort row and a hint: blocked, held (${detectState(picker).state})`);
+    const cut = [R40, "❯ 1. Red", "  2. Green", "  3. Type something.", R40, "  4. Chat about this", "", "Enter to select · Esc to cancel"];
+    ok(findComposer(cut) === null && detectState(cut).state === "blocked", `a numbered list cut by its own rule ("4." under it): no composer, blocked (${detectState(cut).state})`);
+    for (const foot of [["  2. ok · main"], ["1. build · 2. test"], ["  ● 1. main", "  ● Opus"]]) {
+      const L = [R40, "❯ 1. Fix the flaky test", "  2. Run the suite", R40, ...foot];
+      ok(!!findComposer(L) && claudeDialogHold(L, { pasted: paste2 }) === null, `a numbered paste over the statusline ${JSON.stringify(foot)}: composer, its Enter goes (${claudeDialogHold(L, { pasted: paste2 })})`);
+    }
+    for (const foot of [["~", "~"], ["^G Help       ^O Write Out"], ["-- INSERT --"], ['"/tmp/x.md" 3L, 40B']]) {
+      ok(findComposer([R40, "❯ ", R40, ...foot]) === null, `a box over ${JSON.stringify(foot)} (editor chrome): no composer`);
+    }
   }
   // Differential property (seeded, bounded; the 200k version vs a5d73e2 lives
   // outside the suite): panes composed from the fragments the reviews used.
   // A dialog (options under a hint row, or a numbered selection framed by
   // rules) and claude's prompt editor are held; claude's box at rest with
-  // nothing live above it is not held empty, nor before the Enter of its own
-  // draft pasted.
+  // nothing live above it — over a statusline built from the matchers' own
+  // phrases or claude's footer — is not held empty, nor before the Enter of its
+  // own draft pasted (plain, numbered, slash); a text flag appears only on a
+  // numbered option whose first label row holds the phrase, whatever the
+  // labels and descriptions around it complete.
   {
     let a = 20261225 >>> 0;
     const rnd = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -515,19 +570,28 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
     const wrapT = (text, W, first, cont) => { const out = []; let cur = first; for (const w of text.split(" ")) { const b0 = cur === first || cur === cont; if (!b0 && cur.length + 1 + w.length > W) { out.push(cur); cur = cont + w; } else cur = b0 ? cur + w : `${cur} ${w}`; } out.push(cur); return out; };
     const ruleRows = (W) => { const k = rnd(); if (k < 0.6) return ["─".repeat(W)]; if (k < 0.8) { const c = ri(Math.max(8, W - 12), W - 1); return ["─".repeat(c), "─".repeat(W - c)]; } const side = Math.floor((W - 6) / 2); return [`${"─".repeat(side)} demo ${"─".repeat(side)}`]; };
     const exchange = (W, calm) => { const rows = []; for (let k = ri(0, 3); k > 0; k--) { const t = rnd(); if (t < 0.25) rows.push(...wrapT(phrase(2, 12), W, "❯ ", "  ")); else if (t < 0.5) rows.push(...wrapT(phrase(3, 20), W, "● ", "  ")); else if (t < 0.7) rows.push(`● Bash(${pick(WORDS)}.sh)`, "  ⎿  Done"); else if (t < 0.85) rows.push("● Pick one:", `  1. ${phrase(1, 4)}`, `  2. ${phrase(1, 4)}`); else if (calm) rows.push(`✻ Worked for ${ri(2, 90)}s`); else rows.push(`● Bash(${pick(WORDS)}.sh)`, "  ⎿  Waiting…"); if (chance(0.5)) rows.push(""); } return rows; };
+    const COMPLETES = ["type", "Type", "tell", "tell Claude", "Chat", "Chat about", "inferred return type", "esc"];
+    const DESCS = ["Something TS can infer", "something", "something else", "Claude what to do", "what to do next", "about this file", "(esc) closes it", "Type something to see suggestions"];
     const HINTS = ["Esc to cancel", "Enter to select · ↑/↓ to navigate · Esc to cancel", "Enter to confirm · Esc to cancel", "Tab to amend · ctrl+g to edit"];
     const hintRows = () => { const h = pick(HINTS), w = h.split(" "), k = ri(1, w.length - 1); return chance(0.6) ? [h] : [w.slice(0, k).join(" "), w.slice(k).join(" ")]; };
-    const optionRows = (W, numbered) => { const n = ri(2, 5), sel = ri(0, n - 1), gapRow = chance(0.15), rows = []; for (let k = 0; k < n; k++) { const head = `${k === sel ? "❯ " : "  "}${numbered ? `${k + 1}. ` : ""}`; rows.push(...wrapT(k === n - 1 && chance(0.3) ? pick(["Type something.", "No, and tell Claude what to do differently (esc)"]) : phrase(1, chance(0.2) ? 14 : 4), W, head, " ".repeat(head.length))); if (chance(0.2)) rows.push(...wrapT(phrase(2, 10), W, " ".repeat(head.length), " ".repeat(head.length))); if (gapRow && numbered && k < n - 1) rows.push(""); } return rows; };
-    const FOOT = [["  ⏵⏵ accept edits on (shift+tab to cycle)"], ["  ? for shortcuts"], ["  ● Opus | main | 58%"], ["  ⏺ ctx 40% · main"], ["  ⎿ odd statusline"], ["Opus 4.8 | ctx 58% | ~/work/demo"], ["  ~ home · Opus"], []];
-    const miss = { dialog: [], editor: [], idleEmpty: [], idleEnter: [] }; let n = 0;
+    const optionRows = (W, numbered) => { const n = ri(2, 5), sel = ri(0, n - 1), gapRow = chance(0.15), rows = []; for (let k = 0; k < n; k++) { const head = `${k === sel ? "❯ " : "  "}${numbered ? `${k + 1}. ` : ""}`; rows.push(...wrapT((k === n - 1 && chance(0.3) ? pick(["Type something.", "No, and tell Claude what to do differently (esc)"]) : phrase(1, chance(0.2) ? 14 : 4)) + (chance(0.15) ? ` ${pick(COMPLETES)}` : ""), W, head, " ".repeat(head.length))); if (chance(0.2)) rows.push(...wrapT(chance(0.4) ? pick(DESCS) : phrase(2, 10), W, " ".repeat(head.length), " ".repeat(head.length))); if (gapRow && numbered && k < n - 1) rows.push(""); } return rows; };
+    const FOOT0 = [["  ⏵⏵ accept edits on (shift+tab to cycle)"], ["  ? for shortcuts"], ["  ● Opus | main | 58%"], ["  ⏺ ctx 40% · main"], ["  ⎿ odd statusline"], ["Opus 4.8 | ctx 58% | ~/work/demo"], ["  ~ home · Opus"], []];
+    // statusline rows built from the phrases the gate's matchers know, mixed
+    // with ordinary words — the operator's text, never a dialog
+    const MATCHED = ["Esc to cancel", "Enter to select", "Enter to confirm", "Tab to amend", "ctrl+g", "ctrl+g to edit", "↑/↓", "↑/↓ to navigate", "Use arrow keys to navigate", "shift+tab", "❯ Enter to select", "Do you want to proceed", "Would you like to proceed?", "Allow once", "Allow always", "Allow Deny", "wants to", "manually approve this", "written up a plan", "Type something", "tell Claude what", "Chat about this", "(esc)", "esc to interrupt", "~", "^G", "M-U", "-- INSERT --", "nano", "vi", "1.", "2. ok", "❯", "⎿ Waiting…", "Retrying in", "Context limit reached", "You've hit your limit", "Enter to select a task"];
+    // (a draw that happens to be strong editor chrome — a whole "-- INSERT --"
+    // row, two nano key pairs — is drawn again: that one IS an editor)
+    const statusline = () => { for (;;) { const rows = Array.from({ length: ri(1, 3) }, () => pick(["", "  ", "● ", "  ● ", "⏺ "]) + Array.from({ length: ri(1, 4) }, () => (chance(0.6) ? pick(MATCHED) : phrase(1, 3))).join(pick([" · ", " | ", " ● ", "  "]))); if (!editorChromeRows(rows)) return rows; } };
+    const footRows = () => (chance(0.5) ? statusline() : pick(FOOT0));
+    const miss = { dialog: [], editor: [], idleEmpty: [], idleEnter: [], textFlag: [] }; let n = 0;
     for (let i = 0; i < 3000; i++) {
       const W = ri(30, 120), kind = pick(["dialog", "framed", "editor", "idle", "idle"]);
       const rows = exchange(W, kind === "idle");
       if (kind === "dialog") { if (chance(0.5)) rows.push(...ruleRows(W)); rows.push(...wrapT(pick(["Do you want to proceed?", "Which interface?", `${phrase(3, 10)}?`]), W, "", "")); rows.push(...optionRows(W, chance(0.8))); if (chance(0.5)) rows.push(""); rows.push(...hintRows()); }
-      else if (kind === "framed") { rows.push("Do you want to proceed?", ...ruleRows(W), ...optionRows(W, true)); if (chance(0.5)) rows.push(...hintRows().map((h) => `  ${h}`)); rows.push(...ruleRows(W)); if (chance(0.6)) rows.push(...pick(FOOT)); }
+      else if (kind === "framed") { rows.push("Do you want to proceed?", ...ruleRows(W), ...optionRows(W, true)); if (chance(0.5)) rows.push(...hintRows().map((h) => `  ${h}`)); rows.push(...ruleRows(W)); if (chance(0.6)) rows.push(...footRows()); }
       else if (kind === "editor") { const name = `/tmp/claude-prompt-${ri(1e6, 9e6).toString(16)}.md`; if (chance(0.5)) rows.splice(0, rows.length, `  GNU nano 8.4   ${name}`, ...exchange(W, false), ...(chance(0.5) ? optionRows(W, true) : []), "", "^G Help       ^O Write Out", "^X Exit       ^R Read File"); else rows.push(...optionRows(W, true), "~", "~", `"${name}" 3L, 40B`); }
       let draft = "";
-      if (kind === "idle") { rows.push(...ruleRows(W)); const d = rnd(); if (d < 0.3) rows.push("❯ "); else if (d < 0.65) { draft = phrase(1, 30); rows.push(...wrapT(draft, W, "❯ ", "  ")); } else { const it = Array.from({ length: ri(2, 4) }, (_, k) => `${k + 1}. ${phrase(1, 6)}`); draft = it.join("\n"); it.forEach((x, k) => rows.push(...wrapT(x, W, k ? "  " : "❯ ", "  "))); } rows.push("─".repeat(W), ...pick(FOOT)); }
+      if (kind === "idle") { rows.push(...ruleRows(W)); const d = rnd(); if (d < 0.3) rows.push("❯ "); else if (d < 0.6) { draft = phrase(1, 30); rows.push(...wrapT(draft, W, "❯ ", "  ")); } else if (d < 0.9) { const it = Array.from({ length: ri(2, 4) }, (_, k) => `${k + 1}. ${phrase(1, 6)}`); draft = it.join("\n"); it.forEach((x, k) => rows.push(...wrapT(x, W, k ? "  " : "❯ ", "  "))); } else { draft = pick(["/model", "/effort", "/compact"]); rows.push(`❯ ${draft}`); } rows.push("─".repeat(W), ...footRows()); }
       const L = [...rows, ...Array.from({ length: ri(0, 4) }, () => "")]; n++;
       const pre = claudeDialogHold(L), enter = claudeDialogHold(L, { pasted: draft || "hello there" });
       const note = (k) => miss[k].length < 3 && miss[k].push(`W${W}:\n${L.join("\n")}`);
@@ -535,6 +599,9 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
       if (kind === "editor" && (!pre || !enter)) note("editor");
       if (kind === "idle" && !draft && pre) note("idleEmpty");
       if (kind === "idle" && draft && enter) note("idleEnter");
+      // the text flag only on a numbered option whose first label row holds the phrase
+      const pd = parseDialog(L);
+      if (pd && pd.options.some((o) => o.text && !(pd.numbered && L.some((r) => new RegExp(`^\\s*(?:❯\\s*)?${o.n}\\.\\s`).test(r) && /tell Claude what|Type something|Chat about this/i.test(r))))) note("textFlag");
     }
     for (const [k, v] of Object.entries(miss)) ok(v.length === 0, `generated panes (${n}, seed 20261225): ${k} ${v.length ? `misread, e.g.\n${v[0]}` : "all read right"}`);
   }

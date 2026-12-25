@@ -8,7 +8,7 @@
  */
 
 import { parseDialog, optionBlock, DIALOG_HINT_SRC } from "./dialog.js";
-import { findComposer, editorChrome, dialogHintRows } from "./composer.js";
+import { findComposer, editorChromeRows, dialogHintRows, hasRulePair, footerPicker } from "./composer.js";
 import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
 import { clipRow, clipRows } from "./pane-rows.js";
@@ -800,12 +800,18 @@ function hintGuard(lines, pasted) {
   while (end > 0 && !rows[end - 1].trim()) end--;
   const c = findComposer(rows);
   if (c) return dialogHintRows(rows.slice(c.prompt + 1, c.bottom)) && !boxIsPaste(rows, c, pasted);
+  // the footer under a rule pair is the operator's statusline: never read
+  if (hasRulePair(rows.slice(0, end))) return false;
   return dialogHintRows(rows.slice(Math.max(0, end - 5), end));
 }
 function parseGuard(lines, pasted) {
-  if (!parseDialog(lines, { draft: true })) return false;
   const rows = clipRows(lines);
-  const c = findComposer(rows), blk = optionBlock(lines, { draft: true });
+  const c = findComposer(rows);
+  // with the box drawn, the footer under it (the operator's statusline) is
+  // never parsed: only the rows down to the box's closing rule
+  if (c) lines = lines.slice(0, c.bottom);
+  if (!parseDialog(lines, { draft: true })) return false;
+  const blk = optionBlock(lines, { draft: true });
   if (!c || !blk) return true;
   if (blk.end < c.top) return false;
   // the box holds exactly the paste: a row the paste did not write (a
@@ -866,15 +872,16 @@ export function detectState(rawLines, opts = {}) {
   // (liveDialog). The keystroke gate (claudeDialogHold) holds on this verdict
   // or on its parse guard, which reads the box's draft too, so it is never
   // weaker than the verdict. A real dialog has its hint row as the last rows
-  // and findComposer is null there. The rows under the box are still read: a
-  // picker claude draws under "❯ /x" is a question.
+  // and findComposer is null there. Under the box only a numbered option
+  // block is read (a picker claude draws under "❯ /x" is a question); its
+  // other rows are the operator's statusline, never matched for a phrase.
   const composer = findComposer(rawLines);
   // Claude's prompt editor (vi / nano on /tmp/claude-prompt-*.md) off the
   // alternate screen: the file named on a row and the editor's chrome among the
   // last drawn rows (nano's key rows, vi's "~" filler / mode / file message),
   // no composer drawn. Read before anything else: the buffer being edited may
   // hold a ❯ prompt, a "⎿ Waiting…" tool row or a quoted dialog, none of them live.
-  if (!composer && rawLines.slice(0, end).some((l) => PROMPT_EDITOR_RE.test(l)) && rawLines.slice(Math.max(0, end - 3), end).some(editorChrome)) {
+  if (!composer && rawLines.slice(0, end).some((l) => PROMPT_EDITOR_RE.test(l)) && editorChromeRows(rawLines.slice(Math.max(0, end - 4), end))) {
     return { state: "blocked", blockReason: "Needs input", substatus: null };
   }
   const blk = optionBlock(rawLines);
@@ -994,8 +1001,12 @@ export function detectState(rawLines, opts = {}) {
   const liveFrom = (i) => tail.slice(Math.max(0, Math.max(i, spinnerAt) + 1 - tailBase));
   const draftBox = hasPrompt && !!blk && blk.inBox && blk.start >= promptIdx && blk.end < box.chromeFrom;
   // The rows are read joined as one text too: a phrase wrapped at a narrow
-  // pane ("Esc to" / "cancel") is still the phrase.
-  const liveRows = composer ? liveFrom(composer.bottom) : hasPrompt ? liveFrom(draftBox ? box.chromeFrom - 1 : promptIdx) : liveFrom(tailBase - 1);
+  // pane ("Esc to" / "cancel") is still the phrase. With claude's composer
+  // drawn, the rows under its closing rule are the operator's statusline —
+  // arbitrary text, never read for a phrase — unless claude drew a picker
+  // there (footerPicker: consecutively numbered rows, one marked ❯ — its
+  // effort row and "Esc to cancel" hint then belong to the picker).
+  const liveRows = composer ? (footerPicker(rawLines.slice(composer.bottom + 1, end)) ? rawLines.slice(composer.bottom + 1, end) : []) : hasPrompt ? liveFrom(draftBox ? box.chromeFrom - 1 : promptIdx) : liveFrom(tailBase - 1);
   if (WAITING_INPUT_RE.test(liveRows.join("\n")) || WAITING_INPUT_RE.test(liveRows.map((l) => l.trim()).join(" "))) {
     return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: dialogOf() };
   }

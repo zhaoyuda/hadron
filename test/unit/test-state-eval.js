@@ -570,7 +570,7 @@ for (const file of files) {
     [["✻ Thinking… (12s · 300 tokens)", "", R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], "working", null, "r2c …typed under a spinner"],
     [[R, "❯ which", "  ❯ No, exit", "    Yes", "", "  Enter to confirm · Esc to cancel", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, null, "r2d a draft quoting an unnumbered dialog: blank + hint inside the box"],
     [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", "", "  Esc to cancel"], "blocked", 2, "r2 the same with nothing closing the box → the dialog"],
-    [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", R, "  Esc to cancel"], "blocked", 2, "r2 …a hint row under the closing rule → the dialog"],
+    [[R, "❯ look at this", "  ❯ 1. Yes", "    2. No", R, "  Esc to cancel"], null, "box", "r2 …a hint row under the closing rule: the operator's statusline, the list is the draft (the gate's parse guard holds it until it is the text pasted)"],
     [[R, "❯ 1. Yes", "  2. No", R, "  ⏵⏵ accept edits on (shift+tab to cycle)"], null, "box", "r3 a numbered list on the composer row, closed, no hint → the draft (\"1. fix the flaky test\")"],
   ];
   // every dialog fixture: a rule inserted directly above its first option, a rule

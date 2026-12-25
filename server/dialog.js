@@ -330,14 +330,18 @@ export function parseDialog(rawLines, opts = {}) {
   else if (/^Do you want to|Allow or deny|wants to/i.test(question) || /Tab to amend/.test(hintText) || opt.options.some((o) => /^Yes\b/.test(o.label)) && opt.options.some((o) => /^No\b/.test(o.label))) kind = "permission";
   else kind = "select";
 
-  // text / "(esc)" flags: from the label with its wrapped rows; in a question
-  // (AskUserQuestion — the rows under an option are its description, "Type
-  // something to see suggestions" under option 1 is no text field) from the
-  // label alone, in any other dialog from every row of the option (claude
-  // draws no description there; its continuation rows are the label wrapped).
+  // the "(esc)" cancel flag: from the label with its wrapped rows; in a
+  // question (AskUserQuestion — the rows under an option are its description)
+  // from the label alone, in any other dialog from every row of the option
+  // (claude draws no description there). A wrong one only offers Cancel, which
+  // sends Escape — claude's cancel in every dialog.
   const describes = kind === "question" || /↑\/↓/.test(hintFlat);
   const flagOf = (k) => (opt.flagText ? (describes ? opt.flagText[k].label : opt.flagText[k].full) : "");
-  const options = opt.options.map((o, k) => (TEXT_OPTION_RE.test(flagOf(k)) ? { ...o, text: true } : o));
+  // the text flag: a numbered option's first label row alone — a phrase
+  // wrapped onto the next row is no text field (a click in Primary), never a
+  // description joined into one; an unnumbered list (folder trust, selects)
+  // opens no text field
+  const options = opt.options.map((o) => (opt.numbered && TEXT_OPTION_RE.test(o.label) ? { ...o, text: true } : o));
   const dialog = {
     kind, title, question, sections, options, hints,
     numbered: opt.numbered,
