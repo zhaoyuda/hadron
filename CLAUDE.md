@@ -2075,19 +2075,17 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
 #                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,
 #                            gone once the file parses), and a group the user creates is refused with one alert naming the file)
-#   + test/e2e/m46-mobile.js (phone page /m — client/m/m.js over chat.js, 412×915 dpr 3 touch: the agent list puts "Needs
-#                            you" first (unread raise younger than 3 d), then working, then the rest by last activity, a 5-day-old
-#                            agent folds behind "1 quiet ›" (opens and closes), each row shows the last reply; nothing overflows
-#                            412 or 360 px; a tap opens the conversation at /m#<id> (the prompts drawn, the header ring shows the
-#                            context number), history.back returns to the list, a reload restores the open agent; Enter is a
-#                            newline and only ↑ sends — the message reaches claude (fixture claude-m33.sh) once and comes back as a
-#                            bubble; working → "Send after this turn", delivered on idle, ■ replaces ↑ while the box is empty and
-#                            POSTs /interrupt (Escape logged), text brings ↑ back; the composer chip reads "<model> · <effort>"
-#                            and opens a bottom sheet with Model / Effort tabs, a tap above it closes it; ⋮ offers only Continue in
-#                            <handoffTo>, Detail (Compact / Standard / Verbose) and Open desktop view; a permission card
-#                            (fixture claude-m34.sh) draws its options ≥ 44 px tall and a tap types "1"; an unread agent is acked
-#                            after a 1-s dwell and leaves "Needs you", a shell agent says it has no conversation and is not acked;
-#                            no request for app.js or xterm; the page links /m/manifest.webmanifest; m46-*.png)
+#   + test/e2e/m46-mobile.js (phone client /m — client/m/{index.html,m.js,m.css}, standalone: loads only its own files + marked
+#                            from the CDN, its own sanitizer (no script/iframe/style/form, no on*, no javascript:/data: URLs),
+#                            no desktop JS/CSS. 412×915 dpr 3 touch: the list (backend mark C/X/R/π/$, state, last reply,
+#                            blocked → done-unread → working → idle, polled every 3 s); a tap opens /m#<id>: user bubbles,
+#                            assistant markdown, thinking hidden, a run of tool calls ONE row "Ran 2 commands, edited 1 file ·
+#                            1 failed" → one-line rows → a row's clipped result; follows the tail, "↓ N new" pill when scrolled
+#                            up, Load earlier; composer (Enter = newline, only ↑ sends, IME-safe, local draft) → pending bubble
+#                            until recorded, a lost POST "Not sure this was sent" + Retry delivers once (requestId); the
+#                            permission card (claude-m34.sh) answered by a tap, a stale card's 409 repaints; ■ → /interrupt →
+#                            one Escape; offline banner; codex rollout paints (m38's); a hostile reply renders inert; none of
+#                            chat.js/markdown.js/tool-lines.js/chat.css/app.js/style.css/xterm requested; m46-*.png)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

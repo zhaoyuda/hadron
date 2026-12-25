@@ -1,547 +1,654 @@
-// ═══ HADRON ON A PHONE ═══ (/m — client/m/index.html)
-// Two screens: the agent list and one agent's conversation. The conversation is
-// the dashboard's own chat engine (chat.js: transcript reader, outbox composer,
-// permission cards), restyled in m.css. This file is the thin shell around it:
-// it supplies the globals chat.js reads at call time (sessions, esc, timeAgo,
-// contextLine, switchTab, handOff, saveUIState, copyTextToClipboard), polls
-// /api/sessions, routes with the History API (/m#<agentId>, Android back goes
-// conversation → list) and acks attention after a dwell on the conversation.
-// Classic script, loaded after chat.js: its top-level `let`s are the globals
-// chat.js and perf.js look up (activeSessionId, activeTab, sessions).
+// Hadron on a phone (/m). A small standalone client: the agent list, one
+// conversation, a composer, the permission card and ■ stop. Nothing from the
+// desktop client is loaded. One data flow: poll → model → patch the DOM.
+//   list screen:          GET /api/sessions every 3 s
+//   conversation screen:  GET …/conversation every 1 s (+ the sessions list every 3 s)
+// Paused while the page is hidden; a tick never overlaps the previous one.
+"use strict";
 
-// ── auth: same as app.js — the server injected the token into this page ──
-const HADRON_TOKEN = window.HADRON_TOKEN || "";
-(function patchFetch() {
-  const origFetch = window.fetch.bind(window);
-  window.fetch = (input, init = {}) => {
-    try {
-      const url = typeof input === "string" ? input : input.url;
-      const isApi = url && (url.startsWith("/api/") || url.startsWith(`${location.origin}/api/`));
-      if (isApi && HADRON_TOKEN) {
-        const headers = new Headers(init.headers || (typeof input !== "string" ? input.headers : undefined) || {});
-        headers.set("x-hadron-token", HADRON_TOKEN);
-        init = { ...init, headers };
-      }
-    } catch {}
-    return origFetch(input, init);
-  };
-})();
-function wsTokenParam() { return HADRON_TOKEN ? `&token=${encodeURIComponent(HADRON_TOKEN)}` : ""; }
-
-// ── globals chat.js / perf.js / markdown.js read ──
-let sessions = [];
-let activeSessionId = null;
-let activeTab = null;       // perf.js view(): "chat" while a conversation is open, else "other"
-const layoutMode = "tabs";
-let wsRoot = null;
-chatEnterNewline = true;    // chat.js: Enter is a newline on the phone, the send button sends
-
-function esc(str) {
-  if (!str) return "";
-  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-function timeAgo(iso) {
-  if (!iso) return "";
-  const ms = Date.now() - Date.parse(iso);
-  if (!Number.isFinite(ms) || ms < 0) return "";
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return "now";
-  if (m < 60) return m + "m";
-  const h = Math.floor(m / 60);
-  if (h < 48) return h + "h";
-  return Math.floor(h / 24) + "d";
-}
-function contextLine(s) {
-  const c = s.context;
-  if (!c || !Number.isFinite(c.pct)) return "";
-  const k = (n) => `${Math.round(n / 1000)}k`;
-  const detail = c.source === "pane" ? "claude's own meter" : Number.isFinite(c.tokens) && c.window ? `${k(c.tokens)} of ${k(c.window)}, from the transcript` : "from the transcript";
-  return `context ${Math.round(c.pct)}% used (${detail})`;
-}
-// Copy buttons are hidden on the phone (m.css); kept for the engine's contract.
-function copyTextToClipboard(text) { return navigator.clipboard.writeText(text); }
-// The engine's "Open Primary" (a dialog it cannot read, a block with no card)
-// is the terminal — on the phone that is the desktop view of this agent.
-// Files and the Changes view are not part of the phone page.
-function switchTab(tab) { if (tab === "terminal") openDesktop(); }
-function showCenterMessage(msg) { toast(msg); }
-const M_STATE_KEY = "hadron-m-state";
-function saveUIState() {
-  try { localStorage.setItem(M_STATE_KEY, JSON.stringify({ chatDensity })); } catch {}
-}
-try { const st = JSON.parse(localStorage.getItem(M_STATE_KEY) || "{}"); if (CHAT_DENSITIES.includes(st.chatDensity)) chatDensity = st.chatDensity; } catch {}
-
-const HANDOFF_LABEL = { claude: "Claude", cursor: "Cursor", codex: "Codex" };
-const HANDOFF_PROGRAM = { claude: "claude", cursor: "cursor-agent", codex: "codex" };
-async function handOff(sessionId, to) {
-  const s = sessions.find((x) => x.id === sessionId);
-  if (!s) return;
-  try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/handoff`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ to }),
-    });
-    const out = await res.json().catch(() => ({}));
-    if (!res.ok) { toast(`Handoff not done — ${out.error || `HTTP ${res.status}`}`); return; }
-    toast(`Handed to ${out.peer.name} — it goes in once ${HANDOFF_PROGRAM[to] || to} is at its prompt`);
-    await fetchSessions();
-    openAgent(out.peer.id, { replace: true });
-  } catch (e) { toast(`Handoff not done — ${e.message}`); }
-}
-
-// ── small helpers ──
+const TOKEN = window.HADRON_TOKEN || "";
 const $ = (id) => document.getElementById(id);
-const STALE_MS = 3 * 86400e3;   // the dashboard's default fold (View → Fold Stale After 3 days)
-const ACK_DWELL_MS = 1000;
-const unacked = (s) => (s.attentionRev || 0) > (s.ackRev || 0);
-function needsMe(s) {
-  if (!unacked(s)) return false;
-  const t = s.attentionAt ? Date.parse(s.attentionAt) : NaN;
-  return !Number.isFinite(t) || Date.now() - t <= STALE_MS;
+const STALE_MS = 3 * 864e5;
+const PAGE = 200;
+const SAFE_URL = /^(https?:|mailto:|#)/i;
+
+function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (TOKEN) headers["x-hadron-token"] = TOKEN;
+  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  return fetch(path, { ...opts, headers, body: opts.body === undefined ? undefined : JSON.stringify(opts.body) });
 }
-function lastTouchedAt(s) {
-  const ts = [s.transcript?.lastActivityAt, s.attentionAt, s.ackAt].map((t) => (t ? Date.parse(t) : NaN)).filter(Number.isFinite);
-  return ts.length ? Math.max(...ts) : NaN;
+const enc = encodeURIComponent;
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
 }
-function folded(s) {
-  if (s.pinned || needsMe(s)) return false;
-  if (s.parked) return true;
-  if (s.state === "working") return false;
-  const t = lastTouchedAt(s);
-  return Number.isFinite(t) && Date.now() - t > STALE_MS;
+function ago(iso) {
+  const t = Date.parse(iso || ""); if (!Number.isFinite(t)) return "";
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
 }
-function firstLine(text, max = 140) {
-  const line = String(text || "").split("\n").map((l) => l.trim()).find(Boolean) || "";
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+function hash(s) { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return `${s.length}:${(h >>> 0).toString(36)}`; }
+let toastT = 0;
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 2500); }
+
+// ── markdown: marked + our own allowlist sanitizer ──
+// Only the tags below survive; script/style/iframe/form/svg… are dropped with
+// their content; every attribute is dropped except a safe href, align, start
+// and a code block's language class. Images become their alt text.
+const KEEP = new Set("p br hr h1 h2 h3 h4 h5 h6 strong b em i del s code pre blockquote ul ol li a table thead tbody tr th td sup sub kbd span div".split(" "));
+const DROP = new Set("script style iframe frame frameset object embed form input button select textarea template noscript svg math link meta base title audio video source canvas dialog".split(" "));
+function cleanInto(src, dst) {
+  for (const n of src.childNodes) {
+    if (n.nodeType === 3) { dst.appendChild(document.createTextNode(n.nodeValue)); continue; }
+    if (n.nodeType !== 1) continue;
+    const tag = n.tagName.toLowerCase();
+    if (DROP.has(tag)) continue;
+    if (tag === "img") { const alt = n.getAttribute("alt"); if (alt) dst.appendChild(document.createTextNode(`[${alt}]`)); continue; }
+    if (!KEEP.has(tag)) { cleanInto(n, dst); continue; }
+    const out = document.createElement(tag);
+    if (tag === "a") {
+      const href = (n.getAttribute("href") || "").trim();
+      if (SAFE_URL.test(href)) { out.setAttribute("href", href); out.setAttribute("target", "_blank"); out.setAttribute("rel", "noopener noreferrer"); }
+    } else if ((tag === "td" || tag === "th") && /^(left|right|center)$/.test(n.getAttribute("align") || "")) out.setAttribute("align", n.getAttribute("align"));
+    else if (tag === "ol" && /^\d{1,6}$/.test(n.getAttribute("start") || "")) out.setAttribute("start", n.getAttribute("start"));
+    else if (tag === "code" && /^language-[\w+#.-]{1,30}$/.test(n.getAttribute("class") || "")) out.className = n.getAttribute("class");
+    cleanInto(n, out);
+    dst.appendChild(out);
+  }
 }
-// Which program the agent runs, for its mark: the wire's backend (cursor / codex /
-// pi), claude for a claude-kind launcher (handoffFrom), else a plain shell.
+function renderMarkdown(text, into) {
+  if (typeof marked === "undefined" || text.length > 200000) { into.appendChild(el("p", "plain", text)); return; }
+  try {
+    const doc = new DOMParser().parseFromString(marked.parse(text, { gfm: true, breaks: false }), "text/html");
+    cleanInto(doc.body, into);
+  } catch { into.replaceChildren(el("p", "plain", text)); }
+}
+
+// ── reconcile a container's children with a list of keyed units ──
+// A node is re-rendered only when its unit's sig changed; returns the keys new
+// to the container.
+function reconcile(box, units, nodes, render) {
+  const seen = new Set(), fresh = [];
+  fresh.changed = 0;
+  let prev = null;
+  for (const u of units) {
+    let n = nodes.get(u.key);
+    if (!n || n._sig !== u.sig) {
+      const m = render(u); m._sig = u.sig; m.dataset.key = u.key;
+      if (n) n.replaceWith(m); else fresh.push(u.key);
+      fresh.changed++;
+      n = m; nodes.set(u.key, n);
+    }
+    seen.add(u.key);
+    const want = prev ? prev.nextSibling : box.firstChild;
+    if (want !== n) box.insertBefore(n, want);
+    prev = n;
+  }
+  for (const [k, n] of nodes) if (!seen.has(k)) { n.remove(); nodes.delete(k); }
+  return fresh;
+}
+
+// ── sessions ──
+let sessions = [], sessionsAt = 0, failures = 0, lastOk = 0, authLost = false;
+const sess = (id) => sessions.find((s) => s.id === id) || null;
 function backendOf(s) {
   if (s.backend === "cursor" || s.backend === "codex" || s.backend === "pi") return s.backend;
   return s.handoffFrom === "claude" ? "claude" : "shell";
 }
-const BACKEND_MARK = { claude: "C", codex: "X", cursor: "R", pi: "π", shell: "$" };
-const BACKEND_NAME = { claude: "Claude", codex: "Codex", cursor: "Cursor", pi: "Pi", shell: "Shell" };
-function stateWord(s) {
-  if (s.state === "blocked") return s.blockReason || "Needs input";
-  if (s.state === "working") return "Working";
-  if (s.state === "done") return "Done";
-  return s.state === "idle" ? "Idle" : s.state || "";
+const MARK = { claude: "C", codex: "X", cursor: "R", pi: "π", shell: "$" };
+const NAME = { claude: "claude", codex: "codex", cursor: "cursor", pi: "pi", shell: "shell" };
+function needsMe(s) {
+  if (!((s.attentionRev || 0) > (s.ackRev || 0))) return false;
+  const t = Date.parse(s.attentionAt || "");
+  return !Number.isFinite(t) || Date.now() - t < STALE_MS;
 }
-function rowLine(s) {
-  if (s.state === "blocked") return s.blockReason || "Needs input";
-  const c = s.checkpoint;
-  if (c && c.blocked) return `⚠ ${c.blocked}`;
-  const reply = s.transcript?.lastReply?.text;
-  if (reply) return firstLine(reply);
-  if (c && c.next) return `→ ${c.next}`;
-  if (c && c.goal) return c.goal;
-  return "";
+function stateOf(s) {
+  if (s.state === "blocked") return { cls: "need", label: s.blockReason || "Needs input" };
+  if (s.state === "working") return { cls: "work", label: "Working" };
+  if (needsMe(s)) return { cls: "done", label: "Done" };
+  return { cls: "idle", label: "" };
 }
-function activityLine(s) {
-  const sub = s.substatus;
-  if (!sub) return "";
-  const n = Number(sub.count) || 1;
-  if (sub.type === "shell") return n > 1 ? `${n} background shells` : "1 background shell";
-  if (sub.type === "agents") return n > 1 ? `${n} running tasks` : "1 running task";
-  return "";
-}
-let toastTimer = null;
-function toast(msg) {
-  const t = $("m-toast");
-  t.textContent = msg; t.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
-}
-function ringSvg(pct, size, stroke) {
-  const r = (size - stroke) / 2, len = 2 * Math.PI * r, c = size / 2;
-  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true"><circle cx="${c}" cy="${c}" r="${r}" class="m-ring-bg" stroke-width="${stroke}"/><circle cx="${c}" cy="${c}" r="${r}" class="m-ring-fg" stroke-width="${stroke}" stroke-dasharray="${(len * pct / 100).toFixed(2)} ${len.toFixed(2)}" transform="rotate(-90 ${c} ${c})"/></svg>`;
-}
-function openDesktop() {
-  // The dashboard restores the agent it last showed (ui-sync.js restoreUIState):
-  // name this one, then leave for it in the same tab.
-  if (activeSessionId) {
-    try {
-      const st = JSON.parse(localStorage.getItem("hadron-ui-state") || "{}");
-      st.activeSessionId = activeSessionId;
-      localStorage.setItem("hadron-ui-state", JSON.stringify(st));
-      sessionStorage.setItem("hadron-active-session", activeSessionId);
-    } catch {}
-  }
-  location.href = "/";
-}
+function rank(s) { return s.state === "blocked" ? 0 : needsMe(s) ? 1 : s.state === "working" ? 2 : s.parked ? 4 : 3; }
+const lastAt = (s) => Date.parse(s.transcript?.lastActivityAt || s.attentionAt || s.ackAt || "") || 0;
 
-// ── sessions poll ──
-const LIST_CACHE_KEY = "hadron-m-list";
-let sessionsOk = false, sessionsFail = 0, pollTimer = null;
-const pendingAcks = new Map();
-async function fetchSessions() {
-  if (typeof perfMark === "function") perfMark("sessions poll");
+async function pollSessions() {
   try {
-    const res = await fetch("/api/sessions");
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const list = await res.json();
-    for (const s of list) { const rev = pendingAcks.get(s.id); if (rev && (s.ackRev || 0) < rev) s.ackRev = rev; else if (rev) pendingAcks.delete(s.id); }
-    sessions = list;
-    sessionsOk = true; sessionsFail = 0;
-    saveListCache();
-  } catch {
-    sessionsFail++;
-  }
-  render();
-}
-function schedulePoll() {
-  clearTimeout(pollTimer);
-  // The conversation reads the pane's state off this list every second (chat.js
-  // live line, stop button, permission card); the list itself needs less.
-  const ms = document.hidden ? 15000 : activeSessionId ? 1500 : 3000;
-  pollTimer = setTimeout(async () => { await fetchSessions(); schedulePoll(); }, ms);
-}
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { fetchSessions(); schedulePoll(); } });
-
-// The last list, for a first paint before the network answers: only what the
-// list shows (the first line of the last reply, never the transcript).
-function saveListCache() {
-  try {
-    const slim = sessions.map((s) => ({
-      id: s.id, name: s.name, group: s.group, state: s.state, blockReason: s.blockReason,
-      attentionRev: s.attentionRev, ackRev: s.ackRev, attentionAt: s.attentionAt, ackAt: s.ackAt,
-      parked: s.parked, pinned: s.pinned, backend: s.backend, handoffFrom: s.handoffFrom,
-      context: s.context && Number.isFinite(s.context.pct) ? { pct: s.context.pct, level: s.context.level } : undefined,
-      transcript: s.transcript ? { lastActivityAt: s.transcript.lastActivityAt, title: s.transcript.title, lastReply: s.transcript.lastReply ? { text: firstLine(s.transcript.lastReply.text) } : undefined } : undefined,
-      checkpoint: s.checkpoint ? { next: s.checkpoint.next, blocked: s.checkpoint.blocked, goal: s.checkpoint.goal } : undefined,
-    }));
-    localStorage.setItem(LIST_CACHE_KEY, JSON.stringify({ at: Date.now(), sessions: slim }));
-  } catch {}
-}
-function loadListCache() {
-  try { const c = JSON.parse(localStorage.getItem(LIST_CACHE_KEY) || "null"); if (c && Array.isArray(c.sessions)) return c.sessions; } catch {}
-  return null;
-}
-
-// ── quota ──
-let quota = null;
-async function pollQuota() {
-  try { const r = await fetch("/api/quota"); quota = r.ok ? await r.json() : quota; } catch {}
-  renderQuota();
-}
-function quotaCls(w) {
-  if (w.level === "bad") return "q-hot";
-  if (w.level === "warn") return "q-warn";
-  return w.usedPct >= 80 ? "q-hot" : w.usedPct >= 50 ? "q-warn" : "";
-}
-function renderQuota() {
-  const el = $("m-quota");
-  const extra = quota && Array.isArray(quota.sources) ? quota.sources.filter((v) => v && typeof v.label === "string") : [];
-  const known = [["Claude", quota && quota.claude], ["Codex", quota && quota.codex], ...extra.map((v) => [v.label, v])]
-    .filter(([, v]) => v && Array.isArray(v.windows) && v.windows.length);
-  el.hidden = !known.length;
-  el.innerHTML = known.map(([name, v]) => `<span class="m-q"><span class="m-q-name">${esc(name)}</span>${v.windows.map((w) => `<span class="m-q-win ${quotaCls(w)}">${esc(w.label)} ${esc(String(w.usedPct))}%</span>`).join("")}</span>`).join("");
-}
-
-// ── list screen ──
-let staleOpen = false, listFilter = "";
-function listSections(all) {
-  const q = listFilter.trim().toLowerCase();
-  const list = q ? all.filter((s) => `${s.name || ""} ${s.id}`.toLowerCase().includes(q)) : all;
-  const byRecent = (a, b) => {
-    const ta = lastTouchedAt(a), tb = lastTouchedAt(b);
-    if (Number.isFinite(ta) !== Number.isFinite(tb)) return Number.isFinite(ta) ? -1 : 1;
-    return (tb || 0) - (ta || 0) || String(a.name).localeCompare(String(b.name));
-  };
-  const needs = [], working = [], rest = [], stale = [];
-  for (const s of list) {
-    if (needsMe(s)) needs.push(s);
-    else if (!q && folded(s)) stale.push(s);
-    else if (s.state === "working") working.push(s);
-    else rest.push(s);
-  }
-  // Needs you: blocked before done, then the newest raise first.
-  needs.sort((a, b) => (a.state === "blocked") !== (b.state === "blocked") ? (a.state === "blocked" ? -1 : 1) : byRecent(a, b));
-  working.sort(byRecent); rest.sort(byRecent); stale.sort(byRecent);
-  return { needs, working, rest, stale };
-}
-function rowHtml(s) {
-  const be = backendOf(s);
-  const need = needsMe(s);
-  const ctx = s.context && Number.isFinite(s.context.pct) ? `<span class="m-row-ctx${s.context.level === "hot" ? " hot" : s.context.level === "warn" ? " warn" : ""}">${Math.round(s.context.pct)}%</span>` : "";
-  const age = timeAgo(Number.isFinite(lastTouchedAt(s)) ? new Date(lastTouchedAt(s)).toISOString() : null);
-  const line = rowLine(s);
-  return `<button class="m-row st-${esc(s.state || "idle")}${need ? " need" : ""}${s.parked ? " parked" : ""}" data-sid="${esc(s.id)}" type="button">
-    <span class="m-mark m-mark-${be}" title="${esc(BACKEND_NAME[be])}">${BACKEND_MARK[be]}</span>
-    <span class="m-row-main">
-      <span class="m-row-top"><span class="m-name">${esc(s.name || s.id)}</span>${s.group ? `<span class="m-group">${esc(s.group)}</span>` : ""}<span class="m-row-gap"></span>${ctx}<span class="m-age">${esc(age)}</span></span>
-      <span class="m-row-line"><span class="m-dot"></span><span class="m-state">${esc(stateWord(s))}</span>${line && s.state !== "blocked" ? `<span class="m-sep">·</span><span class="m-text">${esc(line)}</span>` : ""}</span>
-    </span>
-  </button>`;
-}
-let listSig = "";
-function renderList() {
-  if (typeof perfMark === "function") perfMark("deck render");
-  const { needs, working, rest, stale } = listSections(sessions);
-  const sec = (label, items) => (items.length ? `<div class="m-sec">${label}</div>${items.map(rowHtml).join("")}` : "");
-  let html = sec("Needs you", needs) + sec("Working", working) + sec(needs.length || working.length ? "Recent" : "", rest);
-  if (stale.length) {
-    const parked = stale.filter((s) => s.parked).length;
-    html += `<button class="m-fold" type="button" aria-expanded="${staleOpen}">${stale.length} quiet${parked ? ` · ${parked} parked` : ""}<span class="m-fold-car">${staleOpen ? "▾" : "›"}</span></button>`;
-    if (staleOpen) html += `<div class="m-stale">${stale.map(rowHtml).join("")}</div>`;
-  }
-  if (!html) html = `<div class="m-empty">${listFilter ? "No agent matches." : sessionsOk ? "No agents yet." : "Loading…"}</div>`;
-  // Unchanged picture: leave the DOM alone (a press in progress keeps its :active).
-  const ages = Math.floor(Date.now() / 30000);
-  const sig = html.length + ":" + html.slice(0, 64) + ":" + ages;
-  if (sig === listSig && $("m-rows").innerHTML.length) { if ($("m-rows").innerHTML === html) return; }
-  listSig = sig;
-  $("m-rows").innerHTML = html;
-  const off = $("m-offline");
-  off.hidden = sessionsFail < 2;
-  off.textContent = "Server not answering — showing the last picture.";
-}
-$("m-rows").addEventListener("click", (e) => {
-  const fold = e.target.closest(".m-fold");
-  if (fold) { staleOpen = !staleOpen; listSig = ""; renderList(); return; }
-  const row = e.target.closest(".m-row");
-  if (row) openAgent(row.dataset.sid);
-});
-$("m-search").addEventListener("input", (e) => { listFilter = e.target.value; listSig = ""; renderList(); });
-
-// ── conversation screen ──
-let convSid = null, convSig = "";
-const panel = $("m-panel");
-function renderConvHeader() {
-  const s = sessions.find((x) => x.id === convSid);
-  if (!s) return;
-  $("m-title").textContent = s.name || s.id;
-  const be = backendOf(s);
-  const sub = [BACKEND_NAME[be], s.state === "blocked" ? s.blockReason || "Needs input" : s.state === "working" ? "working" : ""].filter(Boolean).join(" · ");
-  $("m-sub").textContent = sub;
-  const ring = $("m-ring"), c = s.context;
-  if (c && Number.isFinite(c.pct)) {
-    const pct = Math.max(0, Math.min(100, c.pct));
-    ring.hidden = false;
-    ring.className = `m-ring${c.level === "hot" ? " hot" : c.level === "warn" ? " warn" : ""}`;
-    const key = `${Math.round(pct)}|${ring.className}`;
-    if (ring.dataset.k !== key) { ring.dataset.k = key; ring.innerHTML = `${ringSvg(pct, 40, 3)}<span class="m-ring-n">${Math.round(pct)}</span>`; }
-    ring.title = contextLine(s);
-    ring.setAttribute("aria-label", contextLine(s));
-  } else { ring.hidden = true; ring.dataset.k = ""; }
-  // The quiet activity row: background shells / sub-agents the pane runs.
-  const chat = panel.querySelector(".chat");
-  if (chat) {
-    let act = chat.querySelector(".m-activity");
-    const text = activityLine(s);
-    if (text && !act) { act = document.createElement("div"); act.className = "m-activity"; chat.insertBefore(act, chat.querySelector(".chat-outbox")); }
-    if (act) { act.hidden = !text; if (act.textContent !== text) act.textContent = text; }
-  }
-}
-function render() {
-  if (convSid) {
-    const s = sessions.find((x) => x.id === convSid);
-    if (s && !panel.querySelector(".chat") && !panel.querySelector(".m-noconv")) mountConversation(s);
-    renderConvHeader();
-  }
+    const r = await api("/api/sessions");
+    if (r.status === 401) { authLost = true; throw new Error("401"); }
+    if (!r.ok) throw new Error(String(r.status));
+    const data = await r.json();
+    sessions = Array.isArray(data) ? data : (data.sessions || []);
+    sessionsAt = Date.now(); ok();
+  } catch { fail(); }
   renderList();
+  if (openId) { renderChrome(); syncPending(); renderCard(); maybeAck(); }
 }
-function mountConversation(s) {
-  stopChatPoll(panel);
-  convSig = "";
-  if (backendOf(s) === "shell") {
-    panel.innerHTML = `<div class="m-noconv"><div class="m-noconv-t">No conversation</div><div class="m-noconv-s">${esc(s.name || s.id)} runs a plain shell. Its terminal is in the desktop view.</div><button class="m-btn" type="button" data-act="desktop">Open desktop view</button></div>`;
-    panel.querySelector("[data-act=desktop]").addEventListener("click", openDesktop);
-    return;
-  }
-  renderChatView(panel, s);
-  decorateComposer();
+function ok() { failures = 0; lastOk = Date.now(); authLost = false; renderOffline(); }
+function fail() { failures++; renderOffline(); }
+function renderOffline() {
+  const b = $("offline");
+  b.hidden = failures === 0;
+  if (failures) b.textContent = authLost ? "Not signed in — reload the page" : `Offline — reconnecting…${lastOk ? ` · updated ${ago(new Date(lastOk).toISOString())} ago` : ""}`;
 }
 
-// The composer bar: ONE chip for model + effort that opens the engine's own
-// pickers as a bottom sheet (m.css turns .chat-menu into the sheet; a tab row
-// at its top switches between model and effort; permission mode is a line in it).
-function decorateComposer() {
-  const bar = panel.querySelector(".chat-bar");
-  if (!bar || bar.querySelector(".m-chip")) return;
-  const pickModel = bar.querySelector(".chat-pick-model"), pickEffort = bar.querySelector(".chat-pick-effort");
-  const perm = bar.querySelector(".chat-perm"), menu = bar.querySelector(".chat-menu");
-  const chip = document.createElement("button");
-  chip.type = "button"; chip.className = "m-chip";
-  bar.insertBefore(chip, bar.firstChild);
-  const strip = (b) => b.textContent.replace(/\s*▾\s*$/, "");
-  const drawChip = () => {
-    const t = `${strip(pickModel)} · ${strip(pickEffort)}`;
-    if (chip.textContent !== t) chip.textContent = t;
-    chip.classList.toggle("off", pickModel.classList.contains("chat-pick-off"));
-  };
-  drawChip();
-  new MutationObserver(drawChip).observe(pickModel, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["class"] });
-  new MutationObserver(drawChip).observe(pickEffort, { childList: true, characterData: true, subtree: true });
-  let kind = "model";
-  chip.addEventListener("click", () => { kind = "model"; pickModel.click(); });
-  const decorate = () => {
-    if (menu.hidden || menu.querySelector(".m-sheet-hd")) return;
-    const hd = document.createElement("div");
-    hd.className = "m-sheet-hd";
-    const pi = sessions.find((x) => x.id === convSid)?.backend === "pi";
-    hd.innerHTML = `<div class="m-grab"></div><div class="m-tabs"><button type="button" class="m-tab${kind === "model" ? " on" : ""}" data-k="model">Model</button><button type="button" class="m-tab${kind === "effort" ? " on" : ""}" data-k="effort">${pi ? "Thinking" : "Effort"}</button></div>`;
-    for (const b of hd.querySelectorAll(".m-tab")) b.addEventListener("click", () => { if (b.dataset.k !== kind) { kind = b.dataset.k; (kind === "model" ? pickModel : pickEffort).click(); } });
-    menu.prepend(hd);
-    if (perm.textContent) { const p = document.createElement("div"); p.className = "m-sheet-perm"; p.textContent = `Permission mode: ${perm.textContent}`; menu.append(p); }
-  };
-  new MutationObserver(() => { decorate(); document.body.classList.toggle("m-sheet-open", !menu.hidden); }).observe(menu, { childList: true, attributes: true, attributeFilter: ["hidden"] });
-  // The sheet's backdrop is its own ::before (the sheet lives inside the conversation
-  // screen, under the page-level scrim): a tap above the sheet closes it through the
-  // picker that opened it — chat.js's openMenu toggles on the same kind.
-  menu.addEventListener("click", (e) => {
-    if (e.target !== menu || e.clientY >= menu.getBoundingClientRect().top) return;
-    (kind === "model" ? pickModel : pickEffort).click();
+const rowNodes = new Map();
+function snippet(s) {
+  if (backendOf(s) === "shell") return "shell";
+  const t = s.transcript?.lastReply?.text || "";
+  return t.replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>|]/g, "").replace(/\s+/g, " ").trim().slice(0, 160);
+}
+function renderList() {
+  const list = [...sessions].sort((a, b) => rank(a) - rank(b) || lastAt(b) - lastAt(a));
+  const units = list.map((s) => {
+    const st = stateOf(s), be = backendOf(s);
+    const d = { name: s.name || s.id, be, st, snip: snippet(s), when: ago(s.transcript?.lastActivityAt), parked: !!s.parked };
+    return { key: s.id, d, sig: JSON.stringify(d) };
   });
+  reconcile($("rows"), units, rowNodes, (u) => {
+    const d = u.d, row = el("button", `row st-${d.st.cls}${d.parked ? " parked" : ""}`);
+    row.type = "button"; row.dataset.id = u.key;
+    const av = el("span", `av be-${d.be}`, MARK[d.be]);
+    const body = el("span", "row-body");
+    const l1 = el("span", "row-l1"); l1.append(el("span", "row-name", d.name), el("span", "row-when", d.when));
+    const l2 = el("span", "row-l2");
+    if (d.st.label) l2.appendChild(el("span", "row-state", d.st.label));
+    l2.appendChild(el("span", "row-snip", d.snip));
+    body.append(l1, l2);
+    row.append(av, body);
+    if (d.st.cls !== "idle") row.appendChild(el("span", "dot"));
+    return row;
+  });
+  const e = $("rows").querySelector(":scope > .empty");
+  if (units.length && e) e.remove();
+  else if (!units.length && !e && lastOk) $("rows").appendChild(el("div", "empty", "No agents"));
+}
+$("rows").addEventListener("click", (e) => { const r = e.target.closest(".row"); if (r) openConv(r.dataset.id, true); });
+
+// ── the conversation model ──
+let openId = null, conv = null, openedAt = 0;
+function freshConv(id) { return { id, items: new Map(), rev: null, generation: null, conversationId: null, earlier: false, reason: null, readable: true, dirty: true, nodes: new Map(), open: new Set(), toolOpen: new Set(), sigs: new Map() }; }
+function firstOrd(c) { let f = null; for (const it of c.items.values()) if (f === null || it.ord < f) f = it.ord; return f; }
+function putItems(c, items) {
+  for (const it of items) {
+    const prev = c.items.get(it.id);
+    if (prev && it.rev < prev.rev) continue;
+    if (prev && prev.rev === it.rev) continue;
+    c.items.set(it.id, it); c.dirty = true;
+  }
+}
+// chat.js's cursor rules: a different conversation / generation, or a rev
+// going backwards, drops the picture (a cursor page then refetches the tail);
+// the cursor advances only as far as the pages applied; a cursor page takes
+// only items inside the held window.
+function applyPage(c, data, fromCursor) {
+  if (data.conversationId !== c.conversationId || (c.generation !== null && data.generation !== c.generation) || (c.rev !== null && data.rev < c.rev)) {
+    const keep = { nodes: c.nodes, open: c.open, toolOpen: c.toolOpen, sigs: c.sigs };
+    Object.assign(c, freshConv(c.id), keep);
+    if (fromCursor) return false;
+  }
+  c.conversationId = data.conversationId; c.generation = data.generation;
+  c.rev = data.more ? data.nextAfter : data.rev;
+  c.readable = data.readable !== false; c.reason = null;
+  if (!fromCursor) c.earlier = data.earlier === true || data.more === true;
+  const f = fromCursor ? firstOrd(c) : null;
+  putItems(c, (data.items || []).filter((it) => f === null || it.ord >= f || c.items.has(it.id)));
+  return true;
+}
+async function pollConv() {
+  const c = conv; if (!c) return;
+  let after = c.rev, pages = 0;
+  try {
+    while (pages < 5) {
+      const q = after === null ? `limit=${PAGE}` : `after=${after}&limit=${PAGE}`;
+      const r = await api(`/api/sessions/${enc(c.id)}/conversation?${q}`);
+      if (r.status === 401) { authLost = true; throw new Error("401"); }
+      if (!r.ok) throw new Error(String(r.status));
+      const data = await r.json();
+      if (conv !== c) return;
+      ok(); pages++;
+      if (!data.conversationId || data.reason) {
+        if (data.conversationId !== c.conversationId && c.items.size) { Object.assign(c, freshConv(c.id), { nodes: c.nodes, open: c.open, toolOpen: c.toolOpen, sigs: c.sigs }); c.dirty = true; }
+        c.conversationId = data.conversationId || null; c.reason = data.reason || "no conversation"; if (c.items.size) c.readable = false;
+        break;
+      }
+      if (!applyPage(c, data, after !== null)) { after = null; continue; }
+      after = data.more && data.nextAfter !== data.rev ? data.nextAfter : null;
+      if (after === null) break;
+    }
+  } catch { if (conv === c) fail(); }
+  if (conv === c) { renderItems(); syncPending(); }
 }
 
-// ── ⋮ menu ──
-function openMore() {
-  const s = sessions.find((x) => x.id === convSid);
-  if (!s) return;
-  const pop = $("m-pop");
-  const from = s.handoffFrom;
-  const tos = from && Array.isArray(s.handoffTo) ? s.handoffTo.filter((t) => t !== from && HANDOFF_LABEL[t]) : [];
-  const busy = s.state === "working";
-  let html = tos.map((to) => `<button class="m-pop-row" type="button" data-act="handoff" data-to="${esc(to)}"${busy ? " disabled" : ""}>Continue in ${HANDOFF_LABEL[to]}${busy ? `<span class="m-pop-dim">after this turn</span>` : ""}</button>`).join("");
-  if (backendOf(s) !== "shell") html += `<div class="m-pop-row m-pop-dens"><span>Detail</span><span class="m-seg">${CHAT_DENSITIES.map((d) => `<button type="button" class="m-seg-b${d === chatDensity ? " on" : ""}" data-d="${d}">${CHAT_DENSITY_LABEL[d]}</button>`).join("")}</span></div>`;
-  html += `<button class="m-pop-row" type="button" data-act="desktop">Open desktop view</button>`;
-  pop.innerHTML = html;
-  pop.hidden = false; $("m-scrim").hidden = false;
-  document.body.classList.add("m-pop-open");
+// ── items → units → DOM ──
+const CAT = [
+  [/^(Bash|BashOutput|KillShell|KillBash|exec_command|shell)$/, "cmd"],
+  [/^(Read|NotebookRead|ImageView|LS)$/, "read"],
+  [/^(Edit|MultiEdit|Write|NotebookEdit|Delete|apply_patch)$/, "edit"],
+  [/^(Grep|Glob|WebSearch|WebFetch)$/, "search"],
+  [/^(Task|Agent)$/, "agent"],
+];
+const catOf = (name) => (CAT.find(([re]) => re.test(name)) || [null, "other"])[1];
+const PHRASE = { cmd: ["ran", "command"], read: ["read", "file"], edit: ["edited", "file"], search: ["ran", "search"], agent: ["ran", "agent"], other: ["used", "tool"] };
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : w.endsWith("h") ? "es" : "s"}`;
+function toolArg(t) {
+  const i = t.input || {};
+  let a = i.command ?? i.file_path ?? i.notebook_path ?? i.path ?? i.pattern ?? i.url ?? i.query ?? i.description ?? i.prompt ?? "";
+  if (Array.isArray(a)) a = a.join(" ");
+  if (typeof a !== "string") a = JSON.stringify(a);
+  const cwd = sess(openId)?.cwd;
+  if (cwd && a.startsWith(cwd + "/")) a = a.slice(cwd.length + 1);
+  return a.replace(/\s+/g, " ").trim().slice(0, 200);
 }
-function closeMore() {
-  const pop = $("m-pop");
-  if (pop.hidden) return;
-  pop.hidden = true; pop.innerHTML = "";
-  document.body.classList.remove("m-pop-open");
-  $("m-scrim").hidden = true;
+function groupSummary(tools, working) {
+  const n = {}, order = [];
+  for (const t of tools) { const k = catOf(t.name); if (!n[k]) { n[k] = 0; order.push(k); } n[k]++; }
+  let s = order.map((k) => `${PHRASE[k][0]} ${plural(n[k], PHRASE[k][1])}`).join(", ");
+  s = s.charAt(0).toUpperCase() + s.slice(1);
+  const failed = tools.filter((t) => t.result?.isError).length;
+  return { text: s, failed, running: working && !tools[tools.length - 1].result };
 }
-$("m-more").addEventListener("click", () => ($("m-pop").hidden ? openMore() : closeMore()));
-$("m-pop").addEventListener("click", async (e) => {
-  const seg = e.target.closest(".m-seg-b");
-  if (seg) {
-    const d = panel.querySelector(`.chat-dens[data-d="${seg.dataset.d}"]`);
-    if (d) d.click();
-    for (const b of $("m-pop").querySelectorAll(".m-seg-b")) b.classList.toggle("on", b.dataset.d === chatDensity);
-    return;
+const INTERRUPTED = /^\[Request interrupted by user/;
+function itemSig(c, key, rev, text) {
+  const s = c.sigs.get(key);
+  if (s && s.rev === rev) return s.sig;
+  const sig = hash(text); c.sigs.set(key, { rev, sig }); return sig;
+}
+function buildUnits(c, working) {
+  const units = [], its = [...c.items.values()].sort((a, b) => a.ord - b.ord);
+  let group = null;
+  for (const it of its) {
+    if (it.kind === "assistant") {
+      (it.blocks || []).forEach((b, i) => {
+        if (b.type === "tool_use") {
+          if (!group) { group = { key: `g:${b.id}`, kind: "tools", tools: [] }; units.push(group); }
+          group.tools.push(b);
+        } else if (b.type === "text" && b.text && b.text.trim()) {
+          group = null;
+          const key = `t:${it.id}:${i}`;
+          units.push({ key, kind: "md", text: b.text, err: !!it.error, sig: itemSig(c, key, it.rev, b.text) + (it.error ? "e" : "") });
+        }
+      });
+      if (it.stopReason === "aborted") { group = null; units.push({ key: `x:${it.id}`, kind: "note", text: "Aborted", sig: "x" }); }
+      continue;
+    }
+    const u = itemUnit(it);
+    if (!u) continue;
+    group = null; units.push(u);
   }
-  const row = e.target.closest(".m-pop-row[data-act]");
-  if (!row || row.disabled) return;
-  if (row.dataset.act === "desktop") { closeMore(); openDesktop(); return; }
-  if (row.dataset.act === "handoff") { const sid = convSid; closeMore(); await handOff(sid, row.dataset.to); }
+  for (const u of units) if (u.kind === "tools") {
+    const open = c.open.has(u.key);
+    u.sum = groupSummary(u.tools, working && u === units[units.length - 1]);
+    u.sig = `${open}|${u.sum.running}|` + u.tools.map((t) => t.id + (t.result ? (t.result.isError ? "x" : "o") : "-") + (c.toolOpen.has(t.id) ? "+" : "")).join(",");
+  }
+  return units;
+}
+function itemUnit(it) {
+  const k = `i:${it.id}`, r = String(it.rev);
+  switch (it.kind) {
+    case "user": {
+      let t = String(it.text || "");
+      if (INTERRUPTED.test(t)) return { key: k, kind: "note", text: "Interrupted", sig: "int" };
+      t = t.replace(/^\[hadron message from (.+?) \([^)]*\)\]\s*/, "✉ from $1\n");
+      if (it.images?.length) t += (t ? "\n" : "") + it.images.map(() => "[image]").join(" ");
+      return { key: k, kind: "user", text: t, sig: r };
+    }
+    case "command": return { key: k, kind: "cmd", text: it.name === "!" ? `! ${it.args || ""}` : `${it.name.startsWith("/") ? "" : "/"}${it.name}${it.args ? " " + it.args : ""}`, sig: r };
+    case "output": return it.text && it.text.trim() ? { key: k, kind: "out", text: it.text, sig: r } : null;
+    case "summary": return { key: k, kind: "note", text: "Earlier conversation summarized", sig: "s" };
+    case "compact": return { key: k, kind: "note", text: "Conversation compacted", sig: "c" };
+    case "notice": return it.dup ? null : { key: k, kind: "note", text: it.summary || "Background task update", sig: r };
+    case "system": return it.text && it.level === "error" ? { key: k, kind: "note", text: it.text.slice(0, 300), sig: r, err: true } : null;
+    default: return null; // meta, turn, queue: hidden
+  }
+}
+function renderUnit(u) {
+  switch (u.kind) {
+    case "user": { const w = el("div", "msg user"); w.appendChild(el("div", "bubble", u.text)); return w; }
+    case "md": { const w = el("div", `msg md${u.err ? " err" : ""}`); renderMarkdown(u.text, w); return w; }
+    case "cmd": { const w = el("div", "msg user"); w.appendChild(el("div", "bubble mono", u.text)); return w; }
+    case "out": { const w = el("div", "msg out"); w.appendChild(el("pre", "", u.text.length > 2000 ? u.text.slice(0, 2000) + "\n…" : u.text)); return w; }
+    case "note": return el("div", `msg note${u.err ? " err" : ""}`, u.text);
+    case "tools": return renderTools(u);
+  }
+  return el("div");
+}
+function renderTools(u) {
+  const w = el("div", "msg tools"), open = conv.open.has(u.key);
+  const head = el("button", "tools-head"); head.type = "button"; head.dataset.group = u.key;
+  head.appendChild(el("span", "tools-text", u.sum.text));
+  if (u.sum.failed) head.appendChild(el("span", "tools-fail", `· ${u.sum.failed} failed`));
+  if (u.sum.running) head.appendChild(el("span", "tools-run", "· running"));
+  head.appendChild(el("span", `chev${open ? " open" : ""}`, "›"));
+  w.appendChild(head);
+  if (open) for (const t of u.tools) {
+    const row = el("button", "tool"); row.type = "button"; row.dataset.tool = t.id;
+    row.append(el("span", "tool-name", t.name), el("span", "tool-arg", toolArg(t)), el("span", `tool-mark${t.result?.isError ? " bad" : ""}`, t.result ? (t.result.isError ? "✗" : "✓") : "…"));
+    w.appendChild(row);
+    if (conv.toolOpen.has(t.id)) {
+      const txt = t.result ? String(t.result.text || "(no output)") : "(no result yet)";
+      const lines = txt.split("\n");
+      w.appendChild(el("pre", "tool-out", (lines.length > 12 ? lines.slice(0, 12).join("\n") + "\n…" : txt).slice(0, 800)));
+    }
+  }
+  return w;
+}
+$("items").addEventListener("click", (e) => {
+  const h = e.target.closest(".tools-head"), t = e.target.closest(".tool");
+  if (h) { conv.open.has(h.dataset.group) ? conv.open.delete(h.dataset.group) : conv.open.add(h.dataset.group); }
+  else if (t) { conv.toolOpen.has(t.dataset.tool) ? conv.toolOpen.delete(t.dataset.tool) : conv.toolOpen.add(t.dataset.tool); }
+  else return;
+  conv.dirty = true; renderItems(true);
 });
-$("m-scrim").addEventListener("click", () => closeMore());
 
-// ── navigation (History API): /m is the list, /m#<id> one agent ──
-function showScreen(conv) {
-  $("m-list").hidden = conv;
-  $("m-conv").hidden = !conv;
+// ── scrolling: follow the tail at the bottom, a pill when scrolled up ──
+const scroller = $("scroll");
+let atBottom = true, unseen = 0;
+const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
+scroller.addEventListener("scroll", () => { atBottom = nearBottom(); if (atBottom && unseen) { unseen = 0; $("pill").hidden = true; } }, { passive: true });
+function toBottom() { scroller.scrollTop = scroller.scrollHeight; atBottom = true; unseen = 0; $("pill").hidden = true; }
+$("pill").addEventListener("click", toBottom);
+
+function renderItems(keepPlace) {
+  const c = conv; if (!c) return;
+  const s = sess(c.id), working = s?.state === "working";
+  if (c.lastWorking !== working) { c.lastWorking = working; c.dirty = true; }
+  if (!c.dirty) return;
+  c.dirty = false;
+  const follow = atBottom && !keepPlace;
+  const fresh = reconcile($("items"), buildUnits(c, working), c.nodes, renderUnit);
+  $("earlier").hidden = !c.earlier;
+  const empty = $("empty");
+  empty.hidden = c.items.size > 0;
+  if (!c.items.size) empty.textContent = c.reason === "no transcript yet" ? `Waiting for ${NAME[backendOf(s || {})] || "the agent"}'s first turn` : c.reason ? "No conversation to show" : "Loading…";
+  if (follow) toBottom();
+  else if (fresh.length && !keepPlace && c.loaded) { unseen += fresh.length; $("pill").hidden = false; $("pill").textContent = `↓ ${unseen} new`; }
+  c.loaded = true;
 }
-function openAgent(id, { replace = false, fromPop = false } = {}) {
-  if (!id) return;
-  if (typeof perfMark === "function") perfMark("switch");
-  const t0 = performance.now();
-  if (!fromPop) {
-    const url = `/m#${encodeURIComponent(id)}`;
-    if (replace) history.replaceState({ a: id }, "", url); else history.pushState({ a: id }, "", url);
+$("earlier").addEventListener("click", async () => {
+  const c = conv, b = $("earlier"), f = firstOrd(c);
+  if (f === null || b.dataset.busy) return;
+  b.dataset.busy = "1"; b.textContent = "Loading…";
+  try {
+    const r = await api(`/api/sessions/${enc(c.id)}/conversation?before=${f}&limit=${PAGE}`);
+    if (r.ok) {
+      const data = await r.json();
+      if (conv === c && data.generation === c.generation && data.conversationId === c.conversationId) {
+        const h0 = scroller.scrollHeight, t0 = scroller.scrollTop;
+        c.earlier = data.earlier === true || data.more === true;
+        putItems(c, data.items || []);
+        renderItems(true);
+        scroller.scrollTop = t0 + (scroller.scrollHeight - h0);
+      }
+    }
+  } catch {}
+  delete b.dataset.busy; b.textContent = "Load earlier";
+});
+
+// ── header ──
+function renderChrome() {
+  const s = sess(openId);
+  $("title").textContent = s ? s.name || s.id : openId;
+  const st = s ? stateOf(s) : { label: "", cls: "idle" };
+  const sub = $("sub");
+  sub.textContent = [s ? NAME[backendOf(s)] : "", st.label || (s ? "Idle" : "")].filter(Boolean).join(" · ");
+  sub.className = `st-${st.cls}`;
+  const pct = s?.context?.pct, ring = $("ring");
+  ring.hidden = !Number.isFinite(pct);
+  if (Number.isFinite(pct)) { ring.querySelector(".ring-fg").style.strokeDasharray = `${Math.min(100, pct)} 100`; $("ring-n").textContent = String(Math.round(pct)); ring.setAttribute("aria-label", `context ${pct}% used`); ring.classList.toggle("hot", pct >= 80); }
+  renderSendStop();
+}
+
+// ── composer ──
+const input = $("input");
+let composing = false;
+const draftKey = (id) => `hadron-m-draft-${id}`;
+input.addEventListener("compositionstart", () => { composing = true; });
+input.addEventListener("compositionend", () => { composing = false; });
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 168)}px`;
+  try { if (input.value) localStorage.setItem(draftKey(openId), input.value); else localStorage.removeItem(draftKey(openId)); } catch {}
+  renderSendStop();
+});
+function canStop(s) {
+  if (!s || s.state !== "working") return false;
+  const be = backendOf(s);
+  return be === "pi" ? !!s.piControl?.connected : be === "claude" || be === "codex";
+}
+function renderSendStop() {
+  const stop = canStop(sess(openId)) && !input.value.trim();
+  $("stop").hidden = !stop; $("send").hidden = stop;
+  $("send").disabled = !input.value.trim();
+}
+for (const id of ["send", "stop"]) $(id).addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard up
+$("send").addEventListener("click", () => {
+  if (!composing) { send(); return; }
+  // An IME still composing: blur commits it, then send what was committed.
+  input.blur();
+  setTimeout(() => { send(); input.focus(); }, 60);
+});
+$("stop").addEventListener("click", async () => {
+  try {
+    const r = await api(`/api/sessions/${enc(openId)}/interrupt`, { method: "POST", body: {} });
+    toast(r.ok ? "Stopping…" : "Nothing to stop");
+  } catch { toast("Could not reach the server"); }
+});
+
+// Pending messages (this device only). Same requestId semantics as chat.js:
+// a replay of an id is never pasted twice; nothing is resent on its own.
+const pending = new Map(); // agentId → rows {id, text, at, state, error, handedAt, t}
+const pendNodes = new Map();
+const newId = () => `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const deviceId = (() => { try { let d = localStorage.getItem("hadron-m-device"); if (!d) { d = `m-${Math.random().toString(36).slice(2, 10)}`; localStorage.setItem("hadron-m-device", d); } return d; } catch { return "m-phone"; } })();
+function rowsOf(id) { if (!pending.has(id)) pending.set(id, []); return pending.get(id); }
+function send() {
+  const text = input.value.replace(/\s+$/, "");
+  if (!text.trim() || !openId) return;
+  input.value = ""; input.style.height = "auto";
+  try { localStorage.removeItem(draftKey(openId)); } catch {}
+  renderSendStop();
+  const row = { id: newId(), text, at: new Date().toISOString(), state: "sending", t: Date.now() };
+  rowsOf(openId).push(row);
+  post(openId, row);
+}
+async function post(agent, row) {
+  row.state = "sending"; row.error = null; renderPending(true);
+  let res = null, j = null;
+  try { res = await api(`/api/sessions/${enc(agent)}/message`, { method: "POST", body: { text: row.text, requestId: row.id, when: "auto", deviceId } }); j = await res.json().catch(() => null); } catch {}
+  let entry = j?.entry || null;
+  if (!entry) { try { const r = await api(`/api/sessions/${enc(agent)}/outbox`); if (r.ok) { const o = await r.json(); entry = (o.outbox || []).find((e) => e.id === row.id) || null; } } catch {} }
+  if (entry) Object.assign(row, { state: entry.state, error: entry.error || null, handedAt: entry.handedAt || null });
+  else if (res) Object.assign(row, { state: "failed", error: j?.error || `HTTP ${res.status}` });
+  else row.state = "uncertain";
+  row.t = Date.now();
+  renderPending();
+}
+async function retry(agent, row) {
+  try {
+    const r = await api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE" });
+    if (r.status === 409) { row.state = "sending"; renderPending(); return; }
+  } catch { toast("Could not reach the server"); return; }
+  row.id = newId(); row.at = new Date().toISOString();
+  post(agent, row);
+}
+function discard(agent, row) {
+  api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE" }).catch(() => {});
+  pending.set(agent, rowsOf(agent).filter((x) => x !== row));
+  renderPending();
+}
+function observed(c, row) {
+  const t0 = Date.parse(row.at) - 5000;
+  for (const it of c.items.values()) {
+    if (it.at && Date.parse(it.at) < t0) continue;
+    if (it.kind === "command" && /^[/!]/.test(row.text)) { const a = row.text.trim().replace(/^\S+\s*/, ""); if ((it.args || "") === a) return true; continue; }
+    if (it.kind !== "user" || typeof it.text !== "string") continue;
+    if (it.text === row.text || (it.truncated && row.text.startsWith(it.text))) return true;
   }
-  if (convSid !== id) {
-    stopChatPoll(panel);
-    panel.innerHTML = "";
-    convSid = id; activeSessionId = id; activeTab = "chat";
-    viewing = null;
+  return false;
+}
+// Follow this device's rows: the sessions list's outbox moves queued → handed,
+// the conversation recording the text removes the row.
+function syncPending() {
+  if (!openId) return;
+  const s = sess(openId), rows = rowsOf(openId), wire = s?.outbox || [];
+  for (const row of [...rows]) {
+    const w = wire.find((e) => e.id === row.id);
+    if (w && row.state !== "sending" && Date.now() - row.t > 1500) { row.state = w.state; row.error = w.error || null; row.handedAt = w.handedAt || row.handedAt; }
+    if (row.state === "handed" || row.state === "queued") {
+      const noConv = !conv || conv.id !== openId || !conv.conversationId || conv.readable === false;
+      if ((conv && conv.id === openId && observed(conv, row)) || (row.state === "handed" && noConv && Date.now() - row.t > 4000)) {
+        if (wire.some((e) => e.id === row.id)) api(`/api/sessions/${enc(openId)}/outbox/${enc(row.id)}`, { method: "DELETE" }).catch(() => {});
+        pending.set(openId, rowsOf(openId).filter((x) => x !== row));
+      }
+    }
   }
-  closeMore();
-  showScreen(true);
-  render();
-  schedulePoll();
-  requestAnimationFrame(() => { if (typeof perfRecord === "function") perfRecord("switch", performance.now() - t0); });
+  renderPending();
+}
+const LABEL = { sending: "Sending…", queued: "Will send after this turn", handed: "Sent", failed: "Not delivered", uncertain: "Not sure this was sent" };
+function renderPending(follow) {
+  const rows = openId ? rowsOf(openId) : [];
+  const units = rows.map((r) => {
+    const slow = r.state === "handed" && Date.now() - r.t > 20000;
+    return { key: r.id, row: r, slow, sig: `${r.id}|${r.state}|${r.error}|${slow}` };
+  });
+  const was = atBottom;
+  const fr = reconcile($("pending"), units, pendNodes, (u) => {
+    const r = u.row, w = el("div", `msg user pend st-${r.state}`);
+    w.appendChild(el("div", "bubble", r.text));
+    const meta = el("div", "pend-meta");
+    meta.appendChild(el("span", "", u.slow ? "Sent · not in the conversation yet" : LABEL[r.state] + (r.error ? ` — ${r.error}` : "")));
+    if (r.state === "failed" || r.state === "uncertain") {
+      const a = el("button", "link", "Retry"); a.type = "button"; a.addEventListener("click", () => retry(openId, r));
+      const d = el("button", "link", "Discard"); d.type = "button"; d.addEventListener("click", () => discard(openId, r));
+      meta.append(a, d);
+    }
+    w.appendChild(meta);
+    return w;
+  });
+  if (follow || (was && fr.changed)) toBottom();
+}
+
+// ── permission card ──
+let answered = null; // { key, at }
+let cardField = null; // { mode: "option"|"amend", n }
+function renderCard() {
+  const card = $("card"), s = sess(openId), d = s && s.state === "blocked" ? s.dialog : null;
+  if (!d || !d.key) { card.hidden = true; card._sig = ""; cardField = null; return; }
+  const busy = !!(answered && answered.key === d.key && Date.now() - answered.at < 10000);
+  const sig = `${d.key}|${busy}|${cardField ? cardField.mode + cardField.n : ""}|${(d.options || []).map((o) => o.selected ? 1 : 0).join("")}`;
+  card.hidden = false;
+  if (card._sig === sig) return;
+  card._sig = sig;
+  card.replaceChildren();
+  const head = el("div", "card-head");
+  head.append(el("span", "badge", { permission: "Permission", plan: "Plan", question: "Question", select: "Choose" }[d.kind] || "Needs input"), el("span", "card-title", d.title || ""));
+  card.appendChild(head);
+  const code = (d.sections || []).filter((x) => x.code === true && x.text).map((x) => x.text).join("\n");
+  if (code) { const ls = code.split("\n"); card.appendChild(el("pre", "card-code", (ls.length > 8 ? ls.slice(0, 8).join("\n") + "\n…" : code).slice(0, 700))); }
+  if (d.question) card.appendChild(el("div", "card-q", d.question));
+  const opts = el("div", "card-opts");
+  for (const o of d.options || []) {
+    const b = el("button", `opt${o.selected ? " sel" : ""}`); b.type = "button";
+    b.appendChild(el("span", "opt-label", o.label));
+    if (o.detail) b.appendChild(el("span", "opt-detail", o.detail));
+    b.disabled = busy || !!o.disabled || (d.numbered && o.n > 9);
+    b.addEventListener("click", () => { if (o.text) { cardField = { mode: "option", n: o.n }; renderCard(); } else answer(d, { action: "option", n: o.n }); });
+    opts.appendChild(b);
+  }
+  card.appendChild(opts);
+  if (cardField) {
+    const f = el("div", "card-field"), inp = el("input"), go = el("button", "go", "Send");
+    inp.placeholder = cardField.mode === "amend" ? "Tell it what to do instead" : "Optional note"; go.type = "button";
+    go.addEventListener("click", () => {
+      const t = inp.value.trim().slice(0, 500);
+      if (cardField.mode === "amend") { if (t) answer(d, { action: "amend", text: t }); }
+      else answer(d, { action: "option", n: cardField.n, ...(t ? { text: t } : {}) });
+    });
+    f.append(inp, go); card.appendChild(f);
+    setTimeout(() => inp.focus(), 0);
+  }
+  const foot = el("div", "card-foot");
+  if (d.amend) { const a = el("button", "link", "Amend…"); a.type = "button"; a.disabled = busy; a.addEventListener("click", () => { cardField = { mode: "amend" }; renderCard(); }); foot.appendChild(a); }
+  if (d.cancel) { const c = el("button", "link", "Cancel"); c.type = "button"; c.disabled = busy; c.addEventListener("click", () => answer(d, { action: "cancel" })); foot.appendChild(c); }
+  if (busy) foot.appendChild(el("span", "card-note", "Answered · waiting…"));
+  if (foot.childNodes.length) card.appendChild(foot);
+}
+async function answer(d, body) {
+  const id = openId;
+  answered = { key: d.key, at: Date.now() }; cardField = null; renderCard();
+  try {
+    const r = await api(`/api/sessions/${enc(id)}/dialog/answer`, { method: "POST", body: { ...body, key: d.key } });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) return;
+    answered = null;
+    const s = sess(id);
+    if (r.status === 409 && s) {
+      if (j.state) s.state = j.state;
+      s.dialog = j.dialog || null;
+      toast(s.state === "blocked" && s.dialog ? "The dialog changed — showing the current one" : "Already answered");
+    } else toast(j.error || `Not answered (HTTP ${r.status})`);
+  } catch { answered = null; toast("Could not reach the server"); }
+  if (openId === id) { renderCard(); renderChrome(); }
+}
+
+// ── attention: an agent read on this screen for a second is acked ──
+const acked = new Map();
+function maybeAck() {
+  const s = sess(openId);
+  if (!s || document.hidden || !needsMe(s) || s.state === "blocked" || Date.now() - openedAt < 1000 || !atBottom) return;
+  if (acked.get(s.id) === s.attentionRev) return;
+  acked.set(s.id, s.attentionRev);
+  api(`/api/sessions/${enc(s.id)}`, { method: "PATCH", body: { ackRev: s.attentionRev } }).then((r) => { if (r.ok) { s.ackRev = s.attentionRev; renderList(); } }).catch(() => acked.delete(s.id));
+}
+
+// ── screens + routing (/m#<agent>; Android back returns to the list) ──
+function openConv(id, push) {
+  if (push) history.pushState({ id }, "", `#${enc(id)}`);
+  if (openId !== id || !conv) {
+    openId = id; conv = freshConv(id); openedAt = Date.now();
+    $("items").replaceChildren(); $("pending").replaceChildren(); pendNodes.clear();
+    atBottom = true; unseen = 0; $("pill").hidden = true; answered = null; cardField = null; $("card")._sig = "";
+    let draft = ""; try { draft = localStorage.getItem(draftKey(id)) || ""; } catch {}
+    input.value = draft; input.dispatchEvent(new Event("input"));
+  }
+  $("list-screen").hidden = true; $("conv-screen").hidden = false;
+  renderChrome(); renderItems(); renderPending(); renderCard();
+  schedule(0);
 }
 function showList() {
-  stopChatPoll(panel);
-  panel.innerHTML = "";
-  convSid = null; activeSessionId = null; activeTab = null; viewing = null;
-  closeMore();
-  $("m-scrim").hidden = true;
-  showScreen(false);
-  listSig = "";
-  renderList();
-  schedulePoll();
+  openId = null; conv = null;
+  $("conv-screen").hidden = true; $("list-screen").hidden = false;
+  renderList(); schedule(0);
 }
-$("m-back").addEventListener("click", () => {
-  if (history.state && history.state.a && history.state.fromList) history.back();
-  else { history.replaceState(null, "", "/m"); showList(); }
-});
-window.addEventListener("popstate", () => {
-  const id = decodeURIComponent(location.hash.slice(1));
-  if (id) openAgent(id, { fromPop: true }); else showList();
-});
-// Every agent opened from the list sits one entry above it, so Android back
-// (and ←) lands on the list; a reload or a shared link to /m#<id> is given
-// the list underneath it the same way.
-const _push = history.pushState.bind(history);
-history.pushState = (st, t, url) => _push({ ...(st || {}), fromList: true }, t, url);
+function route() { const id = decodeURIComponent(location.hash.slice(1)); if (id) openConv(id, false); else showList(); }
+window.addEventListener("popstate", route);
+$("back").addEventListener("click", () => { if (history.state && history.state.id) history.back(); else { history.replaceState(null, "", location.pathname); showList(); } });
 
-// ── ack on dwell: the conversation's latest on screen for a second, page visible ──
-let viewing = null;
-function ackTick() {
-  const s = convSid && sessions.find((x) => x.id === convSid);
-  const looking = !!s && !document.hidden && typeof chatAttentionVisible === "function" && chatAttentionVisible(s.id);
-  if (!looking) { viewing = null; return; }
-  if (!viewing || viewing.id !== s.id) { viewing = { id: s.id, since: Date.now() }; return; }
-  if (Date.now() - viewing.since < ACK_DWELL_MS) return;
-  if (unacked(s)) ack(s, s.attentionRev);
-}
-async function ack(s, rev) {
-  if ((pendingAcks.get(s.id) || 0) >= rev) return;
-  pendingAcks.set(s.id, rev);
-  s.ackRev = Math.max(s.ackRev || 0, rev);
+// ── the one poll loop ──
+let timer = 0, running = false;
+function schedule(ms) { clearTimeout(timer); timer = setTimeout(loop, ms); }
+async function loop() {
+  if (document.hidden || running) return;
+  running = true;
   try {
-    const r = await fetch(`/api/sessions/${encodeURIComponent(s.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ackRev: rev }) });
-    if (!r.ok) pendingAcks.delete(s.id);
-  } catch { pendingAcks.delete(s.id); }
+    if (!openId || Date.now() - sessionsAt >= 3000) await pollSessions();
+    if (openId) await pollConv();
+  } finally { running = false; }
+  if (!document.hidden) schedule(openId ? 1000 : 3000);
 }
-setInterval(ackTick, 250);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { sessionsAt = 0; schedule(0); } });
 
-// ── the keyboard: the page is the visual viewport's height (interactive-widget
-// already resizes the layout viewport on Chrome; this covers browsers that do not) ──
+// The composer stays above the keyboard: the app is as tall as the visual viewport.
 if (window.visualViewport) {
   const vv = window.visualViewport;
-  const fit = () => document.documentElement.style.setProperty("--app-h", `${Math.round(vv.height)}px`);
-  vv.addEventListener("resize", fit, { passive: true });
-  fit();
+  const fit = () => { const follow = atBottom; document.documentElement.style.setProperty("--app-h", `${vv.height}px`); if (follow && openId) requestAnimationFrame(toBottom); };
+  vv.addEventListener("resize", fit); fit();
 }
 
-// ── highlight.js, after first paint (code blocks drawn before it are highlighted then) ──
-function loadHighlighter() {
-  if (typeof hljs !== "undefined") return;
-  const css = document.createElement("link");
-  css.rel = "stylesheet"; css.crossOrigin = "anonymous";
-  css.href = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css";
-  css.integrity = "sha384-wH75j6z1lH97ZOpMOInqhgKzFkAInZPPSPlZpYKYTOqsaizPvhQZmAtLcPKXpLyH";
-  document.head.appendChild(css);
-  const js = document.createElement("script");
-  js.src = "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js";
-  js.integrity = "sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp";
-  js.crossOrigin = "anonymous";
-  js.onload = () => { if (typeof mdHighlight === "function") document.querySelectorAll(".ci-md").forEach((el) => mdHighlight(el)); };
-  document.head.appendChild(js);
-}
-
-// ── boot ──
-(function boot() {
-  const cached = loadListCache();
-  if (cached) { sessions = cached; renderList(); }
-  const id = decodeURIComponent(location.hash.slice(1));
-  if (id) {
-    history.replaceState(null, "", "/m");
-    openAgent(id);
-  } else showList();
-  fetchSessions().then(schedulePoll);
-  pollQuota();
-  setInterval(pollQuota, 60000);
-  fetch("/api/workspace").then((r) => (r.ok ? r.json() : null)).then((w) => { if (w && typeof w.root === "string") wsRoot = w.root; }).catch(() => {});
-  const later = () => setTimeout(loadHighlighter, 300);
-  if (document.readyState === "complete") later(); else window.addEventListener("load", later, { once: true });
-})();
+route();
