@@ -7,16 +7,23 @@
  *   - a tap opens the conversation (/m#<id>); a run of tool calls is ONE row
  *     ("Ran 2 commands, edited 1 file · 1 failed") that expands to one-line rows,
  *     a row tap shows its clipped result; thinking is not drawn
- *   - a new exchange lands at the bottom when following; scrolled up a "↓ N new" pill
+ *   - a new exchange lands at the bottom when following; scrolled up a "↓ New" pill
  *   - send → a pending bubble → recorded by the fixture claude (claude-m33.sh), once
- *   - a send whose POST is lost → "Not sure this was sent" → Retry delivers exactly once
- *   - a permission card (claude-m34.sh) answered by a tap; a stale card's 409 repaints
+ *   - a send whose POST is lost → "Not sure this was sent", kept across a reload, never resent;
+ *     Retry replays the same requestId and delivers exactly once (also when only the RESPONSE
+ *     was lost); a refused send whose DELETE 409s never sticks on "Sending…"
+ *   - a queued message whose text was already in the conversation is not taken as delivered
+ *   - a permission card (claude-m34.sh) answered by a tap; a stale card's 409 repaints;
+ *     the folder-trust card shows the folder and both choices
+ *   - a new generation repaints; "no transcript yet" says so; a conversation that fails to
+ *     load is not acked; a hung request does not stop the polling; Back frees the DOM
  *   - ■ stop while working → POST /interrupt → one Escape
  *   - the offline banner while /api fails, gone once it answers
  *   - a codex conversation (m38's rollout) paints
  *   - a hostile reply (<img onerror>, <script>, [x](javascript:)) renders inert
  *   - the page requests none of the desktop client's files
- * Screenshots: m46-list, m46-conversation, m46-permission, m46-composer.
+ * marked is served from /m (no outside request is made). Screenshots: m46-list,
+ * m46-conversation, m46-permission, m46-composer, m46-360 (360×780).
  *
  * Run: node test/e2e/m46-mobile.js
  */
@@ -41,7 +48,7 @@ const user = (text) => rec({ type: "user", message: { role: "user", content: tex
 const asst = (id, content) => rec({ type: "assistant", message: { id, role: "assistant", content: typeof content === "string" ? [{ type: "text", text: content }] : content, model: "claude-opus-5-5", usage: { input_tokens: 64000, output_tokens: 5 }, stop_reason: "end_turn" } });
 const result = (id, content, isError) => rec({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, ...(isError ? { is_error: true } : {}) }] } });
 const runtime = (sid) => ({ desiredRuntime: "claude", observedRuntime: "shell", cleanExitAt: now(), sessionId: sid, confidence: "manual", lastObservedAt: now(), lastPersistedAt: now() });
-let ws, transcript;
+let ws, transcript, carlTranscript;
 const FIXDIR = mkdtempSync(join(tmpdir(), "hadron-m46-fix-"));
 const FIX33 = join(FIXDIR, "m33", "claude"), FIX34 = join(FIXDIR, "m34", "claude");
 mkdirSync(join(FIXDIR, "m33")); mkdirSync(join(FIXDIR, "m34"));
@@ -81,7 +88,8 @@ const env = await bootWorkspace({
     transcript = join(dir, `${SID.alpha}.jsonl`);
     writeFileSync(transcript, t + user("最后一问") + asst("alast", "最后的回答。"));
     writeFileSync(join(dir, `${SID.beta}.jsonl`), user("beta 做完了吗") + asst("b1", "做完了，测试都过了。"));
-    writeFileSync(join(dir, `${SID.carl}.jsonl`), user("删掉 zz.txt") + asst("c1", "好的，我来删。"));
+    carlTranscript = join(dir, `${SID.carl}.jsonl`);
+    writeFileSync(carlTranscript, user("删掉 zz.txt") + asst("c1", "好的，我来删。"));
     writeFileSync(join(dir, `${SID.evil}.jsonl`), user("show me") + asst("e1", `HOSTILE <img src=x onerror="window.__pwn=1"> <script>window.__pwn=2</script> [click](javascript:window.__pwn=3) <iframe src="https://example.com"></iframe> <a href="data:text/html,x" onclick="window.__pwn=4">d</a> \`ok\``));
     const day = join(CODEX, "sessions", "2026", "12", "06");
     mkdirSync(day, { recursive: true });
@@ -126,6 +134,8 @@ try {
 
   // ── the phone ──
   const phone = await browser.newContext({ viewport: { width: 412, height: 915 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
+  const outside = [];
+  await phone.route((u) => !u.href.startsWith(env.baseUrl), (route) => { outside.push(route.request().url()); return route.abort(); });
   const page = await phone.newPage();
   const pageErrors = [], requests = [];
   page.on("pageerror", (e) => pageErrors.push(e.message));
@@ -134,8 +144,7 @@ try {
   await page.goto(`${env.baseUrl}/m`, { waitUntil: "domcontentloaded" });
   const rows = page.locator("#rows");
   r.ok(await until(async () => (await rows.locator(".row").count()) >= 6), "the list paints every agent");
-  const hasMarked = await page.evaluate(() => typeof marked !== "undefined");
-  r.ok(true, `marked from the CDN ${hasMarked ? "loaded" : "NOT loaded (markdown falls back to plain text)"}`);
+  r.ok(await page.evaluate(() => typeof marked !== "undefined") && paths().includes("/m/marked.min.js") && outside.length === 0, `marked is served by Hadron, no outside request (${outside.join(" ")})`);
   const order = await rows.locator(".row").evaluateAll((els) => els.map((e) => e.dataset.id));
   r.ok(order[0] === "carl" && order[1] === "beta", `blocked, then done-unread first (${order.join(" ")})`);
   const rowText = async (id, sel) => (await rows.locator(`.row[data-id="${id}"] ${sel}`).textContent()).trim();
@@ -152,6 +161,9 @@ try {
   const items = page.locator("#items");
   r.ok(await until(async () => (await items.locator(".msg.user").count()) === 7), "a tap opens the seeded conversation (7 prompts)");
   r.ok(new URL(page.url()).hash === "#alpha" && (await page.locator("#title").textContent()) === "Alpha", "URL /m#alpha, title Alpha");
+  r.ok(await page.locator("#sub").isHidden(), "an idle agent has no second header line");
+  const h = await page.evaluate(() => { document.documentElement.style.setProperty("--app-h", "500px"); const v = document.getElementById("conv-screen").getBoundingClientRect().height; document.documentElement.style.setProperty("--app-h", `${innerHeight}px`); return v; });
+  r.ok(h === 500, `the screen follows --app-h (the visual viewport's height): ${h}`);
   r.ok(!(await items.textContent()).includes("SECRET-THOUGHT"), "thinking is not drawn");
   const heads = items.locator(".tools-head");
   r.ok((await heads.count()) === 6, `each run of tool calls is one row (${await heads.count()})`);
@@ -177,7 +189,7 @@ try {
   await sleep(300);
   appendFileSync(transcript, user("新的问题 B") + asst("anew2", "新的回答 B。"));
   const pill = page.locator("#pill");
-  r.ok(await until(async () => (await pill.isVisible()) && /↓ \d+ new/.test(await pill.textContent())), "scrolled up: a \"↓ N new\" pill");
+  r.ok(await until(async () => (await pill.isVisible()) && (await pill.textContent()) === "↓ New" && (await pill.boundingBox()).height >= 44), "scrolled up: a 44-px \"↓ New\" pill");
   r.ok(await page.locator("#scroll").evaluate((s) => s.scrollTop < 50), "…and the reader stays where they were");
   await pill.tap();
   r.ok(await until(async () => (await pill.isHidden()) && await page.locator("#scroll").evaluate((s) => s.scrollHeight - s.scrollTop - s.clientHeight < 48)), "the pill jumps to the bottom");
@@ -211,12 +223,55 @@ try {
   r.ok(await until(async () => (await pend.count()) === 1 && /Not sure this was sent/.test(await pend.textContent())), "a lost POST → \"Not sure this was sent\" with Retry");
   await sleep(1500);
   r.ok(count("丢失的消息") === 0, "…never resent on its own");
+  await page.reload({ waitUntil: "domcontentloaded" });
+  r.ok(await until(async () => (await pend.count()) === 1 && /Not sure this was sent/.test(await pend.textContent())), "a reload restores the row as \"Not sure this was sent\"");
+  await sleep(1500);
+  r.ok(count("丢失的消息") === 0, "…still not resent on its own");
   await pend.locator("button", { hasText: "Retry" }).tap();
   r.ok(await until(() => count("丢失的消息") === 1, 15000), "Retry delivers it");
   r.ok(await until(async () => (await pend.count()) === 0), "…and the row goes once recorded");
   await sleep(1500);
   r.ok(count("丢失的消息") === 1, "…exactly once");
   await page.unroute("**/api/sessions/alpha/message");
+
+  // ── a lost RESPONSE (delivered, the reply never arrives): Retry replays the same id, nothing typed twice ──
+  let lostResp = 0, lostLookup = 0;
+  await page.route("**/api/sessions/alpha/message", async (route) => { if (lostResp++) return route.continue(); await route.fetch(); return route.abort(); });
+  await page.route("**/api/sessions/alpha/outbox", (route) => (route.request().method() === "GET" && !lostLookup++ ? route.abort() : route.continue()));
+  await page.route("**/api/sessions", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const res = await route.fetch(), j = await res.json();
+    for (const s of j) if (s.id === "alpha") delete s.outbox;
+    return route.fulfill({ response: res, json: j });
+  });
+  await ta.type("回复丢失", { delay: 15 });
+  await page.locator("#send").tap();
+  r.ok(await until(() => count("回复丢失") === 1, 15000), "the message reaches claude, its response is lost");
+  r.ok(await until(async () => (await pend.count()) === 1 && /Not sure this was sent/.test(await pend.textContent())), "…the row says \"Not sure this was sent\"");
+  await pend.locator("button", { hasText: "Retry" }).tap();
+  await pend.locator("button", { hasText: "Retry" }).tap().catch(() => {});
+  r.ok(await until(async () => (await pend.count()) === 0, 10000), "Retry: the server replays the same request id, the row goes");
+  await sleep(2000);
+  r.ok(count("回复丢失") === 1, `…typed exactly once (${count("回复丢失")})`);
+  await page.unroute("**/api/sessions/alpha/message"); await page.unroute("**/api/sessions/alpha/outbox"); await page.unroute("**/api/sessions");
+
+  // ── a refused send whose removal is refused (409): the row never sticks on Sending ──
+  let refused = 0, delRefused = 0;
+  await page.route("**/api/sessions/alpha/message", (route) => {
+    if (refused++) return route.continue();
+    const id = route.request().postDataJSON().requestId;
+    return route.fulfill({ status: 409, json: { error: "pane gone (test)", entry: { id, text: "x", at: now(), state: "failed", error: "pane gone (test)" } } });
+  });
+  await page.route("**/api/sessions/alpha/outbox/*", (route) => (route.request().method() === "DELETE" && !delRefused++ ? route.fulfill({ status: 409, json: { error: "this message is being delivered right now" } }) : route.continue()));
+  await ta.type("失败的消息", { delay: 15 });
+  await page.locator("#send").tap();
+  r.ok(await until(async () => /Not delivered — pane gone/.test(await pend.textContent().catch(() => ""))), "a refused send → \"Not delivered — <error>\"");
+  await pend.locator("button", { hasText: "Retry" }).tap();
+  await sleep(2500);
+  r.ok(!/Sending/.test(await pend.textContent().catch(() => "")) && await pend.locator("button", { hasText: "Retry" }).count() === 1, `a removal refused with 409 leaves the row answerable (${(await pend.textContent().catch(() => "")).trim()})`);
+  await pend.locator("button", { hasText: "Retry" }).tap();
+  r.ok(await until(() => count("失败的消息") === 1, 15000) && await until(async () => (await pend.count()) === 0), "Retry again: removed, sent under a fresh id, recorded");
+  await page.unroute("**/api/sessions/alpha/message"); await page.unroute("**/api/sessions/alpha/outbox/*");
 
   // ── ■ stop ──
   tmux(["send-keys", "-t", tmuxOf("alpha"), "M33WORK", "Enter"]);
@@ -249,6 +304,16 @@ try {
   r.ok(await until(() => card.isVisible()) && (await card.locator(".opt").count()) === 4, "carl's conversation shows the permission card with four options");
   r.ok(/rm -f zz\.txt/.test(await card.locator(".card-code").textContent()) && (await card.locator(".opt").first().boundingBox()).height >= 44, "…with the command and ≥ 44 px options");
   await shot(page, "permission");
+  appendFileSync(carlTranscript, user("重复的话"));
+  r.ok(await until(async () => (await items.locator(".msg.user .bubble", { hasText: "重复的话" }).count()) === 1), "carl's conversation records \"重复的话\"");
+  await ta.type("重复的话", { delay: 15 });
+  await page.locator("#send").tap();
+  r.ok(await until(async () => /Will send after this turn/.test(await pend.textContent().catch(() => ""))), "the same text sent while carl is blocked is queued");
+  await sleep(4000);
+  const carlBox = (await agentRec("carl")).outbox || [];
+  r.ok(carlBox.length === 1 && carlBox[0].state === "queued" && /Will send after this turn/.test(await pend.textContent().catch(() => "")), `…an earlier identical prompt never counts as its delivery (${carlBox.map((e) => e.state).join(",")})`);
+  for (const e of carlBox) await api("DELETE", `/api/sessions/carl/outbox/${e.id}`);
+  r.ok(await until(async () => (await pend.count()) === 0, 8000), "…cancelled elsewhere: the row goes");
   await card.locator(".opt").first().tap();
   r.ok(await until(() => keys().join(",") === "1", 5000), `a tap on Yes → claude got "1" (${keys().join(",")})`);
   r.ok(await until(() => card.isHidden(), 10000), "…the card goes once the pane is idle");
@@ -270,6 +335,13 @@ try {
   r.ok(keys().length === before, "…nothing typed into the pane");
   await page.unroute("**/api/sessions");
 
+  // the folder-trust list: the card shows the folder being trusted
+  tmux(["send-keys", "-t", tmuxOf("carl"), "T"]);
+  r.ok(await until(async () => card.isVisible() && /Choose/.test(await card.textContent())), "the folder-trust card is up");
+  r.ok(/\/home\/user\/proj/.test(await card.textContent()), "…it shows the folder path");
+  r.ok(/Quick safety check/.test(await card.textContent()) && (await card.locator(".opt").count()) === 2, `…its text and its two choices (${(await card.textContent()).slice(0, 300)} / ${await card.locator(".opt").count()})`);
+  tmux(["send-keys", "-t", tmuxOf("carl"), "Escape"]);
+
   // ── a hostile reply ──
   await page.locator("#back").tap();
   await rows.locator('.row[data-id="evil"]').tap();
@@ -281,17 +353,57 @@ try {
     pwn: window.__pwn,
   }));
   r.ok(inert.bad === 0 && inert.pwn === undefined && inert.hrefs.every((h) => h === null), `hostile markup is inert (${JSON.stringify(inert)})`);
+  r.ok(await items.locator(".msg.md code", { hasText: "ok" }).count() === 1, "…and the markdown around it was parsed (`ok` is a code span)");
 
   // ── codex ──
   await page.locator("#back").tap();
   await rows.locator('.row[data-id="cx"]').tap();
   r.ok(await until(async () => (await items.locator(".msg.user").count()) >= 1 && (await items.locator(".msg.md").count()) >= 1), `a codex conversation paints (${await items.locator(".msg.user").count()} prompts)`);
-  r.ok(/[\u4e00-\u9fff]/.test(await items.locator(".msg.user").first().textContent()) && /^codex/.test(await page.locator("#sub").textContent()), "…its Chinese prompt, the header says codex");
+  r.ok(/[\u4e00-\u9fff]/.test(await items.locator(".msg.user").first().textContent()), "…its Chinese prompt");
 
-  // ── ack on dwell ──
   await page.locator("#back").tap();
+  r.ok(await until(async () => (await page.locator("#items").evaluate((e) => e.childElementCount)) === 0, 3000), "back on the list the conversation's DOM is freed");
+
+  // ── a conversation replaced under the same ids, and one with no transcript yet ──
+  let phase = 0;
+  const page_ = (gen, text) => ({ conversationId: "conv-a", generation: gen, rev: 5, more: false, earlier: false, readable: true, items: [{ id: "x1", kind: "assistant", ord: 1, rev: 5, blocks: [{ type: "text", text }] }] });
+  await page.route("**/api/sessions/dave/conversation*", (route) => route.fulfill({ json: phase === 0 ? { conversationId: null, reason: "no transcript yet", items: [] } : page_(phase, phase === 1 ? "旧的文本 OLD" : "新的文本 NEW") }));
+  await rows.locator('.row[data-id="dave"]').tap();
+  r.ok(await until(async () => /first turn/.test(await page.locator("#empty").textContent()), 5000), `"no transcript yet" replaces Loading (${await page.locator("#empty").textContent()})`);
+  phase = 1;
+  r.ok(await until(async () => /OLD/.test(await items.textContent()), 5000), "the conversation paints");
+  phase = 2;
+  r.ok(await until(async () => /NEW/.test(await items.textContent()) && !/OLD/.test(await items.textContent()), 5000), `a new generation with the same item ids repaints (${await items.textContent()})`);
+  await page.unroute("**/api/sessions/dave/conversation*");
+  await page.locator("#back").tap();
+
+  // ── ack only once the conversation was read ──
+  await page.route("**/api/sessions/beta/conversation*", (route) => route.fulfill({ status: 500, json: { error: "test" } }));
   await rows.locator('.row[data-id="beta"]').tap();
-  r.ok(await until(async () => (await agentRec("beta")).ackRev === 2, 8000), "a second on beta's conversation acks it");
+  await sleep(3500);
+  r.ok((await agentRec("beta")).ackRev === 0, "a conversation that does not load is not acked");
+  await page.unroute("**/api/sessions/beta/conversation*");
+  r.ok(await until(async () => (await agentRec("beta")).ackRev === 2, 8000), "…once it shows, a second on it acks it");
+
+  // ── a request that never answers does not stop the polling ──
+  const held = []; let seen = 0;
+  await page.route("**/api/sessions", (route) => { seen++; held.push(route); });
+  await page.locator("#back").tap();
+  await sleep(13000);
+  r.ok(seen >= 2, `a hung GET /api/sessions times out and polling goes on (${seen} requests in 13 s)`);
+  await page.unroute("**/api/sessions");
+  for (const x of held) await x.abort().catch(() => {});
+  r.ok(await until(() => page.locator("#offline").isHidden(), 10000), "…and recovers once the server answers");
+
+  // ── 360 × 780 ──
+  await page.setViewportSize({ width: 360, height: 780 });
+  await rows.locator('.row[data-id="alpha"]').tap();
+  r.ok(await until(async () => (await items.locator(".tools-head").count()) >= 6), "alpha at 360 px");
+  await page.locator("#scroll").evaluate((s) => { s.scrollTop = s.scrollHeight; });
+  await sleep(400);
+  const hb = await items.locator(".tools-head").first().boundingBox();
+  r.ok(await overflow(page) && hb.height <= 48, `360 px: no horizontal overflow, the tool summary stays one row (${hb.height}px)`);
+  await shot(page, "360");
 
   // ── what the page loads ──
   const desktop = ["/chat.js", "/markdown.js", "/tool-lines.js", "/chat.css", "/app.js", "/style.css"];

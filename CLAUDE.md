@@ -2075,17 +2075,28 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            config that does not parse (GET /api/workspace `configProblem`) the page makes no automatic group
 #                            save and raises no dialog on load, shows one "config.json does not parse" banner (#config-problem,
 #                            gone once the file parses), and a group the user creates is refused with one alert naming the file)
-#   + test/e2e/m46-mobile.js (phone client /m — client/m/{index.html,m.js,m.css}, standalone: loads only its own files + marked
-#                            from the CDN, its own sanitizer (no script/iframe/style/form, no on*, no javascript:/data: URLs),
-#                            no desktop JS/CSS. 412×915 dpr 3 touch: the list (backend mark C/X/R/π/$, state, last reply,
-#                            blocked → done-unread → working → idle, polled every 3 s); a tap opens /m#<id>: user bubbles,
-#                            assistant markdown, thinking hidden, a run of tool calls ONE row "Ran 2 commands, edited 1 file ·
-#                            1 failed" → one-line rows → a row's clipped result; follows the tail, "↓ N new" pill when scrolled
-#                            up, Load earlier; composer (Enter = newline, only ↑ sends, IME-safe, local draft) → pending bubble
-#                            until recorded, a lost POST "Not sure this was sent" + Retry delivers once (requestId); the
-#                            permission card (claude-m34.sh) answered by a tap, a stale card's 409 repaints; ■ → /interrupt →
-#                            one Escape; offline banner; codex rollout paints (m38's); a hostile reply renders inert; none of
-#                            chat.js/markdown.js/tool-lines.js/chat.css/app.js/style.css/xterm requested; m46-*.png)
+#   + test/e2e/m46-mobile.js (phone client /m — client/m/{index.html,m.js,m.css,marked.min.js}, standalone: marked served from /m
+#                            (every outside request is aborted in the test and must not happen; markdown must really parse), its own
+#                            sanitizer over an inert <template> (no script/iframe/style/form, no on*, no javascript:/data: URLs; past
+#                            a node/depth budget plain text), no desktop JS/CSS. 412×915 dpr 3 touch: the list (backend mark
+#                            C/X/R/π/$, state, last reply, blocked → done-unread → working → idle, polled every 3 s); a tap opens
+#                            /m#<id>: user bubbles, assistant markdown, thinking hidden, a run of tool calls ONE row "Ran 2 commands,
+#                            edited 1 file · 1 failed" → rows with the whole argument → a row's full result (scrolls; server-cut
+#                            flagged); the header's sub line only for Working / Needs input / Done; the app height follows
+#                            --app-h (visualViewport); follows the tail, "↓ New" pill (44 px) when scrolled up, Load earlier
+#                            anchored on the first visible message; composer (only ↑ sends, a Send during IME composition waits for
+#                            compositionend, local draft) → pending bubble kept in localStorage until recorded: a lost POST "Not sure
+#                            this was sent", still there after a reload and never resent, Retry replays the SAME requestId → typed
+#                            once; a lost RESPONSE likewise once (double-tapped Retry included); a refused send whose DELETE 409s
+#                            never sticks on "Sending…"; a queued message whose text is already in the conversation is not taken as
+#                            delivered (only handed rows, each recorded item claimed once); the permission card (claude-m34.sh)
+#                            answered by a tap, a stale card's 409 repaints, the folder-trust card shows the folder, its text and
+#                            both choices; ■ → /interrupt → one Escape; offline banner; codex rollout paints (m38's); a hostile reply
+#                            renders inert; Back frees the conversation DOM; "no transcript yet" → "Waiting for …'s first turn"; a
+#                            new generation with the same item ids repaints; a conversation answering 500 is never acked, once it
+#                            shows a 1-s dwell acks it; a hung GET /api/sessions times out (8 s) and polling goes on; 360×780 has
+#                            no horizontal overflow; none of chat.js/markdown.js/tool-lines.js/chat.css/app.js/style.css/xterm
+#                            requested; m46-{list,conversation,permission,composer,360}.png)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`
