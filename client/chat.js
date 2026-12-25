@@ -79,6 +79,9 @@ const CHAT_CLAMP_MIN_CHARS = 200;    // shorter than this (and few lines) is nev
 const CHAT_OUTPUT_TAIL = 3;          // collapsed command output shows its last lines
 const CHAT_AGENT_MSG_SHORT = 3;      // an agent message this short is drawn whole
 const CHAT_INLINE_OUTPUT = { lines: 2, chars: 300 }; // command output this small is one inline line
+// The phone page (client/m/m.js) sets this: Enter inserts a newline and only the
+// send button sends — a soft keyboard's Enter is the line key. The desktop keeps false.
+let chatEnterNewline = false;
 let chatDensity = "standard";
 function chatRule(kind) { return CHAT_RULES[kind][chatDensity]; }
 // Open state of one collapsible: a hand choice wins, else the rule.
@@ -2809,7 +2812,7 @@ function chatComposer(el, m, sessionId, { list }) {
     }
     if (e.key !== "Enter") return;
     if (e.isComposing || e.keyCode === 229) return; // the IME is composing: Enter commits the candidate, never sends
-    if (e.shiftKey) return; // newline
+    if (e.shiftKey || chatEnterNewline) return; // newline (the phone page: only the send button sends)
     e.preventDefault();
     send();
   });
@@ -2959,7 +2962,7 @@ function chatComposer(el, m, sessionId, { list }) {
   const drawBar = () => {
     if (!el.isConnected) return;
     const s = sess(), why = barBlock();
-    const ph = `Message ${{ pi: "Pi", codex: "codex", cursor: "cursor-agent" }[s?.backend] || "claude"} — ↵ to send, ⇧↵ for a new line`;
+    const ph = `Message ${{ pi: "Pi", codex: "codex", cursor: "cursor-agent" }[s?.backend] || "claude"}${chatEnterNewline ? "" : " — ↵ to send, ⇧↵ for a new line"}`;
     if (ta.placeholder !== ph) ta.placeholder = ph;
     const pc = piCtl();
     if (pc) {
