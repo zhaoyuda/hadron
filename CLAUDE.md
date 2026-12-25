@@ -952,7 +952,9 @@ npm test
 #                            409 with nothing typed while a dialog is up (claudeDialogHold = detectState's "Needs input"
 #                            verdict OR the parse guard: parseDialog anywhere on the pane, the box's enclosed draft included,
 #                            standing down only when claude's composer is drawn below the parsed block, or — between paste
-#                            and Enter — when the composer's ❯ row shows the text just pasted; so it never holds less than
+#                            and Enter — when the box holds exactly the text just pasted, every row of it from the ❯ row to
+#                            the closing rule, spacing aside (a paste "1" over a box that also holds a selection's other
+#                            options and its hint row is held); so it never holds less than
 #                            a5d73e2's bare parseDialog check, a quoted menu that check held included; an API-error block is
 #                            no dialog), force included (force = paste into a bare
 #                            shell, never answer a dialog), `hadron message` exits 1, the same message goes once the dialog
@@ -962,7 +964,10 @@ npm test
 #                            or two rows under it when the row between is the short rest of that rule wrapped —, its
 #                            two-space continuation rows (a frame whose top rule closes a box of its own ❯ row is what that
 #                            box opened — a picker between rules under "❯ /model" — and the box above is the composer), the closing rule, footer rows to the last drawn row with no dialog
-#                            hint — "shift+tab to cycle" is none, nor is a footer task row "◯ … investigate ctrl+g"; liveDialog
+#                            hint — "shift+tab to cycle" is none, nor is a footer task row "◯ … investigate ctrl+g" — and no
+#                            row claude never draws there (an editor's chrome: nano's "^G Help" / "M-U" key rows, vi's "~",
+#                            "-- INSERT --", '"file" 2L, 40B'; a row naming the prompt-editor file; a "●" / "⎿" transcript
+#                            row): a rule pair over such rows is text in an editor's buffer, no composer; liveDialog
 #                            = detectState's card when it reads "Needs input", else null, the dialog key hashed over the
 #                            unclipped rows both ways): claudeDialogHold,
 #                            detectState's selection / "Needs input" steps (rows inside the box only — a picker under
@@ -974,8 +979,12 @@ npm test
 #                            position — an option row; a continuation row = indented text in an unbroken run right under
 #                            its option, never a rule or a ❯ row; a hint row the parser read, or 2-4 adjacent plain rows whose
 #                            joined text is a hint row ("Esc to" / "cancel", "Tab to" / "amend") right under the options;
-#                            "Esc to cancel" wrapped is still the phrase for step 4; a dialog's own flags (cancel, amend, a
-#                            text option) read its wrapped rows too); one quoted above a
+#                            "Esc to cancel" wrapped is still the phrase for step 4; a dialog's own flags read its wrapped
+#                            rows too — the text-field flag and the "(esc)" cancel come from the option's label: its row plus
+#                            the continuation rows that are the label wrapped (the row above reached the dialog's width, read
+#                            off its rules), in a question (☐ title or ↑/↓ hint) never the description rows under an option
+#                            ("Type something to see suggestions" under option 1 is no text field), in any other dialog every
+#                            continuation row); one quoted above a
 #                            running tool is no verdict and no card (the parse guard holds it), a rule between them too: a "● Tool(" call or "⎿" row under the rule is
 #                            transcript; a list or a dialog phrase above the turn's spinner row is never the question; with
 #                            no composer, a ❯ row findBox finds unframed is an old prompt and a spinner or running-tool row
@@ -1005,8 +1014,16 @@ npm test
 #                            above a drawn empty box — idle, no hold; property: every blocked-dialog fixture × as captured /
 #                            60 / 50 / 40 / 30 columns × plain / long labels × bare / under an exchange × each parsed hint row
 #                            split at every word boundary (1020 screens) holds claudeDialogHold and reads "Needs input" with
-#                            liveDialog's card; reverse: no idle-* fixture is held or carded; a numbered draft in the box is
-#                            held unless it is the text just pasted); the annotation review
+#                            liveDialog's card, holds before the Enter of a paste "1" / "2" / "y" / "Yes" (4080 reads), and
+#                            gives every option the text flag the fixture has as captured; reverse: no idle-* fixture is held
+#                            or carded, nor one with a draft in its box read with that draft as the paste; a numbered draft in
+#                            the box (as drawn, wrapped at 30 / 20) is held unless the paste is its whole text — a paste of
+#                            part of it is held; third review: a selection framed by two rules over a mode line is held before
+#                            the paste and before the Enter of "1" / "2" / "y" / "Yes", nano's buffer holding a selection and a
+#                            ❯ box between rules over its key rows has no composer and reads blocked "Needs input", a question
+#                            whose option 1 description says "Type something…" flags only option 3 — each as given and at 40 /
+#                            30 columns, bare and under an exchange; an empty box over claude's mode line / statusline /
+#                            "? for shortcuts" is a composer, not held); the annotation review
 #                            trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a turn on
 #                            screen (dispatchError, nothing typed) and reads the screen again 250 ms after typing, before
 #                            its Enter (a dialog up by then → dispatchError, no Enter), a retry types it once; /interrupt

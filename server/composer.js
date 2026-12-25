@@ -2,7 +2,9 @@
 // with a rule row right above it (or two rows up, the row between the short
 // rest of that rule wrapped), the box's continuation rows
 // (indented two spaces, or blank) under it, a rule row closing the box, and the
-// footer rows below that rule down to the last drawn row. claude draws the box
+// footer rows below that rule down to the last drawn row — claude's own rows
+// (mode line, statusline, task rows), never an editor's chrome, a row naming
+// its prompt-editor file or a transcript row. claude draws the box
 // only while no dialog is up — a dialog replaces it — so with the box on
 // screen, nothing inside it (the draft the operator typed, a message Hadron
 // just pasted) or in its footer (the permission-mode line says "shift+tab")
@@ -24,6 +26,14 @@ const DIALOG_HINT_RE = new RegExp(`${DIALOG_HINT_SRC}|to navigate`);
 // too: a task named "investigate ctrl+g" is no hint.
 const TASK_ROW_RE = /^\s{0,4}(?:❯\s{1,3})?◯\s+\S/;
 const dialogHint = (l) => !HUD_RE.test(l) && !TASK_ROW_RE.test(l) && DIALOG_HINT_RE.test(l);
+// Rows claude never draws under its box: an editor's chrome (nano's key rows
+// "^G Help  ^O Write Out" / "M-U Undo", vi's "~" filler, "-- INSERT --", its
+// '"file" 3L, 40B' message), any row naming claude's prompt-editor file (an
+// editor's title or mode line), and transcript rows (a tool call, its ⎿
+// result). One of them under a rule means the "box" above is text in
+// something else — an editor's buffer — and no composer is drawn.
+const FOREIGN_FOOTER_RE = /^(?:\^.|M-.) \S|^~$|^-- [A-Z ]+ --|^".*" \d+L, \d+B|claude-prompt-[a-f0-9-]+\.md|^[●⏺]\s|^⎿\s/;
+const foreignFooter = (l) => FOREIGN_FOOTER_RE.test((l || "").trim());
 const PROMPT_RE = /^❯(?: |\u00a0|$)/;
 const FOOTER_MAX = 14;   // footer rows under the box's bottom rule
 const BOX_MAX = 60;      // rows inside the box (a long draft)
@@ -38,7 +48,7 @@ export function findComposer(lines) {
   while (end > 0 && !(lines[end - 1] || "").trim()) end--;
   for (let b = end - 1; b >= Math.max(1, end - 1 - FOOTER_MAX); b--) {
     if (!isRule(lines[b])) continue;
-    if (lines.slice(b + 1, end).some((l) => dialogHint(l))) return null;
+    if (lines.slice(b + 1, end).some((l) => dialogHint(l) || foreignFooter(l))) return null;
     for (let p = b - 1; p >= Math.max(0, b - BOX_MAX); p--) {
       const l = lines[p] || "";
       if (PROMPT_RE.test(l)) {

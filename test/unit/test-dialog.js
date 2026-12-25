@@ -300,9 +300,10 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
   // has no card. The keystroke gate (claudeDialogHold) holds on that verdict OR
   // on the parse guard — parseDialog anywhere on the pane, the box's enclosed
   // draft included, standing down only when claude's composer is drawn below
-  // the parsed block, or (before Enter) when the composer's ❯ row shows the
-  // text just pasted. So the gate is never weaker than a5d73e2's parseDialog
-  // check, and a quoted menu production already held stays held.
+  // the parsed block — at the pane's bottom, only claude's own rows under it —
+  // or (before Enter) when the box holds exactly the text just pasted. So the
+  // gate is never weaker than a5d73e2's parseDialog check, and a quoted menu
+  // production already held stays held.
   const R = "─".repeat(40);
   const PAD = ["❯ earlier prompt", "", "● Earlier reply.", ""];
   const agree = (L) => {
@@ -393,7 +394,8 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
     return out;
   };
   const dialogFixtures = readdirSync(FIXDIR).filter((f) => /^blocked-dialog-.*\.txt$/.test(f)).map((f) => f.slice(0, -4)).sort();
-  const misses = [], cardMisses = [];
+  const misses = [], cardMisses = [], pasteMisses = [], flagMisses = [];
+  const capturedFlags = Object.fromEntries(dialogFixtures.map((n) => [n, JSON.stringify(parseDialog(fixture(n))?.options.map((o) => !!o.text) ?? null)]));
   let combos = 0;
   for (const name of dialogFixtures) for (const W of [0, 60, 50, 40, 30]) for (const long of [false, true]) for (const pad of [false, true]) {
     hintSplits(fixture(name)).forEach((H, k) => {
@@ -401,12 +403,17 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
       const tag = `${name} ${W ? `@${W}` : "as captured"}${long ? " long" : ""}${pad ? " under an exchange" : ""}${k ? ` hint split ${k}` : ""}`;
       combos++;
       if (claudeDialogHold(L) !== "Needs input") misses.push(tag);
+      for (const pasted of ["1", "2", "y", "Yes"]) if (claudeDialogHold(L, { pasted }) !== "Needs input") pasteMisses.push(`${tag} pasted "${pasted}"`);
+      const flags = JSON.stringify(parseDialog(L)?.options.map((o) => !!o.text) ?? null);
+      if (flags !== capturedFlags[name]) flagMisses.push(`${tag} ${flags}`);
       const s = detectState(L), d = liveDialog(L);
       if (!(s.state === "blocked" && s.dialog && d && d.key === s.dialog.key)) cardMisses.push(tag);
     });
   }
   ok(dialogFixtures.length >= 9 && combos >= 1000 && misses.length === 0, `property: claudeDialogHold holds every blocked-dialog fixture (${dialogFixtures.length}) × widths × long labels × under an exchange × hint split (${combos} screens)${misses.length ? ` — ${misses.length} misses: ${misses.slice(0, 12).join("; ")}` : ""}`);
   ok(cardMisses.length === 0, `…and the verdict is "Needs input" with the card liveDialog returns on every one${cardMisses.length ? ` — ${cardMisses.length} misses: ${cardMisses.slice(0, 12).join("; ")}` : ""}`);
+  ok(pasteMisses.length === 0, `…and holds every one read before the Enter of a paste "1" / "2" / "y" / "Yes" (${combos * 4} reads)${pasteMisses.length ? ` — ${pasteMisses.length} misses: ${pasteMisses.slice(0, 12).join("; ")}` : ""}`);
+  ok(flagMisses.length === 0, `…and every option's text flag equals the fixture's as captured on every one${flagMisses.length ? ` — ${flagMisses.length} misses: ${flagMisses.slice(0, 12).join("; ")}` : ""}`);
   const idleFixtures = readdirSync(FIXDIR).filter((f) => /^idle-.*\.txt$/.test(f)).map((f) => f.slice(0, -4)).sort();
   const idleHeld = idleFixtures.filter((n) => claudeDialogHold(fixture(n)) !== null || liveDialog(fixture(n)) !== null);
   ok(idleFixtures.length >= 20 && idleHeld.length === 0, `reverse: no idle fixture (${idleFixtures.length}) is held or carded${idleHeld.length ? ` — held: ${idleHeld.join(", ")}` : ""}`);
@@ -416,6 +423,49 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
   ok(claudeDialogHold(draftBox) === "Needs input", "a numbered draft in the box, read with no pasted text: held (the parse guard)");
   ok(claudeDialogHold(draftBox, { pasted: "1. fix the parser\n2. add tests" }) === null, "…read before Enter with that text as the paste: not held");
   ok(claudeDialogHold(draftBox, { pasted: "something else" }) === "Needs input", "…with a different paste: held");
+  // The paste stands the guard down only when the box holds exactly that text,
+  // every row of it (spacing aside): a draft wrapped by claude is released
+  // with its text as the paste, the paste "1" over a box that also holds a
+  // selection's other options and hint row is not.
+  for (const W of [0, 30, 20]) {
+    const L = relay(draftBox, W, false);
+    ok(claudeDialogHold(L, { pasted: "1. fix the parser\n2. add tests" }) === null, `the numbered draft ${W ? `wrapped at ${W}` : "as drawn"}, its own text as the paste: not held`);
+    for (const pasted of ["1", "1. fix the parser", "Yes"]) ok(claudeDialogHold(L, { pasted }) === "Needs input", `…${W ? ` at ${W}` : ""} with the paste "${pasted}" (part of it): held`);
+  }
+  const longDraft = ["● Done.", R, "❯ 1. rewrite the parser so the", "  composer reads wrapped rows", "  2. add tests", R, "  Opus 4.8 | ctx 58%"];
+  ok(claudeDialogHold(longDraft, { pasted: "1. rewrite the parser so the composer reads wrapped rows\n2. add tests" }) === null, "a numbered draft whose first item wrapped, its own text as the paste: not held");
+  const idleDrafts = idleFixtures.map((n) => [n, fixture(n)]).map(([n, L]) => {
+    const c = findComposer(L);
+    return c && c.bottom - c.prompt >= 1 ? [n, L, L.slice(c.prompt, c.bottom).map((l, k) => (k ? l : l.replace(/^❯/, ""))).join("\n").trim()] : null;
+  }).filter((x) => x && x[2]);
+  const idleHeldPasted = idleDrafts.filter(([, L, t]) => claudeDialogHold(L, { pasted: t }) !== null).map(([n]) => n);
+  ok(idleDrafts.length >= 1 && idleHeldPasted.length === 0, `every idle fixture with a draft in its box (${idleDrafts.length}), read with that draft as the paste: not held${idleHeldPasted.length ? ` — held: ${idleHeldPasted.join(", ")}` : ""}`);
+  // Third review (2026-12-25): the three panes, as given and re-laid at 40/30.
+  const R24 = "─".repeat(24);
+  const framed = ["Do you want to proceed?", R24, "❯ 1. Yes", "  2. No", "  Esc to cancel", R24, "  ⏵⏵ accept edits on (shift+tab to cycle)"];
+  const nanoBuf = ["  GNU nano 8.4    /tmp/claude-prompt-deadbeef.md", "Please explain this capture:", "❯ 1. Yes", "  2. No", R24, "❯", R24, "^G Help       ^O Write Out", "^X Exit       ^R Read File"];
+  const described = ["☐ Search", "Which interface should we use?", "❯ 1. Search box", "     Type something to see suggestions", "  2. Dropdown", "     Pick an existing value", "  3. Type something.", "Enter to select · ↑/↓ to navigate · Esc to cancel"];
+  for (const W of [0, 40, 30]) for (const pad of [false, true]) {
+    const tag = `${W ? ` at ${W}` : ""}${pad ? " under an exchange" : ""}`;
+    const re = (L) => (pad ? [...PAD, ...relay(L, W, false)] : relay(L, W, false));
+    const F = re(framed);
+    ok(claudeDialogHold(F) === "Needs input" && ["1", "2", "y", "Yes"].every((p) => claudeDialogHold(F, { pasted: p }) === "Needs input"),
+      `a selection framed by two rules over a mode line${tag}: held before the paste and before the Enter of "1" / "2" / "y" / "Yes" (${claudeDialogHold(F)} / ${claudeDialogHold(F, { pasted: "1" })})`);
+    const N = re(nanoBuf), sn = detectState(N);
+    ok(findComposer(N) === null && sn.state === "blocked" && sn.blockReason === "Needs input" && claudeDialogHold(N) === "Needs input" && claudeDialogHold(N, { pasted: "1" }) === "Needs input",
+      `nano's buffer on claude's prompt file holding a selection and a ❯ box${tag}: no composer, blocked "Needs input", held (got ${sn.state}/${sn.blockReason}, composer ${!!findComposer(N)})`);
+    const Q = re(described), dq = parseDialog(Q);
+    ok(dq && JSON.stringify(dq.options.map((o) => !!o.text)) === "[false,false,true]" && detectState(Q).dialog?.options.length === 3,
+      `a question whose option 1 description says "Type something…"${tag}: only option 3 opens a text field (${dq?.options.map((o) => !!o.text)})`);
+  }
+  {
+    // claude's own footers under the box are still a composer
+    for (const foot of [["  ⏵⏵ accept edits on (shift+tab to cycle)"], ["  Opus 4.8 | ctx 58% | ~/work/demo"], ["  ? for shortcuts"], ["  ⏸ plan mode on (shift+tab to cycle)", "  Opus 4.8 | ctx 58%"]]) {
+      const L = ["● Done.", R, "❯ ", R, ...foot];
+      const st = detectState(L);
+      ok(!!findComposer(L) && st.state === null && st.promptVisible && claudeDialogHold(L) === null, `an empty box over claude's footer "${foot.join(" / ").trim()}": composer, at the prompt, not held`);
+    }
+  }
   // The card's key is the one liveDialog (the answer route) computes: two
   // options that differ only past the row clip (MAX_ROW) are two dialogs.
   const mk = (c) => ["Do you want to proceed?", " ❯ 1. Yes", "   2. " + "e\u0301".repeat(500) + c, " Esc to cancel"];

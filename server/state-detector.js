@@ -772,8 +772,8 @@ function dialogAtBottom(rawLines, dialog) {
 //     It stands down only on positive evidence: claude's composer
 //     (server/composer.js) is drawn BELOW the whole option block (a menu
 //     quoted in the transcript over an empty box), or, before the Enter of a
-//     paste (opts.pasted), the block lies inside the composer and the
-//     composer's ❯ row shows the first line of the text just pasted.
+//     paste (opts.pasted), the block lies inside the composer and the box
+//     shows exactly the text just pasted, every row of it.
 // The card follows the verdict alone (liveDialog). An API-error block (Usage
 // limit, Model unavailable, …) is no dialog: typing at claude's prompt is how
 // it is left.
@@ -789,9 +789,13 @@ function parseGuard(lines, pasted) {
   if (!c || !blk) return true;
   if (blk.end < c.top) return false;
   if (typeof pasted === "string" && blk.start >= c.prompt && blk.end < c.bottom) {
-    const first = (pasted.split("\n").find((l) => l.trim()) || "").trim();
-    const shown = rows[c.prompt].replace(/^❯[ \u00a0]?/, "").trim();
-    if (first && shown && (first.startsWith(shown) || shown.startsWith(first))) return false;
+    // the box holds exactly the paste: every row of it, from the ❯ row to the
+    // closing rule, is the pasted text (spacing aside — claude wraps it and
+    // indents its continuation rows). A row the paste did not write (a
+    // selection's other options, its hint row) keeps the hold.
+    const squash = (t) => t.replace(/\s+/g, "");
+    const shown = squash(rows.slice(c.prompt, c.bottom).map((l, k) => (k ? l : l.replace(/^❯/, ""))).join(""));
+    if (shown && shown === squash(pasted)) return false;
   }
   return true;
 }

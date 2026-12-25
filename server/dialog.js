@@ -152,7 +152,7 @@ function findOptions(lines) {
       if (!rows.length) break;
       if (SOLID_RULE_RE.test(line)) { rows[0].sepAbove = true; continue; }         // "────" between option groups
       const indent = line.length - line.trimStart().length;
-      if (line.trim() && numCol !== null && indent > numCol) { pending.unshift(line.trim()); continue; }
+      if (line.trim() && numCol !== null && indent > numCol) { pending.unshift(line); continue; }
       break;
     }
     if (!rows.length || rows[0].n !== 1) return null;
@@ -163,12 +163,31 @@ function findOptions(lines) {
     for (let j = end + 1; j < lines.length; j++) {
       const l = lines[j];
       const indent = l.length - l.trimStart().length;
-      if (l.trim() && indent > numCol) { rows[rows.length - 1].detail.push(l.trim()); end = j; } else break; // deeper than the number: still the option
+      if (l.trim() && indent > numCol) { rows[rows.length - 1].detail.push(l); end = j; } else break; // deeper than the number: still the option
     }
-    // the label with its wrapped continuation rows: a flag word may sit on either
-    const full = (r) => [r.label, ...r.detail].join(" ");
-    const options = rows.map((r) => ({ n: r.n, label: r.label, selected: r.selected, ...(r.detail.length ? { detail: r.detail.join(" ") } : {}), ...(r.sepAbove ? { sepAbove: true } : {}), ...(TEXT_OPTION_RE.test(full(r)) ? { text: true } : {}), ...(DISABLED_RE.test(full(r)) ? { disabled: true } : {}) }));
-    return { start: rows[0].i, end, options, numbered: true, inBox: listInInputBox(lines, rows[0].i, end, true) };
+    // An option's label is its own row plus the continuation rows that are the
+    // label WRAPPED: the row above reached the pane's edge (it plus the next
+    // row's first word would not fit the width, read off the dialog's rules —
+    // drawn edge to edge — else its longest row). Other continuation rows are
+    // a description (AskUserQuestion draws one under each option, at the
+    // label's own indent). parseDialog takes the text / "(esc)" flags from the
+    // label alone where an option can carry a description.
+    const rules = lines.filter((l) => SOLID_RULE_RE.test(l));
+    const width = Math.max(0, ...(rules.length ? rules : lines).map((l) => l.length));
+    const labelRows = (r) => {
+      const out = [r.label];
+      let prev = lines[r.i];
+      for (const d of r.detail) {
+        const w = d.trim().split(/\s+/)[0];
+        if (prev.length + 1 + w.length <= width - 2) break;
+        out.push(d.trim()); prev = d;
+      }
+      return out.join(" ");
+    };
+    const full = (r) => [r.label, ...r.detail.map((d) => d.trim())].join(" ");
+    const options = rows.map((r) => ({ n: r.n, label: r.label, selected: r.selected, ...(r.detail.length ? { detail: r.detail.map((d) => d.trim()).join(" ") } : {}), ...(r.sepAbove ? { sepAbove: true } : {}), ...(DISABLED_RE.test(full(r)) ? { disabled: true } : {}) }));
+    const flagText = rows.map((r) => ({ label: labelRows(r), full: full(r) }));
+    return { start: rows[0].i, end, options, flagText, numbered: true, inBox: listInInputBox(lines, rows[0].i, end, true) };
   }
   // unnumbered: a ❯ line with sibling lines at the same indent as its text
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i--) {
@@ -295,10 +314,18 @@ export function parseDialog(rawLines, opts = {}) {
   else if (/^Do you want to|Allow or deny|wants to/i.test(question) || /Tab to amend/.test(hintText) || opt.options.some((o) => /^Yes\b/.test(o.label)) && opt.options.some((o) => /^No\b/.test(o.label))) kind = "permission";
   else kind = "select";
 
+  // text / "(esc)" flags: from the label with its wrapped rows; in a question
+  // (AskUserQuestion — the rows under an option are its description, "Type
+  // something to see suggestions" under option 1 is no text field) from the
+  // label alone, in any other dialog from every row of the option (claude
+  // draws no description there; its continuation rows are the label wrapped).
+  const describes = kind === "question" || /↑\/↓/.test(hintFlat);
+  const flagOf = (k) => (opt.flagText ? (describes ? opt.flagText[k].label : opt.flagText[k].full) : "");
+  const options = opt.options.map((o, k) => (TEXT_OPTION_RE.test(flagOf(k)) ? { ...o, text: true } : o));
   const dialog = {
-    kind, title, question, sections, options: opt.options, hints,
+    kind, title, question, sections, options, hints,
     numbered: opt.numbered,
-    cancel: /Esc to cancel/.test(hintText) || /Esc to cancel/.test(hintFlat) || opt.options.some((o) => /\(esc\)/.test(`${o.label} ${o.detail || ""}`)),
+    cancel: /Esc to cancel/.test(hintText) || /Esc to cancel/.test(hintFlat) || opt.options.some((o, k) => /\(esc\)/.test(flagOf(k))),
     amend: /Tab to amend/.test(hintText) || /Tab to amend/.test(hintFlat),
     ...(truncated ? { truncated: true } : {}),
   };
@@ -307,7 +334,7 @@ export function parseDialog(rawLines, opts = {}) {
   if (JSON.stringify(dialog).length > DIALOG_MAX_BYTES && dialog.sections.length) { const s = dialog.sections[0]; s.text = `${s.text.slice(0, 2000)}…`; dialog.truncated = true; }
   // the selection marker is no part of it (it moves): ❯ becomes the blank it covers
   const identity = full.slice(bodyFrom, opt.end + 1).filter((l) => !TIP_RE.test(l)).map((l) => l.replace(/^(\s*)❯(?=\s)/, "$1 "));
-  dialog.key = hash([bodyText, ...opt.options.map((o) => `${o.n}:${o.label}:${o.detail || ""}`), hintText, ...identity].join("\n"));
+  dialog.key = hash([bodyText, ...options.map((o) => `${o.n}:${o.label}:${o.detail || ""}`), hintText, ...identity].join("\n"));
   // `render` is the whole screen: the same dialog drawn again (a retried tool,
   // the ❯ moved) keeps its key and changes its render — the detector uses it
   // to tell "still the showing that was answered" from "shown again"

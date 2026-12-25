@@ -3372,8 +3372,8 @@ async function claudePaneHold(tmuxName) {
 }
 // claude, between the paste and the Enter: a dialog on screen now holds the
 // Enter (claudeDialogHold). The text just pasted sits in claude's composer: an
-// option block inside the composer whose ❯ row shows the pasted text's first
-// line is that text ("1. fix …", a quoted menu), no hold; detectState never
+// option block inside a box that holds exactly the pasted text, every row of
+// it, is that text ("1. fix …", a quoted menu), no hold; detectState never
 // reads the composer's rows as a dialog (server/composer.js).
 // A capture that fails throws: deliverToPane reports it as its own error.
 async function claudeEnterHold(tmuxName, pasted = "") {
