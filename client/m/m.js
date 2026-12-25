@@ -203,7 +203,7 @@ $("rows").addEventListener("click", (e) => { const r = e.target.closest(".row");
 
 // ── the conversation model ──
 let openId = null, conv = null;
-function freshConv(id) { return { id, items: new Map(), rev: null, generation: null, conversationId: null, earlier: false, reason: null, readable: true, dirty: true, nodes: new Map(), open: new Set(), toolOpen: new Set(), sigs: new Map(), claimed: new Set(), loaded: false, lastWorking: undefined, tailSince: 0, tailRev: null, complete: true, tailCut: false, unitOrd: new Map() }; }
+function freshConv(id) { return { id, items: new Map(), rev: null, generation: null, conversationId: null, earlier: false, reason: null, readable: true, dirty: true, nodes: new Map(), open: new Set(), toolOpen: new Set(), sigs: new Map(), claimed: new Set(), loaded: false, lastWorking: undefined, tailSince: 0, tailRev: null, complete: true, tailCut: false, unitOrd: new Map(), unitCount: 0 }; }
 // A different conversation or generation, or a rev going backwards: drop the
 // whole picture — items, rendered nodes, sigs, the DOM, follow state. Which
 // tool runs are open is kept only within the same conversation.
@@ -269,8 +269,21 @@ function trimWindow(c) {
   if (start) c.earlier = true;
   c.dirty = true;
 }
-// the reader reached the bottom of a cut tail: start again from the tail
-function atTail() { if (conv?.tailCut) { resetConv(conv, conv.conversationId); refreshNow(); } }
+// The reader reached the bottom of a cut window: the next PAGE items after it
+// are loaded (by ord, so none is skipped); only when nothing follows does the
+// picture start again from the tail.
+async function atTail() {
+  const c = conv, l = c?.tailCut && !c.fwd ? lastOrd(c) : null;
+  if (l === null) return;
+  c.fwd = true;
+  try {
+    const data = await getJson(`/api/sessions/${enc(c.id)}/conversation?before=${l + PAGE + 1}&limit=${PAGE}`);
+    if (conv !== c || data.generation !== c.generation || data.conversationId !== c.conversationId) return;
+    const next = (data.items || []).filter((it) => it.ord > l);
+    if (!next.length) { resetConv(c, c.conversationId); refreshNow(); return; }
+    putItems(c, next); trimWindow(c); renderItems();
+  } catch {} finally { c.fwd = false; }
+}
 async function pollConv() {
   const c = conv; if (!c) return;
   let after = c.rev, pages = 0;
@@ -426,7 +439,7 @@ function renderItems(quiet) {
   if (c.lastWorking !== working) { c.lastWorking = working; c.dirty = true; }
   if (c.dirty) {
     c.dirty = false;
-    const follow = atBottom && !quiet;
+    const follow = atBottom && !quiet && !c.tailCut; // a cut window grows below the reader, never followed
     let anchor = null, y0 = 0;
     if (!follow) {
       const top = scroller.getBoundingClientRect().top;
@@ -437,13 +450,15 @@ function renderItems(quiet) {
     const { fresh, changed } = reconcile($("items"), units, c.nodes, renderUnit);
     $("earlier").hidden = !c.earlier;
     const empty = $("empty");
-    empty.hidden = c.items.size > 0;
-    if (!c.items.size) empty.textContent = c.reason === "no transcript yet" ? `Waiting for ${NAME[backendOf(s || {})] || "the agent"}'s first turn` : c.reason ? "No conversation to show" : c.okAt || c.loaded ? "No messages yet" : "Loading…";
+    c.unitCount = units.length; // meta / turn items draw nothing: a page of only those is empty
+    empty.hidden = units.length > 0;
+    if (!units.length) empty.textContent = c.reason === "no transcript yet" ? `Waiting for ${NAME[backendOf(s || {})] || "the agent"}'s first turn` : c.reason ? "No conversation to show" : c.okAt || c.loaded ? "No messages yet" : "Loading…";
     const last = units.length ? units[units.length - 1].key : null;
     if (follow) toBottom();
     else {
       const a = anchor && c.nodes.get(anchor.dataset.key);
       if (a && a.isConnected) scroller.scrollTop += a.getBoundingClientRect().top - y0;
+      if (c.tailCut) atBottom = nearBottom();
       if (!quiet && c.loaded && (fresh.length || changed.includes(last))) { unseen = true; $("pill").hidden = false; }
     }
     if (c.okAt) c.loaded = true;
@@ -458,7 +473,7 @@ function renderItems(quiet) {
 }
 // a picture worth acking: answered, readable, complete, with something in it
 // and its latest item held (not trimmed off)
-function readPicture(c) { return !!(c.okAt && c.readable && c.complete && !c.reason && c.items.size && !c.tailCut); }
+function readPicture(c) { return !!(c.okAt && c.readable && c.complete && !c.reason && c.unitCount && !c.tailCut); }
 $("earlier").addEventListener("click", async () => {
   const c = conv, b = $("earlier"), f = firstOrd(c);
   if (f === null || b.dataset.busy) return;
@@ -490,16 +505,11 @@ function renderChrome() {
 
 // ── composer ──
 const input = $("input");
-let composing = false, sendAfterIme = null;
+let composing = false;
 const draftKey = (id) => `hadron-m-draft-${id}`;
 function autosize() { input.style.height = "auto"; input.style.height = `${input.scrollHeight}px`; } // CSS caps it
 input.addEventListener("compositionstart", () => { composing = true; });
-input.addEventListener("compositionend", () => {
-  composing = false;
-  // a Send tapped mid-composition goes once the IME committed, for the agent it was tapped on
-  const id = sendAfterIme;
-  if (id) requestAnimationFrame(() => { if (sendAfterIme === id && openId === id) { sendAfterIme = null; send(); } });
-});
+input.addEventListener("compositionend", () => { composing = false; });
 input.addEventListener("input", () => {
   autosize();
   try { if (input.value) localStorage.setItem(draftKey(openId), input.value); else localStorage.removeItem(draftKey(openId)); } catch {}
@@ -518,7 +528,7 @@ function renderSendStop() {
   $("send").disabled = !input.value.trim();
 }
 for (const id of ["send", "stop"]) $(id).addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard up
-$("send").addEventListener("click", () => { if (composing) sendAfterIme = openId; else send(); });
+$("send").addEventListener("click", () => { if (!composing) send(); }); // mid-composition the text is not committed: the tap is ignored
 $("stop").addEventListener("click", async () => {
   if (stopping) return;
   stopping = true; renderSendStop();
@@ -606,6 +616,7 @@ function send() {
 // 5xx from a proxy — is "not sure".
 async function post(agent, row) {
   if (busy.has(row.id)) return;
+  const unsure = row.state === "uncertain";
   busy.add(row.id); row.state = "sending"; row.error = null; row.gone = false; renderPending(true);
   let r = null, entry = null;
   try {
@@ -613,7 +624,7 @@ async function post(agent, row) {
     entry = r?.data?.entry || null;
     if (!entry) { try { entry = (await outboxOf(agent)).find((e) => e.id === row.id) || null; } catch {} }
     if (entry) applyEntry(row, entry);
-    else if (r && !r.lost && r.data && r.status >= 400 && r.status < 500) Object.assign(row, { state: "failed", error: r.data?.error || `HTTP ${r.status}`, server: false });
+    else if (r && !r.lost && r.data && r.status >= 400 && r.status < 500) Object.assign(row, { state: unsure ? "uncertain" : "failed", gone: unsure, error: r.data?.error || `HTTP ${r.status}`, server: false }); // an earlier copy may still have landed
     else Object.assign(row, { state: "uncertain", server: false, error: r && !r.ok ? `HTTP ${r.status}` : null });
   } finally {
     busy.delete(row.id); row.t = Date.now(); savePending(agent);
@@ -625,34 +636,33 @@ const TWICE = "Hadron cannot tell whether the agent got this — it may arrive t
 async function retry(agent, row) {
   if (busy.has(row.id)) return;
   if (row.state === "uncertain" && !row.server) {
-    // the outcome is unknown: the server's outbox still holding the id means a
-    // replay is safe; gone, the conversation may already show it
+    // the outcome is unknown: the server's outbox still holding the id settles
+    // it; gone, only the user can say whether to send it again
     busy.add(row.id); renderPending();
     let list = null;
     try { list = await outboxOf(agent); } catch { toast("Could not reach the server"); }
     busy.delete(row.id);
     const e = list?.find((x) => x.id === row.id);
     if (e) { applyEntry(row, e); savePending(agent); renderPending(); return; }
-    if (list && conv?.id === agent && observed(conv, row)) { dropRow(agent, row); renderPending(); return; }
     if (!list) { renderPending(); return; }
     row.gone = true; savePending(agent); renderPending();
     if (confirm(TWICE)) post(agent, row);
     return;
   }
   // the server holds a failed entry, or one it recorded as uncertain (the
-  // paste may have landed): remove it, then send under a fresh id
+  // paste may have landed): remove it, then send under a fresh id. A 404 means
+  // it was removed elsewhere (another tab retried or discarded it): nothing is
+  // sent, the row goes and the outbox is read again.
   if (row.server && !confirm(TWICE)) return;
-  { // a 404 (never held) counts as removed
+  if (row.srvAt) {
     busy.add(row.id); renderPending();
-    let gone = false;
-    try {
-      const r = await api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 });
-      gone = r.ok || r.status === 404;
-      if (r.status === 409) toast("This message is being delivered right now");
-      else if (!gone) toast(`Could not retry (HTTP ${r.status})`);
-    } catch { toast("Could not reach the server"); }
+    let st = 0;
+    try { st = (await api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 })).status; } catch {}
     busy.delete(row.id);
-    if (!gone) { await refreshOutbox(agent); renderPending(); return; }
+    if (st === 404) { toast("Already retried or removed elsewhere"); dropRow(agent, row); }
+    else if (st === 409) toast("This message is being delivered right now");
+    else if (st < 200 || st > 299) toast(st ? `Could not retry (HTTP ${st})` : "Could not reach the server");
+    if (st < 200 || st > 299) { await refreshOutbox(agent, st === 404); renderPending(); return; }
   }
   dropped.add(row.id);
   Object.assign(row, { id: newId(), at: new Date().toISOString(), srvAt: false, server: false, state: "sending", error: null, gone: false, ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : row.ord0 });
@@ -680,11 +690,11 @@ async function discard(agent, row) {
 // — after the last item held when it was sent, and not before the server's own
 // time for the entry — each recorded item claimed by one row at most.
 function observed(c, row) {
-  const t0 = row.srvAt ? Date.parse(row.at || "") : NaN, cmd = /^[/!]/.test(row.text) ? row.text.trim().match(/^(!|\/?[^\s]+)\s*([\s\S]*)$/) : null;
-  if (row.ord0 == null && Number.isNaN(t0)) return false;
+  const t0 = Date.parse(row.at || ""), cmd = /^[/!]/.test(row.text) ? row.text.trim().match(/^(!|\/?[^\s]+)\s*([\s\S]*)$/) : null;
+  if (!row.srvAt || Number.isNaN(t0)) return false; // only an entry the server timed
   for (const it of [...c.items.values()].sort((a, b) => a.ord - b.ord)) {
     if (c.claimed.has(it.id) || (row.ord0 != null && it.ord <= row.ord0)) continue;
-    if (!Number.isNaN(t0) && (!it.at || Date.parse(it.at) < t0)) continue;
+    if (!it.at || Date.parse(it.at) < t0) continue;
     let hit = false;
     if (cmd && it.kind === "command") hit = (it.name || "").replace(/^\//, "") === cmd[1].replace(/^[/]/, "") && (it.args || "") === cmd[2].trim();
     else if (it.kind === "user" && typeof it.text === "string") hit = it.text === row.text || (it.truncated && row.text.startsWith(it.text));
@@ -695,7 +705,7 @@ function observed(c, row) {
 // Follow this device's rows: the sessions list's outbox moves queued → handed;
 // a queued or handed row the outbox no longer holds was cancelled or delivered
 // long ago; a sending or uncertain one is "not sure" with Send again; the
-// conversation recording a handed (or unsure) row removes it.
+// conversation recording a handed row removes it.
 function syncPending() {
   if (!openId) return;
   const agent = openId, s = sess(agent), rows = rowsOf(agent), wire = s?.outbox || [];
@@ -703,7 +713,7 @@ function syncPending() {
     if (busy.has(row.id)) continue;
     const w = wire.find((e) => e.id === row.id), fresh = s && sessionsFrom > row.t;
     if (w && fresh) applyEntry(row, w);
-    const seen = (row.state === "handed" || (row.state === "uncertain" && !w)) && conv && conv.id === agent && observed(conv, row);
+    const seen = row.state === "handed" && conv && conv.id === agent && observed(conv, row);
     if (seen || (!w && fresh && (row.state === "queued" || row.state === "handed"))) {
       if (w) api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE" }).catch(() => {});
       dropRow(agent, row);
@@ -750,7 +760,6 @@ function cardState(d) {
   if (!cardSt || cardSt.id !== id) cardSt = { id, field: null, note: "", focus: false, inflight: false, answered: false };
   return cardSt;
 }
-const isCancel = (o) => /\(esc\)/i.test(o.label || "");
 function renderCard() {
   const card = $("card"), s = sess(openId), d = s && s.state === "blocked" ? s.dialog : null;
   if (!d || !d.key) {
@@ -779,13 +788,15 @@ function renderCard() {
     if (t.trim()) card.appendChild(el(x.code ? "pre" : "div", x.code ? "card-code" : "card-text", t));
   }
   if (d.question) card.appendChild(el("div", "card-q", d.question));
+  // a note belongs to the field it was typed in: another option or Amend starts empty
+  const openField = (f) => { if (cs.field?.mode !== f.mode || cs.field?.n !== f.n) cs.note = ""; cs.field = f; cs.focus = true; renderCard(); };
   const opts = el("div", "card-opts");
   for (const o of d.options || []) {
     const b = el("button", `opt${o.selected ? " sel" : ""}`); b.type = "button";
     b.appendChild(el("span", "opt-label", o.label));
     if (o.detail) b.appendChild(el("span", "opt-detail", o.detail));
-    b.disabled = lock || !!o.disabled || (d.numbered && o.n > 9) || (!!d.truncated && !isCancel(o));
-    b.addEventListener("click", () => { if (o.text) { cs.field = { mode: "option", n: o.n, label: o.label }; cs.focus = true; renderCard(); } else answer(d, { action: "option", n: o.n }); });
+    b.disabled = lock || !!o.disabled || (d.numbered && o.n > 9) || !!d.truncated;
+    b.addEventListener("click", () => { if (o.text) openField({ mode: "option", n: o.n, label: o.label }); else answer(d, { action: "option", n: o.n }); });
     opts.appendChild(b);
   }
   card.appendChild(opts);
@@ -806,7 +817,7 @@ function renderCard() {
     if (cs.focus) { cs.focus = false; setTimeout(() => inp.focus(), 0); }
   }
   const foot = el("div", "card-foot");
-  if (d.amend && !d.truncated) { const a = el("button", "link", "Amend…"); a.type = "button"; a.disabled = lock; a.addEventListener("click", () => { cs.field = { mode: "amend" }; cs.focus = true; renderCard(); }); foot.appendChild(a); }
+  if (d.amend && !d.truncated) { const a = el("button", "link", "Amend…"); a.type = "button"; a.disabled = lock; a.addEventListener("click", () => openField({ mode: "amend" })); foot.appendChild(a); }
   if (d.cancel) { const c = el("button", "link", "Cancel"); c.type = "button"; c.disabled = lock; c.addEventListener("click", () => answer(d, { action: "cancel" })); foot.appendChild(c); }
   if (done) foot.appendChild(el("span", "card-note", "Answered · waiting…"));
   if (foot.childNodes.length) card.appendChild(foot);
@@ -850,7 +861,6 @@ function openConv(id, push) {
   if (push) history.pushState({ id }, "", `#${enc(id)}`);
   const fresh = openId !== id || !conv;
   if (fresh) {
-    sendAfterIme = null;
     openId = id; conv = freshConv(id); health.c = 0; renderOffline();
     $("items").replaceChildren(); $("pending").replaceChildren(); pendNodes.clear();
     atBottom = true; unseen = false; $("pill").hidden = true; cardSt = null; $("card")._sig = "";
@@ -863,7 +873,6 @@ function openConv(id, push) {
   refreshNow();
 }
 function showList() {
-  sendAfterIme = null;
   openId = null; conv = null; health.c = 0; renderOffline();
   $("items").replaceChildren(); $("pending").replaceChildren(); pendNodes.clear();
   const card = $("card"); card.replaceChildren(); card.hidden = true; card._sig = ""; cardSt = null; card.parentElement.classList.remove("noting");

@@ -2090,15 +2090,19 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            Done; the app height follows --app-h (visualViewport); follows the tail, "↓ New" pill (44 px) when
 #                            scrolled up, Load earlier anchored on the first visible message and gone once a page (an empty one
 #                            included) says earlier:false; scrolled up while 1500 items arrive the held window stays ≤ 450 nodes with
-#                            the reader's item in place and the pill up; an empty conversation "No messages yet", readable:false
+#                            the reader's item in place and the pill up, and reading down to the bottom of that cut window loads the
+#                            next 200 items by ord (before=<last+201>) — contiguous, in order, the tail only once nothing follows; an
+#                            empty conversation, or a complete page of only meta / turn items, "No messages yet" (never acked), readable:false
 #                            "Showing an older copy — transcript unreadable" over the held picture; composer (only ↑ sends; a Send
-#                            during IME composition waits for compositionend — not proven on a device; local draft) → pending bubble
+#                            tapped during IME composition is ignored: nothing goes when the IME commits, the text stays; local draft) → pending bubble
 #                            kept in localStorage (rows merged by id, written on change) until recorded: a POST answered 502 with an
 #                            unreadable body (or none) is "Not sure this was sent — HTTP 502", still there after a reload and never
 #                            resent; not in the server's outbox nor in the conversation after the send point → "Send again", which
-#                            asks once ("may arrive twice") and sends the same requestId — declined, nothing sent; an unsure row the
-#                            conversation records after the send goes by itself (typed once); a refused send (readable 409 + failed
-#                            entry) → Retry DELETEs it (a DELETE 409 leaves the row answerable, never "Sending…"), then a fresh id
+#                            asks once ("may arrive twice") and sends the same requestId — declined, nothing sent; refused (a JSON 429)
+#                            the row stays "Not sure this was sent" with Send again; an unsure row is never settled by the conversation
+#                            alone (it stays until a tap finds it in the server's outbox — typed once); a refused send (readable 409 +
+#                            failed entry) → Retry DELETEs it (a DELETE 409 leaves the row answerable, never "Sending…"; a 404 — another
+#                            tab retried or discarded it — sends nothing and drops the row), then a fresh id
 #                            persisted as "sending" before the POST (a reload during it → "Not sure this was sent", never Retry);
 #                            a row another tab removed from storage is not written back by this tab's next save; Discard drops the row only on 200/404 (an aborted DELETE → "not discarded",
 #                            row kept); a queued message whose text is already in the conversation is not taken as delivered (only
@@ -2106,10 +2110,10 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            (claude-m34.sh) answered by a tap, "Answered · waiting…" bound to the showing (key@at), the answer POST carries that `at`, a stale card's
 #                            409 repaints, the folder-trust card shows the folder, its text and both choices; WebFetch (fixture W)
 #                            option 3 opens a note field (maxlength 500, the composer hidden, the note kept across polls of the same
-#                            showing) and the pane switching to the Bash dialog (D) closes it with nothing posted; with the list
+#                            showing; another option's field opens empty) and the pane switching to the Bash dialog (D) closes it with nothing posted; with the list
 #                            frozen on WebFetch, Send re-checks and the server answers 409 (text on an option with no text field),
 #                            nothing typed; a truncated dialog says "Shown incomplete — answer in the terminal" with every
-#                            non-cancel option disabled, a "Needs input" with no dialog "Answer this in the terminal"; ■ beside ↑
+#                            option disabled and only the Cancel (Esc) action enabled, a "Needs input" with no dialog "Answer this in the terminal"; ■ beside ↑
 #                            while working (text in the box too) → /interrupt → one Escape, disabled while in flight, a 409 shows the
 #                            server's error; offline banner; codex rollout paints (m38's); a hostile reply renders inert; Back frees
 #                            the conversation DOM; "no transcript yet" → "Waiting for …'s first turn"; a new generation with the
