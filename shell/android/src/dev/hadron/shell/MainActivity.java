@@ -1,0 +1,361 @@
+package dev.hadron.shell;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.net.Uri;
+import android.net.http.SslError;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.InputType;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
+import android.webkit.SslErrorHandler;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+/**
+ * Hadron on Android: one WebView on the server's phone page (<server>/m).
+ * Nothing here knows about agents; every feature is the web page.
+ *
+ * The first run (and any page load that fails) shows the server screen. The
+ * address typed there is loaded as typed once (a ?token=… in it reaches the
+ * server, which answers with its session cookie); only scheme://host[:port]/path
+ * is stored, never the query. Nothing is logged: no URL, no token.
+ */
+public class MainActivity extends Activity {
+    private static final int BG = 0xFF0D1117;
+    private static final int FG = 0xFFE6EDF3;
+    private static final int FG2 = 0xFF8B949E;
+    private static final int RED = 0xFFF85149;
+    private static final int PICK_FILE = 1;
+    private static final String PREFS = "hadron";
+    private static final String KEY_URL = "serverUrl";
+
+    private FrameLayout root;
+    private WebView web;
+    private View setup;
+    private EditText urlField;
+    private TextView errorText;
+    private Uri server;                 // the stored page address (no query); null until set
+    private boolean clearHistoryOnLoad; // drop the typed address (and its query) from history
+    private ValueCallback<Uri[]> fileCallback;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(BG);
+        web = new WebView(this);
+        web.setBackgroundColor(BG);
+        configureWebView();
+        root.addView(web, match());
+        setup = buildSetup();
+        root.addView(setup, match());
+        setContentView(root);
+        applyInsets();
+
+        String saved = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_URL, null);
+        server = saved == null ? null : Uri.parse(saved);
+        if (server == null) showSetup(null);
+        else open(server.toString());
+    }
+
+    // ---- WebView -----------------------------------------------------------
+
+    private void configureWebView() {
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setSupportZoom(false);
+        s.setBuiltInZoomControls(false);
+        s.setDisplayZoomControls(false);
+        s.setTextZoom(100);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setGeolocationEnabled(false);
+        s.setSupportMultipleWindows(false); // target=_blank loads here, routed by shouldOverrideUrlLoading
+        s.setJavaScriptCanOpenWindowsAutomatically(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
+
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                Uri u = req.getUrl();
+                if (sameOrigin(u)) return false;
+                openExternally(u);
+                return true;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (clearHistoryOnLoad && !"about:blank".equals(url)) {
+                    clearHistoryOnLoad = false;
+                    view.clearHistory();
+                }
+                CookieManager.getInstance().flush();
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+                if (req.isForMainFrame()) failed(String.valueOf(err.getDescription()));
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse res) {
+                if (req.isForMainFrame()) {
+                    int code = res.getStatusCode();
+                    failed("The server answered HTTP " + code
+                        + (code == 403 ? " — is this host name allowed by the server (HADRON_ALLOWED_HOSTS)?" : ""));
+                }
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError err) {
+                handler.cancel();
+                if (sameOrigin(Uri.parse(err.getUrl()))) failed("The server's certificate was refused.");
+            }
+        });
+
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage m) {
+                return true; // keep the page's console out of logcat
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = cb;
+                try {
+                    startActivityForResult(params.createIntent(), PICK_FILE);
+                    return true;
+                } catch (ActivityNotFoundException e) {
+                    fileCallback = null;
+                    return false;
+                }
+            }
+        });
+    }
+
+    private boolean sameOrigin(Uri u) {
+        if (server == null || u == null) return false;
+        return eq(u.getScheme(), server.getScheme())
+            && eq(u.getHost(), server.getHost())
+            && port(u) == port(server);
+    }
+
+    private static boolean eq(String a, String b) {
+        return a != null && a.equalsIgnoreCase(b);
+    }
+
+    private static int port(Uri u) {
+        int p = u.getPort();
+        if (p != -1) return p;
+        return "https".equalsIgnoreCase(u.getScheme()) ? 443 : "http".equalsIgnoreCase(u.getScheme()) ? 80 : -1;
+    }
+
+    private void openExternally(Uri u) {
+        String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
+        if (scheme.equals("javascript") || scheme.equals("file") || scheme.equals("content") || scheme.equals("intent")) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, u).addCategory(Intent.CATEGORY_BROWSABLE));
+        } catch (ActivityNotFoundException ignored) {
+            // nothing on the phone opens it
+        }
+    }
+
+    private void open(String url) {
+        hideSetup();
+        clearHistoryOnLoad = true;
+        web.loadUrl(url);
+    }
+
+    private void failed(String why) {
+        web.stopLoading();
+        web.loadUrl("about:blank");
+        showSetup(why);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        if (request == PICK_FILE) {
+            if (fileCallback != null) fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+            fileCallback = null;
+            return;
+        }
+        super.onActivityResult(request, result, data);
+    }
+
+    // ---- Server screen -----------------------------------------------------
+
+    private View buildSetup() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setBackgroundColor(BG);
+        int pad = dp(24);
+        box.setPadding(pad, pad, pad, pad);
+
+        TextView title = text("Hadron server", 22, FG);
+        box.addView(title);
+
+        TextView help = text("The address of the Hadron server, reachable from this phone "
+            + "(for example over your tailnet). Paste it with ?token=… if the server asks for one; "
+            + "only the address is kept.", 14, FG2);
+        help.setPadding(0, dp(8), 0, dp(16));
+        box.addView(help);
+
+        urlField = new EditText(this);
+        urlField.setHint("https://host.example");
+        urlField.setHintTextColor(0xFF6E7681);
+        urlField.setTextColor(FG);
+        urlField.setSingleLine(true);
+        urlField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        urlField.setImeOptions(EditorInfo.IME_ACTION_GO);
+        urlField.setOnEditorActionListener((v, action, ev) -> {
+            boolean enter = ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN;
+            if (action == EditorInfo.IME_ACTION_GO || enter) { connect(); return true; }
+            return false;
+        });
+        box.addView(urlField);
+
+        errorText = text("", 14, RED);
+        errorText.setPadding(0, dp(8), 0, dp(8));
+        box.addView(errorText);
+
+        Button go = new Button(this);
+        go.setText("Connect");
+        go.setOnClickListener(v -> connect());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.END;
+        box.addView(go, lp);
+        return box;
+    }
+
+    private void showSetup(String error) {
+        if (server != null && urlField.getText().length() == 0) urlField.setText(server.toString());
+        errorText.setText(error == null ? "" : error);
+        errorText.setVisibility(error == null ? View.GONE : View.VISIBLE);
+        setup.setVisibility(View.VISIBLE);
+        web.setVisibility(View.INVISIBLE);
+    }
+
+    private void hideSetup() {
+        setup.setVisibility(View.GONE);
+        web.setVisibility(View.VISIBLE);
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(urlField.getWindowToken(), 0);
+        web.requestFocus();
+    }
+
+    private void connect() {
+        String typed = urlField.getText().toString().trim();
+        if (typed.isEmpty()) { showSetup("Enter the server's address."); return; }
+        if (!typed.contains("://")) typed = "https://" + typed;
+        Uri u = Uri.parse(typed);
+        if (!"https".equalsIgnoreCase(u.getScheme())) { showSetup("Only https:// addresses are allowed."); return; }
+        if (u.getHost() == null || u.getHost().isEmpty()) { showSetup("That is not a web address."); return; }
+        String path = u.getPath();
+        if (path == null || path.isEmpty() || path.equals("/")) path = "/m";
+        Uri load = u.buildUpon().path(path).fragment(null).build();         // keeps a ?token=… for this one load
+        Uri keep = load.buildUpon().clearQuery().build();                    // what is stored
+        server = keep;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_URL, keep.toString()).apply();
+        urlField.setText(keep.toString());                                   // the token leaves the field too
+        open(load.toString());
+    }
+
+    // ---- Window insets -----------------------------------------------------
+
+    /**
+     * API 30+: draw edge to edge (Android 15 forces it at targetSdk 35) and pad
+     * the content by the system bars, the cutout and the keyboard — the WebView
+     * shrinks when the keyboard opens, so the page's visualViewport sees it.
+     * API 26-29: the window is laid out inside the bars and adjustResize does it.
+     */
+    private void applyInsets() {
+        if (Build.VERSION.SDK_INT < 30) return;
+        getWindow().setDecorFitsSystemWindows(false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+            return WindowInsets.CONSUMED;
+        });
+    }
+
+    // ---- Lifecycle ---------------------------------------------------------
+
+    @Override
+    public void onBackPressed() {
+        if (setup.getVisibility() != View.VISIBLE && web.canGoBack()) web.goBack();
+        else super.onBackPressed();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        web.onPause();
+        CookieManager.getInstance().flush();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        web.onResume();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (fileCallback != null) { fileCallback.onReceiveValue(null); fileCallback = null; }
+        root.removeView(web);
+        web.destroy();
+        super.onDestroy();
+    }
+
+    // ---- helpers -----------------------------------------------------------
+
+    private TextView text(String s, int sp, int color) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextColor(color);
+        return t;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private static FrameLayout.LayoutParams match() {
+        return new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+}

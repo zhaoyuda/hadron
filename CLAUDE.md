@@ -52,6 +52,7 @@ scripts/
   setup-workspace.js  # Interactive workspace initializer
 shell/
   macos/              # Hadron.app: Swift + WKWebView around the web client (build.sh on a Mac, no Xcode project)
+  android/            # Hadron for Android: Java + WebView on the phone page /m (build.sh on OCI → raw SDK tools on the PC, no Gradle)
 test/
   unit/               # detectState/nextState fixtures + security HTTP suite (npm test)
   e2e/                # Playwright browser modules M1-M46 (npm run test:e2e)
