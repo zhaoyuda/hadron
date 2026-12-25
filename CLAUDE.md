@@ -950,7 +950,11 @@ npm test
 #                            fixture: `P` arms a dialog on the next printable byte, $2 picks the start screen idle/trust/
 #                            bash dialog): legacy /message to claude re-captures the pane under the pane lock and refuses
 #                            409 with nothing typed while a dialog is up (claudeDialogHold = detectState's "Needs input"
-#                            verdict; an API-error block is no dialog), force included (force = paste into a bare
+#                            verdict OR the parse guard: parseDialog anywhere on the pane, the box's enclosed draft included,
+#                            standing down only when claude's composer is drawn below the parsed block, or — between paste
+#                            and Enter — when the composer's ❯ row shows the text just pasted; so it never holds less than
+#                            a5d73e2's bare parseDialog check, a quoted menu that check held included; an API-error block is
+#                            no dialog), force included (force = paste into a bare
 #                            shell, never answer a dialog), `hadron message` exits 1, the same message goes once the dialog
 #                            is answered; the screen is read again between the paste and the Enter — a dialog that came up
 #                            in between gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`; claude's input
@@ -963,25 +967,32 @@ npm test
 #                            unclipped rows both ways): claudeDialogHold,
 #                            detectState's selection / "Needs input" steps (rows inside the box only — a picker under
 #                            "❯ /x" is still read; a list inside the box, a numbered one on the composer's own row
-#                            included, is the draft for the state, the card and the keystroke gates alike — the bare
-#                            parseDialog alone still sees a list), /interrupt and the answer route skip it; the task HUD's
-#                            "↑/↓ to select · Enter to view" row in the footer is no dialog hint (HUD_RE); claudeDialogHold
-#                            counts a parsed dialog only at the bottom of the pane (dialogAtBottom — a wrapped option's
-#                            continuation rows ("(esc)") and a hint row's wrapped rest ("to cancel") are the dialog's own
-#                            rows; one quoted above a
-#                            running tool is no hold, a rule between them too: a "● Tool(" call or "⎿" row under the rule is
+#                            included, is the draft for the state and the card — the keystroke gate's parse guard still
+#                            holds it until it is the text just pasted), the answer route skips it; the task HUD's
+#                            "↑/↓ to select · Enter to view" row in the footer is no dialog hint (HUD_RE); the verdict
+#                            counts a parsed dialog only at the bottom of the pane (dialogAtBottom, rows judged by
+#                            position — an option row; a continuation row = indented text in an unbroken run right under
+#                            its option, never a rule or a ❯ row; a hint row the parser read, or 2-4 adjacent plain rows whose
+#                            joined text is a hint row ("Esc to" / "cancel", "Tab to" / "amend") right under the options;
+#                            "Esc to cancel" wrapped is still the phrase for step 4; a dialog's own flags (cancel, amend, a
+#                            text option) read its wrapped rows too); one quoted above a
+#                            running tool is no verdict and no card (the parse guard holds it), a rule between them too: a "● Tool(" call or "⎿" row under the rule is
 #                            transcript; a list or a dialog phrase above the turn's spinner row is never the question; with
 #                            no composer, a ❯ row findBox finds unframed is an old prompt and a spinner or running-tool row
-#                            under it is the live turn; the prompt-editor file name counts only in the bottom two rows with
-#                            no box on screen — a reply or a draft naming it is text; the usage-reset delivery is held by the
+#                            under it is the live turn — unless a parsed option block or a permission phrase is under that
+#                            row (the approval it waits for); a picker's frame under "❯ /x" is found over a wrapped shared
+#                            border (consecutive rule rows); the prompt-editor file name counts anywhere with no composer
+#                            drawn (nano's top row, vi's bottom rows, a ❯ line in the edited prompt) — with the box on screen
+#                            a reply or a draft naming it is text; the gates read without altScreen: with it detectState only
+#                            turns non-editor screens into working, which removes holds; the usage-reset delivery is held by the
 #                            same claudeDialogHold), so text the paste
 #                            just put in the box — wrapped, multi-line, starting "1. ", quoting a dialog — is no hold: with
 #                            `composer` as the fixture's first screen (box + bypass footer, wrapped echo, SUBMIT logged
 #                            base64) each such text via outbox auto, legacy /message and attributed `hadron message` is
 #                            submitted exactly once, and left in the box (enter:false) it reads idle with no card (unit 1b:
 #                            the same on spliced captures, every blocked-dialog-*-v2 fixture still a dialog, an earlier
-#                            "❯ 1. …" prompt or a reply quoting a dialog above an empty box no hold; unit 1c: verdict, card
-#                            and both gates agree on twenty review shapes, each alone and under an earlier exchange — a picker
+#                            "❯ 1. …" prompt or a reply quoting a dialog above an empty box no hold; unit 1c: the card follows the
+#                            verdict, the gate holds on the verdict or the parse guard, on 27 review shapes, each alone and under an earlier exchange — a picker
 #                            under "❯ /x" with no hint row and a numbered dialog between two rules ("❯ 2." selected) are
 #                            blocked with their cards; a numbered draft (a blank row in it, or a task row naming ctrl+g under
 #                            the box) is the draft; an open live box ends findBox's search (an older ❯ above is history); a
@@ -989,8 +1000,13 @@ npm test
 #                            a labelled top border is Usage limit; a "* item…" row above a "✻ Worked for 4s · done …" row
 #                            is no spinner; a wrapped WebFetch dialog, a picker between rules under "❯ /x" over a statusline,
 #                            a quoted menu under the operator's prompt with a thinking / running-tool row under it, a banner
-#                            over a wrapped labelled top border; every blocked-dialog fixture as captured and re-laid at 50
-#                            and 40 columns, plain and with long option labels, holds claudeDialogHold and liveDialog); the annotation review
+#                            over a wrapped labelled top border; a question / Bash approval whose hint row wrapped, a picker under a
+#                            wrapped shared border, nano / vi on the prompt file — blocked; a quoted menu (its detail naming ❯)
+#                            above a drawn empty box — idle, no hold; property: every blocked-dialog fixture × as captured /
+#                            60 / 50 / 40 / 30 columns × plain / long labels × bare / under an exchange × each parsed hint row
+#                            split at every word boundary (1020 screens) holds claudeDialogHold and reads "Needs input" with
+#                            liveDialog's card; reverse: no idle-* fixture is held or carded; a numbered draft in the box is
+#                            held unless it is the text just pasted); the annotation review
 #                            trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a turn on
 #                            screen (dispatchError, nothing typed) and reads the screen again 250 ms after typing, before
 #                            its Enter (a dialog up by then → dispatchError, no Enter), a retry types it once; /interrupt

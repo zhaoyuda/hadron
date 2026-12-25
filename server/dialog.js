@@ -165,7 +165,9 @@ function findOptions(lines) {
       const indent = l.length - l.trimStart().length;
       if (l.trim() && indent > numCol) { rows[rows.length - 1].detail.push(l.trim()); end = j; } else break; // deeper than the number: still the option
     }
-    const options = rows.map((r) => ({ n: r.n, label: r.label, selected: r.selected, ...(r.detail.length ? { detail: r.detail.join(" ") } : {}), ...(r.sepAbove ? { sepAbove: true } : {}), ...(TEXT_OPTION_RE.test(r.label) ? { text: true } : {}), ...(DISABLED_RE.test(r.label) ? { disabled: true } : {}) }));
+    // the label with its wrapped continuation rows: a flag word may sit on either
+    const full = (r) => [r.label, ...r.detail].join(" ");
+    const options = rows.map((r) => ({ n: r.n, label: r.label, selected: r.selected, ...(r.detail.length ? { detail: r.detail.join(" ") } : {}), ...(r.sepAbove ? { sepAbove: true } : {}), ...(TEXT_OPTION_RE.test(full(r)) ? { text: true } : {}), ...(DISABLED_RE.test(full(r)) ? { disabled: true } : {}) }));
     return { start: rows[0].i, end, options, numbered: true, inBox: listInInputBox(lines, rows[0].i, end, true) };
   }
   // unnumbered: a ❯ line with sibling lines at the same indent as its text
@@ -204,9 +206,11 @@ export function optionBlock(rawLines) {
 
 /**
  * @param {string[]} rawLines  a tmux capture-pane, top to bottom
+ * @param {object} [opts]  { draft: true } also reads a list the input box
+ *   encloses (the keystroke gates' parse guard, state-detector.js)
  * @returns {object|null} the dialog, or null when the pane shows no readable one
  */
-export function parseDialog(rawLines) {
+export function parseDialog(rawLines, opts = {}) {
   if (!Array.isArray(rawLines) || !rawLines.length) return null;
   const lines = clipRows(rawLines).map((l) => l.trimEnd());
   while (lines.length && !lines[lines.length - 1]) lines.pop();
@@ -216,7 +220,7 @@ export function parseDialog(rawLines) {
   // the answer route must never type into the other one.
   const full = rawLines.slice(0, lines.length).map((l) => String(l ?? "").trimEnd());
   const opt = findOptions(lines);
-  if (!opt || opt.inBox) return null;   // a draft the input box encloses is no dialog
+  if (!opt || (opt.inBox && !opts.draft)) return null;   // a draft the input box encloses is no dialog
 
   // hints: the few non-empty lines right under the options
   const hints = [];
@@ -281,6 +285,9 @@ export function parseDialog(rawLines) {
 
   const bodyText = sections.map((s) => s.text).join("\n");
   const hintText = hints.join(" · ");
+  // the rows under the options as one text: a hint row wrapped at a narrow
+  // pane ("Esc to" / "cancel") still names its keys
+  const hintFlat = lines.slice(opt.end + 1, opt.end + 6).map((l) => l.trim()).filter(Boolean).join(" ");
   let kind;
   if (/written up a plan|Here is Claude's plan|Ready to code\?/.test(bodyText)) kind = "plan";
   else if (!opt.numbered) kind = "select";
@@ -291,8 +298,8 @@ export function parseDialog(rawLines) {
   const dialog = {
     kind, title, question, sections, options: opt.options, hints,
     numbered: opt.numbered,
-    cancel: /Esc to cancel/.test(hintText) || opt.options.some((o) => /\(esc\)/.test(o.label)),
-    amend: /Tab to amend/.test(hintText),
+    cancel: /Esc to cancel/.test(hintText) || /Esc to cancel/.test(hintFlat) || opt.options.some((o) => /\(esc\)/.test(`${o.label} ${o.detail || ""}`)),
+    amend: /Tab to amend/.test(hintText) || /Tab to amend/.test(hintFlat),
     ...(truncated ? { truncated: true } : {}),
   };
   // size cap: drop sections from the top until the wire form fits

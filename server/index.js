@@ -775,7 +775,7 @@ async function claudeAutostartTask(id, tmuxName, task, current = () => sessions.
         booted = true;
         if (await claudePaneHold(tmuxName)) { dialog = true; return false; }
         if (!(await atClaudePrompt(tmuxName))) return false;
-        await deliverToPane(tmuxName, task, true, shellCheck, () => claudeEnterHold(tmuxName));
+        await deliverToPane(tmuxName, task, true, shellCheck, () => claudeEnterHold(tmuxName, task));
         return true;
       });
     } catch (e) {
@@ -2933,7 +2933,7 @@ app.post("/api/sessions/:id/message", async (req, res) => {
         const hold = cursor ? screenPasteHold((await readCursorPane(tmuxName, backend)).snap, backend) : await claudePaneHold(tmuxName);
         if (hold) throw Object.assign(new Error(cursor ? `${hold} — not sent` : `${hold} — not sent; answer it in the terminal or the chat's card, then send again`), { cursorHold: true });
       }
-      await deliverToPane(tmuxName, text, enter, force ? null : shellCheck, intoShell ? null : cursor ? () => cursorEnterHold(tmuxName, backend) : () => claudeEnterHold(tmuxName));
+      await deliverToPane(tmuxName, text, enter, force ? null : shellCheck, intoShell ? null : cursor ? () => cursorEnterHold(tmuxName, backend) : () => claudeEnterHold(tmuxName, text));
     });
     monitors.get(id)?.wake();   // input landed: capture at full rate again
   } catch (e) {
@@ -3204,7 +3204,7 @@ async function deliverOutboxEntry(s, entry, { auto = false, sendNow = false, usa
     }
     // Read again between the paste and the Enter wherever the screen was read
     // before it: a dialog that came up in between gets no Enter.
-    await deliverToPane(tmuxName, entry.text, true, shellCheck, cursor ? () => cursorEnterHold(tmuxName, s.backend) : auto || sendNow || entry.idleOnly ? () => claudeEnterHold(tmuxName) : null);
+    await deliverToPane(tmuxName, entry.text, true, shellCheck, cursor ? () => cursorEnterHold(tmuxName, s.backend) : auto || sendNow || entry.idleOnly ? () => claudeEnterHold(tmuxName, entry.text) : null);
     monitors.get(s.id)?.wake();
     delete s.outboxHold;
     delete s.autostartPending; // the operator sent something: an untyped autostart task is theirs now
@@ -3371,13 +3371,14 @@ async function claudePaneHold(tmuxName) {
   return hold ? `agent is showing a dialog (${hold})` : null;
 }
 // claude, between the paste and the Enter: a dialog on screen now holds the
-// Enter. The text just pasted sits in claude's composer, and the composer's
-// rows are never read as a dialog (server/composer.js) — a message wrapping
-// under a "shift+tab" footer, starting "1. " or quoting a dialog is no hold.
+// Enter (claudeDialogHold). The text just pasted sits in claude's composer: an
+// option block inside the composer whose ❯ row shows the pasted text's first
+// line is that text ("1. fix …", a quoted menu), no hold; detectState never
+// reads the composer's rows as a dialog (server/composer.js).
 // A capture that fails throws: deliverToPane reports it as its own error.
-async function claudeEnterHold(tmuxName) {
+async function claudeEnterHold(tmuxName, pasted = "") {
   const lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n");
-  const hold = claudeDialogHold(lines);
+  const hold = claudeDialogHold(lines, { pasted });
   return hold ? `agent is showing a dialog (${hold})` : null;
 }
 // Test hook: a pasted text containing this marker finds the step after the
@@ -3492,7 +3493,7 @@ async function dispatchReviewTrigger(id) {
     // paste to land: a dialog that came up meanwhile takes no Enter.
     await new Promise((r) => setTimeout(r, 250));
     let enterHold;
-    try { enterHold = await claudeEnterHold(tmuxName); }
+    try { enterHold = await claudeEnterHold(tmuxName, "/hadron-review"); }
     catch { throw new Error("\"/hadron-review\" was typed but the pane could not be read before Enter, so Enter was not sent — Enter in the terminal (Primary) submits it"); }
     if (enterHold) throw new Error(`"/hadron-review" was typed but ${enterHold.replace(/^agent /, "the agent ")} now, so Enter was not sent — answer it in the terminal; the trigger is in the input box`);
     await tmuxAsync(["send-keys", "-t", tmuxName, "Enter"]);

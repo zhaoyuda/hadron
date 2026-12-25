@@ -7,7 +7,7 @@
  * States: idle, working, done, blocked
  */
 
-import { parseDialog, optionBlock } from "./dialog.js";
+import { parseDialog, optionBlock, DIALOG_HINT_SRC } from "./dialog.js";
 import { findComposer } from "./composer.js";
 import { tmuxAsync, isTmuxTimeout } from "./tmux.js";
 import { warnOnce } from "./log.js";
@@ -692,55 +692,108 @@ const DIALOG_CHROME_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|
 // call "● Bash(…)" or its "⎿" result row is transcript), or
 // chrome-shaped rows with no rule. A ❯ or "!" row in that chrome is a composer
 // (a draft the input box encloses never reaches here: parseDialog drops it).
+// Rows are judged by position:
+//   - an option row: "N. …" (❯ allowed) naming one of the dialog's options;
+//   - an option's continuation row: indented text in an unbroken run of such
+//     rows right under that option's row, deeper than its number, its words in
+//     the option's detail — never a rule, never a ❯ or "!" row;
+//   - a hint row: one the parser read, or a hint row wrapped at a narrow pane —
+//     2 to 4 adjacent rows of plain text whose joined text is a hint row (every
+//     " · " part "<key> to <words>" or a path, claude's hint words among them)
+//     right under the options (blank rows between skipped).
 const HINT_WORD = "[\\w+/↑↓-]+";
-const HINT_REST_RE = new RegExp(`^(?:(?:${HINT_WORD} )?to [a-z]+(?: [a-z]+)?)(?: · (?:${HINT_WORD} )?to [a-z]+(?: [a-z]+)?)*$`);
+const HINT_SEG_RE = new RegExp(`^(?:(?:${HINT_WORD} ){0,3}to [\\w-]+(?: [\\w-]+){0,4}|[~/.][^\\s·]*)$`);
+const DIALOG_HINT_WORDS_RE = new RegExp(DIALOG_HINT_SRC);
 function dialogAtBottom(rawLines, dialog) {
-  const isDialogRow = (t) => {
-    if (dialog.hints.some((h) => h.trim() === t)) return true;
-    const opt = t.replace(/^❯\s*/, "").match(/^(\d+)\.\s+(.*)$/);
-    if (opt) return dialog.options.some((o) => o.n === Number(opt[1]));
-    // a wrapped option's continuation row: words of that option's detail
-    return dialog.options.some((o) => o.detail && (" " + o.detail + " ").includes(" " + t + " "));
+  const trimmed = (i) => (rawLines[i] ?? "").trim();
+  const optionAt = (i) => {
+    const t = trimmed(i).replace(/^❯\s*/, "");
+    if (!dialog.numbered) return dialog.options.find((o) => o.label === t) || null;
+    const m = t.match(/^(\d+)\.\s+/);
+    return m ? dialog.options.find((o) => o.n === Number(m[1])) || null : null;
   };
+  const contAt = (i) => {
+    const t = trimmed(i);
+    if (!t || isRuleRow(t) || /^[❯!]/.test(t) || !/^\s/.test(rawLines[i])) return false;
+    const indent = rawLines[i].search(/\S/);
+    for (let j = i - 1; j >= Math.max(0, i - 8); j--) {
+      const o = optionAt(j);
+      if (o) return !!o.detail && indent > rawLines[j].search(/\d/) && (" " + o.detail + " ").includes(" " + t + " ");
+      const u = trimmed(j);
+      if (!u || isRuleRow(u) || /^[❯!]/.test(u) || !/^\s/.test(rawLines[j])) return false;
+    }
+    return false;
+  };
+  const isOptionRow = (i) => !!optionAt(i) || contAt(i);
+  const plain = (t) => !!t && !isRuleRow(t) && !/^[❯!●⏺⎿✻]/.test(t) && !/^\d+\.\s/.test(t);
+  const wrappedHintAt = (i) => {
+    const run = [];
+    for (let j = i; j >= 0 && run.length < 4 && plain(trimmed(j)); j--) {
+      run.unshift(trimmed(j));
+      if (run.length < 2) continue;
+      const joined = run.join(" ");
+      if (!DIALOG_HINT_WORDS_RE.test(joined) || !joined.split("·").every((seg) => HINT_SEG_RE.test(seg.trim()))) continue;
+      let k = j - 1;
+      while (k >= 0 && !trimmed(k)) k--;
+      if (k >= 0 && isOptionRow(k)) return true;
+    }
+    return false;
+  };
+  const isDialogRow = (i) => dialog.hints.some((h) => h.trim() === trimmed(i)) || isOptionRow(i) || wrappedHintAt(i);
   let i = rawLines.length - 1;
-  const up = () => { while (i >= 0 && !rawLines[i].trim()) i--; return i >= 0 ? rawLines[i].trim() : null; };
-  let t = up();
-  if (t === null) return false;
-  // the hint row wrapped at a narrow pane: its rest ("to cancel") under it
-  if (HINT_REST_RE.test(t)) {
-    const keep = i; i--;
-    const above = up();
-    if (above !== null && dialog.hints.some((h) => h.trim() === above)) return true;
-    i = keep; t = rawLines[i].trim();
-  }
-  if (isDialogRow(t)) return true;
+  const up = () => { while (i >= 0 && !trimmed(i)) i--; return i >= 0; };
+  if (!up()) return false;
+  if (isDialogRow(i)) return true;
   let rows = 0, rule = false;
   const chrome = [];
-  while (t !== null && !rule && !isDialogRow(t)) {
+  while (i >= 0 && !rule && !isDialogRow(i)) {
+    const t = trimmed(i);
     if (isRuleRow(t)) rule = true;
     else if (/^[❯!]/.test(t) || ++rows > 4) return false; // a composer (❯, or bash mode's "!")
     else if (TOOL_CALL_RE.test(t) || /^⎿\s/.test(t)) return false; // a tool call and its result: transcript
     else chrome.push(t);
-    i--; t = up();
+    i--;
+    if (!up()) break;
   }
   if (!rule && !chrome.every((c) => DIALOG_CHROME_RE.test(c))) return false;
-  return t !== null && isDialogRow(t);
+  return i >= 0 && isDialogRow(i);
 }
 
-// claude: is a dialog up — one Enter (or a digit) would answer it? The
-// detector reads the screen as blocked on input ("Needs input": a parsed
-// dialog at the bottom of the pane outside the composer — detectState's
-// first step, before anything else is read —, a selection prompt, a
-// question, the prompt editor). An API-error block (Usage limit, Model unavailable, …) is
-// no dialog: typing at claude's prompt is how it is left. Shared by every
-// path that types into a claude pane: the outbox, legacy /message, the review
-// trigger, autostart — before the paste and again before the Enter.
-// The hold is detectState's own verdict, so state, card and what may be typed
-// agree: the text in claude's composer and its footer are never a dialog
-// (server/composer.js), a picker drawn under the box is one.
-export function claudeDialogHold(lines) {
+// claude: is a dialog up — one Enter (or a digit) would answer it? Shared by
+// every path that types into a claude pane: the outbox, legacy /message, the
+// review trigger, autostart, the usage-reset paste, the interrupt — before the
+// paste and again before the Enter. The gate holds on either of two readings:
+//   - detectState's verdict "Needs input" (a parsed dialog at the bottom of the
+//     pane outside the composer, a selection prompt, a question, the prompt
+//     editor);
+//   - the parse guard: parseDialog reads an option block anywhere on the
+//     screen, a list the input box encloses included — the check the outbox,
+//     the interrupt and the answer route made before the verdict existed.
+//     It stands down only on positive evidence: claude's composer
+//     (server/composer.js) is drawn BELOW the whole option block (a menu
+//     quoted in the transcript over an empty box), or, before the Enter of a
+//     paste (opts.pasted), the block lies inside the composer and the
+//     composer's ❯ row shows the first line of the text just pasted.
+// The card follows the verdict alone (liveDialog). An API-error block (Usage
+// limit, Model unavailable, …) is no dialog: typing at claude's prompt is how
+// it is left.
+export function claudeDialogHold(lines, opts = {}) {
   const snap = detectState(lines);
-  return snap.state === "blocked" && snap.blockReason === "Needs input" ? "Needs input" : null;
+  if (snap.state === "blocked" && snap.blockReason === "Needs input") return "Needs input";
+  return parseGuard(lines, opts.pasted) ? "Needs input" : null;
+}
+function parseGuard(lines, pasted) {
+  if (!parseDialog(lines, { draft: true })) return false;
+  const rows = clipRows(lines);
+  const c = findComposer(rows), blk = optionBlock(lines);
+  if (!c || !blk) return true;
+  if (blk.end < c.top) return false;
+  if (typeof pasted === "string" && blk.start >= c.prompt && blk.end < c.bottom) {
+    const first = (pasted.split("\n").find((l) => l.trim()) || "").trim();
+    const shown = rows[c.prompt].replace(/^❯[ \u00a0]?/, "").trim();
+    if (first && shown && (first.startsWith(shown) || shown.startsWith(first))) return false;
+  }
+  return true;
 }
 
 // The dialog on screen, as the card shows it: detectState's `dialog` when it
@@ -791,9 +844,10 @@ export function detectState(rawLines, opts = {}) {
   // claude's composer found by its whole structure (server/composer.js: rule,
   // ❯ row, continuation rows, closing rule, a footer with no dialog hint row):
   // nothing INSIDE the box is read as a dialog, whatever the draft says
-  // ("❯ 1. fix the flaky test", a quoted dialog) — the same rule the keystroke
-  // gates follow (claudeDialogHold, liveDialog), so the state, the card and
-  // what may be typed agree. A real dialog has its hint row as the last rows
+  // ("❯ 1. fix the flaky test", a quoted dialog) — the rule the card follows
+  // (liveDialog). The keystroke gate (claudeDialogHold) holds on this verdict
+  // or on its parse guard, which reads the box's draft too, so it is never
+  // weaker than the verdict. A real dialog has its hint row as the last rows
   // and findComposer is null there. The rows under the box are still read: a
   // picker claude draws under "❯ /x" is a question.
   const composer = findComposer(rawLines);
@@ -872,12 +926,14 @@ export function detectState(rawLines, opts = {}) {
   // rules on both sides (`loose`: an old prompt of the transcript): the turn's
   // own rows under it are the live turn — a tool executing decides at once, a
   // spinner row is the stale candidate, and a list above either is a reply
-  // quoting one.
+  // quoting one. A tool row with a parsed option block or a permission
+  // phrase under it is waiting for that approval: the question decides (step 4).
   if (!composer && box.loose) {
-    const below = [];
-    for (let i = promptIdx + 1; i < end; i++) if (rawLines[i].trim()) below.push(rawLines[i]);
+    const below = [], at = [];
+    for (let i = promptIdx + 1; i < end; i++) if (rawLines[i].trim()) { below.push(rawLines[i]); at.push(i); }
     for (let i = below.length - 1; i >= 0; i--) {
       if (TOOL_WAITING_RE.test(below[i]) || TOOL_RUNNING_RE.test(below[i])) {
+        if ((blk && blk.start > at[i] && dialogOf()) || WAITING_INPUT_RE.test(below.slice(i + 1).join("\n"))) break;
         return { state: "working", promptVisible: hasPrompt, stale: false, substatus: { type: "tool", tool: _findToolName(below, i) } };
       }
     }
@@ -911,7 +967,10 @@ export function detectState(rawLines, opts = {}) {
   // hint row with it) is the box's text: only the rows under the box are read.
   const liveFrom = (i) => tail.slice(Math.max(0, Math.max(i, spinnerAt) + 1 - tailBase));
   const draftBox = hasPrompt && !!blk && blk.inBox && blk.start >= promptIdx && blk.end < box.chromeFrom;
-  if (WAITING_INPUT_RE.test((composer ? liveFrom(composer.bottom) : hasPrompt ? liveFrom(draftBox ? box.chromeFrom - 1 : promptIdx) : liveFrom(tailBase - 1)).join("\n"))) {
+  // The rows are read joined as one text too: a phrase wrapped at a narrow
+  // pane ("Esc to" / "cancel") is still the phrase.
+  const liveRows = composer ? liveFrom(composer.bottom) : hasPrompt ? liveFrom(draftBox ? box.chromeFrom - 1 : promptIdx) : liveFrom(tailBase - 1);
+  if (WAITING_INPUT_RE.test(liveRows.join("\n")) || WAITING_INPUT_RE.test(liveRows.map((l) => l.trim()).join(" "))) {
     return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: dialogOf() };
   }
 
@@ -973,11 +1032,12 @@ export function detectState(rawLines, opts = {}) {
   if (staleWorking) return { ...staleWorking, asked };
 
   // ── Step 6: Other blocks ──
-  // 6c. Prompt editor (vi editing /tmp/claude-prompt-*.md) off the alternate
-  // screen: the file name in the editor's status / message line — the bottom
-  // two drawn rows — with no composer on screen. The name in a reply or in a
-  // draft the box holds is text.
-  if (!composer && !hasPrompt && rawLines.slice(Math.max(0, end - 2), end).some((l) => PROMPT_EDITOR_RE.test(l))) {
+  // 6c. Prompt editor (vi / nano editing /tmp/claude-prompt-*.md) off the
+  // alternate screen: the file name anywhere on a screen with no composer
+  // drawn (nano names it on its top row, vi on its bottom rows; the prompt
+  // being edited may hold a "❯" line). With claude's composer on screen the
+  // name in a reply or in the box's draft is text.
+  if (!composer && rawLines.slice(0, end).some((l) => PROMPT_EDITOR_RE.test(l))) {
     return { state: "blocked", blockReason: "Needs input", substatus: null };
   }
 

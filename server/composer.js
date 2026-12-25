@@ -6,7 +6,8 @@
 // only while no dialog is up — a dialog replaces it — so with the box on
 // screen, nothing inside it (the draft the operator typed, a message Hadron
 // just pasted) or in its footer (the permission-mode line says "shift+tab")
-// is a dialog, and every dialog judgement skips those rows.
+// is a dialog: detectState's verdict and the card skip those rows (the
+// keystroke gate's parse guard reads them — state-detector.js claudeDialogHold).
 import { DIALOG_HINT_SRC, HUD_RE } from "./dialog.js";
 
 // A rule row: a pure run of ─, or one carrying a label ("──── name ────").
@@ -47,8 +48,11 @@ export function findComposer(lines) {
         const top = isRule(lines[p - 1]) ? p - 1 : isRule(lines[p - 2]) && /^─+$/.test(lines[p - 1] || "") ? p - 2 : -1;
         // a frame whose top rule closes a box with a ❯ row of its own (a
         // picker claude draws between rules under "❯ /model"): the box above
-        // is the composer, this one is what it opened
-        if (top >= 1 && PROMPT_RE.test(lines[top - 1] || "") && isRule(lines[top - 2])) break;
+        // is the composer, this one is what it opened. The shared border may
+        // have wrapped into several rule rows: all of them are skipped.
+        let k = top - 1;
+        while (k >= 0 && isRule(lines[k])) k--;
+        if (top >= 0 && k >= 1 && PROMPT_RE.test(lines[k] || "") && (isRule(lines[k - 1]) || (isRule(lines[k - 2]) && /^─+$/.test(lines[k - 1] || "")))) break;
         if (top >= 0) return { top, prompt: p, bottom: b, end };
         break;
       }

@@ -592,9 +592,11 @@ for (const file of files) {
       const card = parseDialog(L);
       const gotN = r.dialog ? r.dialog.options.length : null;
       // "box": claude's whole composer is drawn around the list (composer.js) — the
-      // verdict, the card on the wire (r.dialog) and the keystroke gates read the
-      // draft; the bare parser alone still sees a list.
-      const agree = want === "blocked" ? gotN === nopt && card?.options.length === nopt : nopt === "box" ? !r.dialog && liveDialog(L) === null && claudeDialogHold(L) === null : card === null && !r.dialog;
+      // verdict and the card on the wire (r.dialog, liveDialog) read the draft; the
+      // keystroke gate's parse guard holds whatever parseDialog reads in it (as
+      // a5d73e2's parseDialog check did) until it is the text just pasted.
+      const guard = parseDialog(L, { draft: true }) ? "Needs input" : null;
+      const agree = want === "blocked" ? gotN === nopt && card?.options.length === nopt : nopt === "box" ? !r.dialog && liveDialog(L) === null && claudeDialogHold(L) === guard : card === null && !r.dialog;
       if ((r.state ?? null) === want && agree) { console.log(`  ✓ ${label}${pad ? " + 30 blank rows" : ""} → ${r.state ?? "at prompt"}${gotN ? ` (${gotN} options)` : ""}`); passed++; }
       else { console.log(`  ✗ FAIL: ${label}${pad ? " + 30 blank rows" : ""} → ${r.state} [${r.substatus?.type ?? null}] card ${card ? card.options.length : null} verdict-card ${gotN} (want ${want}, ${nopt})`); failed++; }
     }
