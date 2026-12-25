@@ -10,11 +10,10 @@
  *   - a new exchange lands at the bottom when following; scrolled up a "↓ New" pill
  *   - send → a pending bubble → recorded by the fixture claude (claude-m33.sh), once
  *   - a send answered 502 with an unreadable body → "Not sure this was sent", kept across a
- *     reload, never resent; not in the outbox nor the conversation → "Send again", asked once
- *     ("may arrive twice"), same requestId, delivered exactly once; a refused Send again stays
- *     unsure; a lost RESPONSE is never settled by the conversation alone, only by the outbox;
- *     a refused send whose DELETE 409s never sticks on "Sending…", one whose DELETE 404s sends
- *     nothing; Discard drops a row only once the server confirms
+ *     reload, never resent, still unsure whatever the outbox says short of delivery; a lost
+ *     RESPONSE is settled only by the outbox; Not delivered / Not sure rows offer Edit (the text
+ *     back into the composer) and Discard, which remove the row whatever the DELETE answers
+ *     (404, aborted); no row action POSTs
  *   - a Send tapped mid IME composition sends nothing
  *   - a queued message whose text was already in the conversation is not taken as delivered
  *   - a permission card (claude-m34.sh) answered by a tap; a stale card's 409 repaints;
@@ -22,8 +21,8 @@
  *     goes out once the pane shows another dialog (client closes the field, server 409s text);
  *     a note never carries over to another option; a truncated dialog disables every option, Cancel stays; "Needs input" with no dialog → the terminal
  *   - an empty conversation, an unreadable one, Load earlier ending on an empty page, and
- *     1500 items arriving while scrolled up (held window capped, reader's item kept; reading down
- *     loads each next page in order); a page of only hidden items is empty and not acked
+ *     1500 items arriving while scrolled up (held window capped, reader's item kept; the end of the
+ *     cut window says "Newer messages not loaded · Jump to latest", newer items are not taken in, a tap loads the tail); a page of only hidden items is empty and not acked
  *   - a new generation repaints; "no transcript yet" says so; a conversation that fails to
  *     load is not acked; a hung request does not stop the polling; Back frees the DOM
  *   - ■ stop beside ↑ while working → POST /interrupt → one Escape; disabled in flight, errors shown
@@ -180,7 +179,6 @@ try {
   r.ok((await heads.count()) === 6, `each run of tool calls is one row (${await heads.count()})`);
   const headText = (await heads.first().textContent()).replace(/\s+/g, " ");
   r.ok(/^3 tool calls\s*· 1 failed/.test(headText), `summary "${headText}"`);
-  r.ok(await until(async () => !(await page.locator("#ring").isHidden()) && (await page.locator("#ring-n").textContent()) === "32"), "the header ring shows the context (32)");
   r.ok(await overflow(page), "conversation: no horizontal overflow (code scrolls inside)");
   await heads.last().tap();
   const tools = items.locator(".msg.tools").last().locator(".tool");
@@ -232,51 +230,57 @@ try {
   r.ok(count("输入法") === 0 && (await ta.inputValue()) === "输入法还在打字" && (await page.locator("#pending .pend").count()) === 0, `a Send tap mid-composition is ignored: nothing sent when the IME commits, the text stays (${typed().filter((x) => x.includes("输入法")).join("|")})`);
   await ta.fill("");
 
-  // ── a 502 with a body that is no JSON: uncertain; Retry asks once, then delivers once ──
-  let aborted = 0, reject429 = false;
-  await page.route("**/api/sessions/alpha/message", (route) => {
-    if (!aborted++) return route.fulfill({ status: 502, contentType: "text/html", body: "<html>bad gateway" });
-    if (reject429) return route.fulfill({ status: 429, json: { error: "too many (test)" } });
-    return route.continue();
-  });
+  // ── a 502 with a body that is no JSON: "Not sure this was sent", kept, never resent; Edit / Discard only ──
+  const posts = [], dels = [];
+  page.on("request", (q) => { if (q.method() === "POST" && q.url().includes("/api/sessions/alpha/message")) posts.push(q.postDataJSON()?.requestId); if (q.method() === "DELETE" && q.url().includes("/api/sessions/alpha/outbox/")) dels.push(q.url()); });
+  const pend = page.locator("#pending .pend");
+  const pendText = async () => (await pend.textContent().catch(() => "")).trim();
+  const pendButtons = () => pend.locator("button").allTextContents();
+  const storedRows = () => page.evaluate(() => JSON.parse(localStorage.getItem("hadron-m-pending-alpha") || "[]"));
+  await page.route("**/api/sessions/alpha/message", (route) => route.fulfill({ status: 502, contentType: "text/html", body: "<html>bad gateway" }));
   await ta.type("丢失的消息", { delay: 15 });
   await page.locator("#send").tap();
-  const pend = page.locator("#pending .pend");
-  r.ok(await until(async () => (await pend.count()) === 1 && /Not sure this was sent — HTTP 502/.test(await pend.textContent())), "a 502 with an unreadable body → \"Not sure this was sent — HTTP 502\" with Retry");
-  await sleep(1500);
-  r.ok(count("丢失的消息") === 0, "…never resent on its own");
-  await page.reload({ waitUntil: "domcontentloaded" });
-  r.ok(await until(async () => (await pend.count()) === 1 && /Not sure this was sent/.test(await pend.textContent())), "a reload restores the row as \"Not sure this was sent\"");
-  await sleep(1500);
-  r.ok(count("丢失的消息") === 0, "…still not resent on its own");
-  r.ok(await until(async () => (await pend.locator("button", { hasText: "Send again" }).count()) === 1, 8000), "the server's outbox does not hold the id and the conversation does not show it: the button reads \"Send again\"");
-  const asked = [];
-  page.once("dialog", (d) => { asked.push(d.message()); d.dismiss(); });
-  await pend.locator("button", { hasText: "Send again" }).tap();
-  r.ok(await until(async () => asked.length === 1 && /may arrive twice/.test(asked[0]), 5000), `…a tap asks once: "may arrive twice" (${asked.join(" ")})`);
-  await sleep(1000);
-  r.ok(count("丢失的消息") === 0, "…declined: nothing sent");
-  reject429 = true;
-  page.once("dialog", (d) => { asked.push(d.message()); d.accept(); });
-  await pend.locator("button", { hasText: "Send again" }).tap();
-  r.ok(await until(async () => /too many \(test\)/.test(await pend.textContent().catch(() => ""))) && /Not sure this was sent/.test(await pend.textContent()) && (await pend.locator("button", { hasText: "Send again" }).count()) === 1, `Send again refused (429): the row stays "Not sure this was sent" with Send again (${(await pend.textContent().catch(() => "")).trim()})`);
-  reject429 = false;
-  page.once("dialog", (d) => { asked.push(d.message()); d.accept(); });
-  await pend.locator("button", { hasText: "Send again" }).tap();
-  r.ok(await until(() => count("丢失的消息") === 1, 15000) && asked.length === 3, `…Send again asks again; accepted → delivered (${asked.length} asks)`);
-  r.ok(await until(async () => (await pend.count()) === 0), "…and the row goes once recorded");
-  await sleep(1500);
-  r.ok(count("丢失的消息") === 1, "…exactly once");
+  r.ok(await until(async () => (await pend.count()) === 1 && /Not sure this was sent — HTTP 502/.test(await pendText())), "a 502 with an unreadable body → \"Not sure this was sent — HTTP 502\"");
+  r.ok(/Check the conversation/.test(await pendText()) && JSON.stringify(await pendButtons()) === '["Edit","Discard"]', `…it says to check the conversation and offers Edit and Discard only (${await pendText()})`);
   await page.unroute("**/api/sessions/alpha/message");
+  await sleep(1500);
+  r.ok(count("丢失的消息") === 0 && posts.length === 1, "…never resent on its own");
+  // the server answering short of delivery (its outbox says failed) never turns it into "Not delivered"
+  const lostId = (await storedRows()).find((x) => x.text === "丢失的消息")?.id;
+  const failedEntry = { id: lostId, text: "丢失的消息", at: now(), state: "failed", error: "pane gone (test)", deviceId: await page.evaluate(() => localStorage.getItem("hadron-m-device")) };
+  await page.route("**/api/sessions/alpha/outbox", (route) => (route.request().method() === "GET" ? route.fulfill({ json: { outbox: [failedEntry] } }) : route.continue()));
+  await page.route("**/api/sessions", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const res = await route.fetch(), j = await res.json();
+    for (const s of j) if (s.id === "alpha") s.outbox = [failedEntry];
+    return route.fulfill({ response: res, json: j });
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  r.ok(await until(async () => (await pend.count()) === 1 && /pane gone \(test\)/.test(await pendText())), `a reload restores the row and reads the server's failed entry (${await pendText()})`);
+  await sleep(4000);
+  r.ok(/^Not sure this was sent/.test((await pendText()).replace(/^丢失的消息/, "")) && !/Not delivered/.test(await pendText()) && (await storedRows()).find((x) => x.id === lostId)?.state === "uncertain", `…it stays "Not sure this was sent" (${await pendText()})`);
+  r.ok(count("丢失的消息") === 0 && posts.length === 1, "…still not resent");
+  await page.unroute("**/api/sessions/alpha/outbox"); await page.unroute("**/api/sessions");
+  // Edit: the text goes back into the composer (after what is there, a blank line between), the row goes, nothing is POSTed
+  await page.route("**/api/sessions/alpha/outbox/*", (route) => (route.request().method() === "DELETE" ? route.fulfill({ status: 404, json: { error: "unknown entry" } }) : route.continue()));
+  await ta.fill("前面的话");
+  const nDel = dels.length;
+  await pend.locator("button", { hasText: "Edit" }).tap();
+  r.ok(await until(async () => (await pend.count()) === 0) && (await ta.inputValue()) === "前面的话\n\n丢失的消息", `Edit (DELETE answers 404): the text is back in the composer after a blank line, the row is gone (${JSON.stringify(await ta.inputValue())})`);
+  r.ok(await until(() => dels.length === nDel + 1, 3000) && posts.length === 1, `…one DELETE asked, no POST (${dels.length - nDel} deletes, ${posts.length} posts)`);
+  await sleep(1500);
+  r.ok((await pend.count()) === 0 && !(await storedRows()).some((x) => x.id === lostId) && (await ta.inputValue()) === "前面的话\n\n丢失的消息", "…and it stays that way");
+  await page.unroute("**/api/sessions/alpha/outbox/*");
+  await ta.fill("");
 
-  // ── a lost RESPONSE (delivered, the reply never arrives): unsure until the server's outbox confirms it ──
+  // ── a lost RESPONSE (delivered, the reply never arrives): unsure until the server's outbox shows it delivered ──
   let lostResp = 0, blindOutbox = true;
   await page.route("**/api/sessions/alpha/message", async (route) => { if (lostResp++) return route.continue(); await route.fetch(); return route.abort(); });
   await page.route("**/api/sessions/alpha/outbox", (route) => (route.request().method() === "GET" && blindOutbox ? route.abort() : route.continue()));
   await page.route("**/api/sessions", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
     const res = await route.fetch(), j = await res.json();
-    for (const s of j) if (s.id === "alpha") delete s.outbox;
+    if (blindOutbox) for (const s of j) if (s.id === "alpha") delete s.outbox;
     return route.fulfill({ response: res, json: j });
   });
   await ta.type("回复丢失", { delay: 15 });
@@ -284,79 +288,36 @@ try {
   r.ok(await until(() => count("回复丢失") === 1, 15000), "the message reaches claude, its response is lost");
   r.ok(await until(async () => (await items.locator(".msg.user .bubble", { hasText: "回复丢失" }).count()) === 1, 10000), "…claude records it");
   await sleep(3000);
-  r.ok((await pend.count()) === 1 && /Not sure this was sent/.test(await pend.textContent()), `…the conversation alone does not settle an unsure row: it stays "Not sure this was sent" (${(await pend.textContent().catch(() => "")).trim()})`);
+  r.ok((await pend.count()) === 1 && /Not sure this was sent/.test(await pendText()), `…the conversation alone does not settle an unsure row (${await pendText()})`);
+  const nPosts = posts.length;
   blindOutbox = false;
-  await pend.locator("button", { hasText: /Send again|Retry/ }).tap();
-  r.ok(await until(async () => (await pend.count()) === 0, 10000), "…a tap asks the server's outbox, which holds it as handed: the row goes");
+  r.ok(await until(async () => (await pend.count()) === 0, 10000), "…the sessions list's outbox holds it as handed: the row goes, no tap needed");
   await sleep(2000);
-  r.ok(count("回复丢失") === 1, `…typed exactly once (${count("回复丢失")})`);
+  r.ok(count("回复丢失") === 1 && posts.length === nPosts, `…typed exactly once (${count("回复丢失")})`);
   await page.unroute("**/api/sessions/alpha/message"); await page.unroute("**/api/sessions/alpha/outbox"); await page.unroute("**/api/sessions");
 
-  // ── a refused send whose removal is refused (409): the row never sticks on Sending ──
-  let refused = 0, delRefused = 0, letThrough = false;
+  // ── a refused send: "Not delivered — <error>"; Edit with the DELETE aborted still returns the text; Discard ──
   await page.route("**/api/sessions/alpha/message", (route) => {
-    refused++;
-    if (letThrough) return route.continue();
     const id = route.request().postDataJSON().requestId;
     return route.fulfill({ status: 409, json: { error: "pane gone (test)", entry: { id, text: "x", at: now(), state: "failed", error: "pane gone (test)" } } });
   });
-  await page.route("**/api/sessions/alpha/outbox/*", (route) => (route.request().method() === "DELETE" && !delRefused++ ? route.fulfill({ status: 409, json: { error: "this message is being delivered right now" } }) : route.continue()));
+  await page.route("**/api/sessions/alpha/outbox/*", (route) => (route.request().method() === "DELETE" ? route.abort() : route.continue()));
   await ta.type("失败的消息", { delay: 15 });
   await page.locator("#send").tap();
-  r.ok(await until(async () => /Not delivered — pane gone/.test(await pend.textContent().catch(() => ""))), "a refused send → \"Not delivered — <error>\"");
-  await pend.locator("button", { hasText: "Retry" }).tap();
-  await sleep(2500);
-  r.ok(!/Sending/.test(await pend.textContent().catch(() => "")) && await pend.locator("button", { hasText: "Retry" }).count() === 1, `a removal refused with 409 leaves the row answerable (${(await pend.textContent().catch(() => "")).trim()})`);
-  const nPost = refused;
-  await pend.locator("button", { hasText: "Retry" }).tap();
-  await sleep(2500);
-  r.ok(refused === nPost && count("失败的消息") === 0 && (await pend.count()) === 0, `Retry whose removal answers 404 (another tab already retried or discarded it): nothing sent, the row goes (${refused - nPost} posts)`);
-  await ta.type("再试一次", { delay: 15 });
-  await page.locator("#send").tap();
-  r.ok(await until(async () => /Not delivered — pane gone/.test(await pend.textContent().catch(() => ""))), "another refused send");
-  await page.route("**/api/sessions/alpha/outbox/*", (route) => (route.request().method() === "DELETE" ? route.fulfill({ status: 200, json: { ok: true } }) : route.continue()));
-  letThrough = true;
-  await pend.locator("button", { hasText: "Retry" }).tap();
-  r.ok(await until(() => count("再试一次") === 1, 15000) && await until(async () => (await pend.count()) === 0), "Retry with the removal confirmed: sent under a fresh id, recorded");
-  await page.unroute("**/api/sessions/alpha/message"); await page.unroute("**/api/sessions/alpha/outbox/*");
-
-  // ── a reload while Retry's send is in flight: the row is "not sure", never "Not delivered" again ──
-  let first = true;
-  await page.route("**/api/sessions/alpha/message", (route) => {
-    if (!first) return; // Retry's send never answers before the reload
-    first = false;
-    const id = route.request().postDataJSON().requestId;
-    return route.fulfill({ status: 409, json: { error: "pane gone (test)", entry: { id, text: "x", at: now(), state: "failed", error: "pane gone (test)" } } });
-  });
-  await ta.type("重试中刷新", { delay: 15 });
-  await page.locator("#send").tap();
-  r.ok(await until(async () => /Not delivered/.test(await pend.textContent().catch(() => ""))), "a refused send to retry");
-  await page.route("**/api/sessions/alpha/outbox/*", (route) => (route.request().method() === "DELETE" ? route.fulfill({ status: 200, json: { ok: true } }) : route.continue()));
-  await pend.locator("button", { hasText: "Retry" }).tap();
-  r.ok(await until(async () => /Sending/.test(await pend.textContent().catch(() => "")) && await page.evaluate(() => (JSON.parse(localStorage.getItem("hadron-m-pending-alpha") || "[]")).some((x) => x.state === "sending"))), "Retry: removed, stored as sending under a fresh id");
-  await page.reload({ waitUntil: "domcontentloaded" });
-  await page.unroute("**/api/sessions/alpha/message"); await page.unroute("**/api/sessions/alpha/outbox/*");
-  r.ok(await until(async () => (await pend.count()) === 1 && /Send again/.test(await pend.textContent())), `…reloaded mid-send: the row asks before sending again (${(await pend.textContent().catch(() => "")).trim()})`);
-  r.ok(!/Not delivered/.test(await pend.textContent()), "…and does not say Not delivered");
-  await pend.locator("button", { hasText: "Discard" }).tap();
-  r.ok(await until(async () => (await pend.count()) === 0) && count("重试中刷新") === 0, "…discarded, nothing typed");
-
-  // ── Discard: the row goes only once the server confirms ──
-  await page.route("**/api/sessions/alpha/message", (route) => {
-    const id = route.request().postDataJSON().requestId;
-    return route.fulfill({ status: 409, json: { error: "pane gone (test)", entry: { id, text: "x", at: now(), state: "failed", error: "pane gone (test)" } } });
-  });
+  r.ok(await until(async () => /Not delivered — pane gone/.test(await pendText())) && JSON.stringify(await pendButtons()) === '["Edit","Discard"]', `a refused send → "Not delivered — <error>" with Edit and Discard (${await pendText()})`);
+  const postsBefore = posts.length;
+  await pend.locator("button", { hasText: "Edit" }).tap();
+  r.ok(await until(async () => (await pend.count()) === 0) && (await ta.inputValue()) === "失败的消息", `Edit with the DELETE aborted: the text is back in the empty composer, the row is gone (${JSON.stringify(await ta.inputValue())})`);
+  await ta.fill("");
   await ta.type("丢弃的消息", { delay: 15 });
   await page.locator("#send").tap();
-  r.ok(await until(async () => /Not delivered/.test(await pend.textContent().catch(() => ""))), "a refused send to discard");
-  await page.unroute("**/api/sessions/alpha/message");
-  await page.route("**/api/sessions/alpha/outbox/*", (route) => (route.request().method() === "DELETE" ? route.abort() : route.continue()));
-  await pend.locator("button", { hasText: "Discard" }).tap();
-  r.ok(await until(async () => /not discarded/i.test(await page.locator("#toast").textContent())) && (await pend.count()) === 1, "Discard with no answer: the row stays, a toast says it was not discarded");
+  r.ok(await until(async () => /Not delivered/.test(await pendText())), "another refused send");
   await page.unroute("**/api/sessions/alpha/outbox/*");
   await pend.locator("button", { hasText: "Discard" }).tap();
-  r.ok(await until(async () => (await pend.count()) === 0), "Discard answered (404: the server never held it) → the row goes");
-  r.ok(count("丢弃的消息") === 0, "…nothing typed");
+  r.ok(await until(async () => (await pend.count()) === 0) && (await ta.inputValue()) === "", "Discard: the row goes, the composer is untouched");
+  await sleep(1500);
+  r.ok(posts.length === postsBefore + 1 && count("失败的消息") === 0 && count("丢弃的消息") === 0, `…no row action POSTs: only the composer's own send (${posts.length - postsBefore} posts)`);
+  await page.unroute("**/api/sessions/alpha/message");
 
   // ── another tab removed a row: this tab's next save does not bring it back ──
   await page.route("**/api/sessions/alpha/message", (route) => {
@@ -597,18 +558,35 @@ try {
   r.ok(heldN <= 450 && heldN >= 300, `…the held window is capped (${heldN} nodes)`);
   r.ok(top0 !== null && top1 !== null && Math.abs(top1 - top0) < 3, `…the reader's item stays put (${top0} → ${top1})`);
   r.ok(await page.locator("#pill").isVisible(), "…and the pill says there is more below");
-  // reading down to the bottom of the cut window loads the next items, never a jump to the tail
-  const heldNums = async () => [...new Set(((await items.textContent()).match(/ITEM\d+/g) || []).map((x) => Number(x.slice(4))))].sort((x, y) => x - y);
-  const lasts = []; let gapless = true;
-  for (let k = 0; k < 14; k++) {
-    await page.locator("#scroll").evaluate((s) => { s.scrollTop = s.scrollHeight; s.dispatchEvent(new Event("scroll")); });
-    await sleep(1000);
-    const ns = await heldNums();
-    if (!ns.length || ns.some((n, i) => i && n !== ns[i - 1] + 1)) gapless = false;
-    lasts.push(ns[ns.length - 1]);
-    if (lasts[lasts.length - 1] === N) break;
-  }
-  r.ok(lasts[0] < N && gapless && lasts[lasts.length - 1] === N && lasts.every((x, i) => !i || x >= lasts[i - 1]), `…reading down through it loads each next page in order, the tail only at the end (${lasts.join(",")}, gapless ${gapless})`);
+  // reading down to the end of the cut window: "Newer messages not loaded · Jump to latest", no request, no jump;
+  // newer items are not taken in meanwhile; a tap loads the tail, a failed load leaves the row tappable
+  const heldNums = async () => ((await items.textContent()).match(/ITEM\d+/g) || []).map((x) => Number(x.slice(4)));
+  const newer = page.locator("#newer");
+  const convReqs = [];
+  const onReq = (q) => { if (q.url().includes("/api/sessions/dave/conversation")) convReqs.push(new URL(q.url()).searchParams); };
+  page.on("request", onReq);
+  await page.locator("#scroll").evaluate((s) => { s.scrollTop = s.scrollHeight; s.dispatchEvent(new Event("scroll")); });
+  const maxBefore = Math.max(...(await heldNums()));
+  r.ok(await until(() => newer.isVisible(), 3000), "…the cut window ends in \"Newer messages not loaded · Jump to latest\"");
+  const lastTop = () => page.locator("#items > *").last().evaluate((e) => Math.round(e.getBoundingClientRect().top));
+  const st0 = await lastTop();
+  N = 1600; // one more item written meanwhile
+  await sleep(2500);
+  const heldNow = await heldNums(), st1 = await lastTop();
+  r.ok(Math.max(...heldNow) === maxBefore && maxBefore < 1500 && heldNow.length === new Set(heldNow).size, `…newer items are not appended while it is cut (last ${maxBefore} → ${Math.max(...heldNow)}, ${heldNow.length} items, no duplicates)`);
+  r.ok(Math.abs(st1 - st0) < 3 && convReqs.every((p) => p.get("before") === null && (p.get("after") !== null)), `…no jump (${st0} → ${st1}) and no request for other items (${convReqs.map((p) => p.toString()).join(" ; ")})`);
+  r.ok((await newer.textContent()).trim() === "Newer messages not loaded · Jump to latest", "…its text");
+  // a failed tail load
+  let failTail = true;
+  await page.route("**/api/sessions/dave/conversation*", (route) => (failTail && new URL(route.request().url()).searchParams.get("after") === null && new URL(route.request().url()).searchParams.get("before") === null ? route.fulfill({ status: 500, json: { error: "x" } }) : route.fallback()));
+  await newer.tap();
+  await sleep(1500);
+  r.ok((await newer.isVisible()) && (await newer.isEnabled()) && (await newer.textContent()).trim() === "Newer messages not loaded · Jump to latest" && Math.max(...(await heldNums())) === maxBefore, "…a failed tail load leaves the window and the row as they were, tappable");
+  failTail = false;
+  await newer.tap();
+  r.ok(await until(async () => (await heldNums()).includes(N) && !(await newer.isVisible()), 5000), `…a tap loads the tail (ITEM${N}) and the row goes`);
+  r.ok(!(await page.locator("#pill").isVisible()), "…and the pill with it");
+  page.off("request", onReq);
   await page.unroute("**/api/sessions/dave/conversation*");
   await page.locator("#back").tap();
 

@@ -2090,22 +2090,21 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            Done; the app height follows --app-h (visualViewport); follows the tail, "↓ New" pill (44 px) when
 #                            scrolled up, Load earlier anchored on the first visible message and gone once a page (an empty one
 #                            included) says earlier:false; scrolled up while 1500 items arrive the held window stays ≤ 450 nodes with
-#                            the reader's item in place and the pill up, and reading down to the bottom of that cut window loads the
-#                            next 200 items by ord (before=<last+201>) — contiguous, in order, the tail only once nothing follows; an
+#                            the reader's item in place and the pill up; the cut window ends in "Newer messages not loaded · Jump to
+#                            latest": reaching it asks for nothing and moves nothing, newer items are not appended while the window is
+#                            cut, a tap (like the pill) loads the tail, a failed tail load leaves the window and the row tappable; an
 #                            empty conversation, or a complete page of only meta / turn items, "No messages yet" (never acked), readable:false
 #                            "Showing an older copy — transcript unreadable" over the held picture; composer (only ↑ sends; a Send
 #                            tapped during IME composition is ignored: nothing goes when the IME commits, the text stays; local draft) → pending bubble
 #                            kept in localStorage (rows merged by id, written on change) until recorded: a POST answered 502 with an
-#                            unreadable body (or none) is "Not sure this was sent — HTTP 502", still there after a reload and never
-#                            resent; not in the server's outbox nor in the conversation after the send point → "Send again", which
-#                            asks once ("may arrive twice") and sends the same requestId — declined, nothing sent; refused (a JSON 429)
-#                            the row stays "Not sure this was sent" with Send again; an unsure row is never settled by the conversation
-#                            alone (it stays until a tap finds it in the server's outbox — typed once); a refused send (readable 409 +
-#                            failed entry) → Retry DELETEs it (a DELETE 409 leaves the row answerable, never "Sending…"; a 404 — another
-#                            tab retried or discarded it — sends nothing and drops the row), then a fresh id
-#                            persisted as "sending" before the POST (a reload during it → "Not sure this was sent", never Retry);
-#                            a row another tab removed from storage is not written back by this tab's next save; Discard drops the row only on 200/404 (an aborted DELETE → "not discarded",
-#                            row kept); a queued message whose text is already in the conversation is not taken as delivered (only
+#                            unreadable body (or none) is "Not sure this was sent — HTTP 502 … Check the conversation", still there
+#                            after a reload, never resent, and still "Not sure" whatever the outbox reports short of delivery (a
+#                            failed entry included); an unsure row is never settled by the conversation alone, only by the server's
+#                            outbox holding it as handed (typed once); a refused send (readable 409 + failed entry) → "Not delivered —
+#                            <error>"; both offer only Edit (the text back into the composer, after its text with a blank line) and
+#                            Discard (the composer untouched), each removing the row at once whatever its best-effort DELETE answers
+#                            (404, aborted); no row action POSTs; a row another tab removed from storage is not written back by this
+#                            tab's next save; a queued message whose text is already in the conversation is not taken as delivered (only
 #                            handed rows, matched against items recorded after the send, each claimed once); the permission card
 #                            (claude-m34.sh) answered by a tap, "Answered · waiting…" bound to the showing (key@at), the answer POST carries that `at`, a stale card's
 #                            409 repaints, the folder-trust card shows the folder, its text and both choices; WebFetch (fixture W)

@@ -242,8 +242,9 @@ function applyPage(c, data, fromCursor) {
 }
 // Following the tail, only the newest LIVE_MAX items are held. Scrolled up,
 // items more than 50 above the reader go first; past HELD_MAX the newest are
-// cut too (tailCut: no more are taken in, and reaching the bottom refetches
-// the tail). The sig and expansion caches are pruned with them.
+// cut too (tailCut: no newer items are taken in; the list ends in "Newer
+// messages not loaded · Jump to latest"). The sig and expansion caches are
+// pruned with them.
 function readerOrd(c) {
   const top = scroller.getBoundingClientRect().top;
   const n = [...$("items").children].find((x) => x.getBoundingClientRect().bottom > top);
@@ -268,21 +269,6 @@ function trimWindow(c) {
   for (const k of c.toolOpen) if (!tools.has(k)) c.toolOpen.delete(k);
   if (start) c.earlier = true;
   c.dirty = true;
-}
-// The reader reached the bottom of a cut window: the next PAGE items after it
-// are loaded (by ord, so none is skipped); only when nothing follows does the
-// picture start again from the tail.
-async function atTail() {
-  const c = conv, l = c?.tailCut && !c.fwd ? lastOrd(c) : null;
-  if (l === null) return;
-  c.fwd = true;
-  try {
-    const data = await getJson(`/api/sessions/${enc(c.id)}/conversation?before=${l + PAGE + 1}&limit=${PAGE}`);
-    if (conv !== c || data.generation !== c.generation || data.conversationId !== c.conversationId) return;
-    const next = (data.items || []).filter((it) => it.ord > l);
-    if (!next.length) { resetConv(c, c.conversationId); refreshNow(); return; }
-    putItems(c, next); trimWindow(c); renderItems();
-  } catch {} finally { c.fwd = false; }
 }
 async function pollConv() {
   const c = conv; if (!c) return;
@@ -423,9 +409,28 @@ $("items").addEventListener("click", (e) => {
 const scroller = $("scroll");
 let atBottom = true, unseen = false;
 const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
-scroller.addEventListener("scroll", () => { atBottom = nearBottom(); if (atBottom && unseen) { unseen = false; $("pill").hidden = true; } if (atBottom) atTail(); else if (conv) conv.tailSince = 0; maybeAck(); }, { passive: true });
-function toBottom() { scroller.scrollTop = scroller.scrollHeight; atBottom = true; unseen = false; $("pill").hidden = true; atTail(); }
-$("pill").addEventListener("click", toBottom);
+scroller.addEventListener("scroll", () => { atBottom = nearBottom(); if (atBottom && unseen && !conv?.tailCut) { unseen = false; $("pill").hidden = true; } if (!atBottom && conv) conv.tailSince = 0; maybeAck(); }, { passive: true });
+function toBottom() { scroller.scrollTop = scroller.scrollHeight; atBottom = true; unseen = false; $("pill").hidden = true; }
+// A cut window is left only by a tap (the pill or the row at its end): the
+// tail is loaded and replaces the picture; a failed load leaves it as it was.
+async function jumpToLatest() {
+  const c = conv, b = $("newer");
+  if (!c?.tailCut) { toBottom(); return; }
+  if (b.dataset.busy) return;
+  b.dataset.busy = "1"; b.textContent = "Loading…";
+  try {
+    const data = await getJson(`/api/sessions/${enc(c.id)}/conversation?limit=${PAGE}`);
+    if (conv === c) ok("c");
+    if (conv === c && data.conversationId && !data.reason) {
+      resetConv(c, data.conversationId); applyPage(c, data, false);
+      c.complete = data.complete !== false; c.okAt = Date.now();
+      renderItems(); toBottom();
+    }
+  } catch { toast("Could not load the latest messages"); }
+  delete b.dataset.busy; b.textContent = "Newer messages not loaded · Jump to latest";
+}
+$("pill").addEventListener("click", jumpToLatest);
+$("newer").addEventListener("click", jumpToLatest);
 // The composer growing, the permission card appearing, a reply's layout
 // settling (content-visibility) — none of them scrolls; follow them here.
 new ResizeObserver(() => { if (openId && atBottom) toBottom(); }).observe($("items"));
@@ -449,6 +454,7 @@ function renderItems(quiet) {
     const units = buildUnits(c, working);
     const { fresh, changed } = reconcile($("items"), units, c.nodes, renderUnit);
     $("earlier").hidden = !c.earlier;
+    $("newer").hidden = !c.tailCut;
     const empty = $("empty");
     c.unitCount = units.length; // meta / turn items draw nothing: a page of only those is empty
     empty.hidden = units.length > 0;
@@ -497,9 +503,6 @@ function renderChrome() {
   const st = s ? stateOf(s) : { label: "", cls: "idle" }, sub = $("sub");
   sub.hidden = !st.label;
   sub.textContent = st.label; sub.className = `st-${st.cls}`;
-  const pct = s?.context?.pct, ring = $("ring");
-  ring.hidden = !Number.isFinite(pct);
-  if (Number.isFinite(pct)) { ring.querySelector(".ring-fg").style.strokeDasharray = `${Math.min(100, pct)} 100`; $("ring-n").textContent = String(Math.round(pct)); ring.setAttribute("aria-label", `context ${pct}% used`); ring.classList.toggle("hot", pct >= 80); }
   renderSendStop();
 }
 
@@ -540,32 +543,34 @@ $("stop").addEventListener("click", async () => {
   refreshNow();
 });
 
-// Pending messages (this device). A requestId is replayed only while the
-// server still holds the entry in its outbox (handed entries are forgotten
-// after 15 min), so a send whose outcome is unknown keeps its id and asks
-// before it goes again: nothing is resent on its own. A fresh id is used only
-// after a confirmed failure. Rows are kept in localStorage (merged by id with
-// what other tabs stored) so a reload shows them again, never resent.
-//   row: {id, text, at, srvAt, state, error, handedAt, ord0, server, stale, gone, t}
-//   state = what the server said (sending|queued|handed|failed|uncertain);
-//   gone  = an uncertain row the server's outbox no longer holds;
-//   busy  = a request of ours is in flight (separate: a row never sticks on Sending)
+// Pending messages (this device). A message is POSTed once, from the composer;
+// nothing is ever sent again from a row. A row whose outcome is unclear is
+// "Not sure this was sent" and stays so (only the conversation or the server's
+// outbox showing it delivered removes it); one the server refused in full is
+// "Not delivered". Both offer Edit (the text back into the composer) and
+// Discard; either drops the row here and asks the server, once and without
+// waiting, to drop its outbox entry. Rows are kept in localStorage (merged by
+// id with what other tabs stored) so a reload shows them again.
+//   row: {id, text, at, srvAt, state, unsure, error, handedAt, ord0, stale, t}
+//   state  = what the server said (sending|queued|handed|failed|uncertain);
+//   unsure = the row was "not sure" once: a later failure reads "not sure" too;
+//   busy   = the POST is in flight (separate: a row never sticks on Sending)
 const pending = new Map(); // agentId → rows
 const pendNodes = new Map();
-const busy = new Set(); // row ids with a request in flight
+const busy = new Set(); // row ids with a POST in flight
 const dropped = new Set(); // row ids this tab removed (never merged back)
 const written = new Map(); // agentId → what was last stored
 const newId = () => `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const deviceId = (() => { try { let d = localStorage.getItem("hadron-m-device"); if (!d) { d = `m-${Math.random().toString(36).slice(2, 10)}`; localStorage.setItem("hadron-m-device", d); } return d; } catch { return "m-phone"; } })();
 const pendKey = (id) => `hadron-m-pending-${id}`;
-const ROW_KEYS = ["id", "text", "at", "srvAt", "state", "error", "handedAt", "ord0", "server", "stale", "gone"];
+const ROW_KEYS = ["id", "text", "at", "srvAt", "state", "unsure", "error", "handedAt", "ord0", "stale"];
 const seen = new Map(); // agentId → row ids last found in storage
 const storedIds = (id) => { const v = store.get(pendKey(id)); return new Set(Array.isArray(v) ? v.map((r) => r?.id) : []); };
 function rowsOf(id) {
   if (!pending.has(id)) {
     const saved = store.get(pendKey(id));
     seen.set(id, storedIds(id));
-    pending.set(id, (Array.isArray(saved) ? saved : []).filter((r) => r && r.id).map((r) => ({ ...r, state: r.state === "sending" ? "uncertain" : r.state, server: r.state === "sending" ? false : r.server, t: 0 })));
+    pending.set(id, (Array.isArray(saved) ? saved : []).filter((r) => r && r.id).map((r) => (r.state === "sending" ? { ...r, state: "uncertain", unsure: true, t: 0 } : { ...r, t: 0 })));
   }
   return pending.get(id);
 }
@@ -581,22 +586,24 @@ function savePending(id) {
   seen.set(id, storedIds(id));
 }
 function dropRow(agent, row) { dropped.add(row.id); pending.set(agent, rowsOf(agent).filter((x) => x !== row)); savePending(agent); }
+function setState(row, state, error) {
+  if (state === "uncertain") row.unsure = true;
+  row.state = state === "failed" && row.unsure ? "uncertain" : state;
+  row.error = error || null;
+}
 function applyEntry(row, e) {
-  Object.assign(row, { state: e.state, error: e.error || null, handedAt: e.handedAt || row.handedAt || null, server: e.state === "uncertain", stale: !!e.stale, gone: false });
+  setState(row, e.state, e.error);
+  Object.assign(row, { handedAt: e.handedAt || row.handedAt || null, stale: !!e.stale });
   if (e.at) { row.at = e.at; row.srvAt = true; }
 }
-async function outboxOf(agent) {
-  const o = await getJson(`/api/sessions/${enc(agent)}/outbox`);
-  return Array.isArray(o.outbox) ? o.outbox : [];
-}
-// Re-read the server's outbox: rows of ours take its state; on open, entries
+// On open, re-read the server's outbox: rows of ours take its state; entries
 // this device made that are not held here (another tab, a cleared store) are adopted.
-async function refreshOutbox(agent, adopt) {
+async function refreshOutbox(agent) {
   let list;
-  try { list = await outboxOf(agent); } catch { return; }
+  try { const o = await getJson(`/api/sessions/${enc(agent)}/outbox`); list = Array.isArray(o.outbox) ? o.outbox : []; } catch { return; }
   const rows = rowsOf(agent);
   for (const row of rows) { const e = list.find((x) => x.id === row.id); if (e && !busy.has(row.id)) applyEntry(row, e); }
-  if (adopt) for (const e of list) if (e.deviceId === deviceId && !dropped.has(e.id) && !rows.some((r) => r.id === e.id)) { const r = { id: e.id, text: e.text, t: 0 }; applyEntry(r, e); rows.push(r); }
+  for (const e of list) if (e.deviceId === deviceId && !dropped.has(e.id) && !rows.some((r) => r.id === e.id)) { const r = { id: e.id, text: e.text, t: 0 }; applyEntry(r, e); rows.push(r); }
   savePending(agent);
   if (openId === agent) renderPending();
 }
@@ -615,74 +622,31 @@ function send() {
 // message was not taken; anything else — no answer, a body that broke off, a
 // 5xx from a proxy — is "not sure".
 async function post(agent, row) {
-  if (busy.has(row.id)) return;
-  const unsure = row.state === "uncertain";
-  busy.add(row.id); row.state = "sending"; row.error = null; row.gone = false; renderPending(true);
-  let r = null, entry = null;
+  busy.add(row.id); renderPending(true);
+  let r = null;
   try {
     try { r = await api(`/api/sessions/${enc(agent)}/message`, { method: "POST", body: { text: row.text, requestId: row.id, when: "auto", deviceId }, timeout: 20000 }); } catch {}
-    entry = r?.data?.entry || null;
-    if (!entry) { try { entry = (await outboxOf(agent)).find((e) => e.id === row.id) || null; } catch {} }
+    const entry = r?.data?.entry;
     if (entry) applyEntry(row, entry);
-    else if (r && !r.lost && r.data && r.status >= 400 && r.status < 500) Object.assign(row, { state: unsure ? "uncertain" : "failed", gone: unsure, error: r.data?.error || `HTTP ${r.status}`, server: false }); // an earlier copy may still have landed
-    else Object.assign(row, { state: "uncertain", server: false, error: r && !r.ok ? `HTTP ${r.status}` : null });
+    else if (r && !r.lost && r.data && r.status >= 400 && r.status < 500) setState(row, "failed", r.data.error || `HTTP ${r.status}`);
+    else setState(row, "uncertain", r && !r.ok ? `HTTP ${r.status}` : null);
   } finally {
     busy.delete(row.id); row.t = Date.now(); savePending(agent);
     if (openId === agent) renderPending();
     refreshNow();
   }
 }
-const TWICE = "Hadron cannot tell whether the agent got this — it may arrive twice. Send it again?";
-async function retry(agent, row) {
-  if (busy.has(row.id)) return;
-  if (row.state === "uncertain" && !row.server) {
-    // the outcome is unknown: the server's outbox still holding the id settles
-    // it; gone, only the user can say whether to send it again
-    busy.add(row.id); renderPending();
-    let list = null;
-    try { list = await outboxOf(agent); } catch { toast("Could not reach the server"); }
-    busy.delete(row.id);
-    const e = list?.find((x) => x.id === row.id);
-    if (e) { applyEntry(row, e); savePending(agent); renderPending(); return; }
-    if (!list) { renderPending(); return; }
-    row.gone = true; savePending(agent); renderPending();
-    if (confirm(TWICE)) post(agent, row);
-    return;
+// Edit and Discard: the row goes here at once; the server is asked to drop its
+// entry, and whatever it answers changes nothing for the user.
+function removeRow(agent, row, edit) {
+  if (edit) {
+    const cur = input.value.replace(/\s+$/, "");
+    input.value = cur ? `${cur}\n\n${row.text}` : row.text;
+    try { localStorage.setItem(draftKey(agent), input.value); } catch {}
+    autosize(); renderSendStop();
   }
-  // the server holds a failed entry, or one it recorded as uncertain (the
-  // paste may have landed): remove it, then send under a fresh id. A 404 means
-  // it was removed elsewhere (another tab retried or discarded it): nothing is
-  // sent, the row goes and the outbox is read again.
-  if (row.server && !confirm(TWICE)) return;
-  if (row.srvAt) {
-    busy.add(row.id); renderPending();
-    let st = 0;
-    try { st = (await api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 })).status; } catch {}
-    busy.delete(row.id);
-    if (st === 404) { toast("Already retried or removed elsewhere"); dropRow(agent, row); }
-    else if (st === 409) toast("This message is being delivered right now");
-    else if (st < 200 || st > 299) toast(st ? `Could not retry (HTTP ${st})` : "Could not reach the server");
-    if (st < 200 || st > 299) { await refreshOutbox(agent, st === 404); renderPending(); return; }
-  }
-  dropped.add(row.id);
-  Object.assign(row, { id: newId(), at: new Date().toISOString(), srvAt: false, server: false, state: "sending", error: null, gone: false, ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : row.ord0 });
-  savePending(agent); // stored as sending before it is sent: a reload makes it "not sure"
-  post(agent, row);
-}
-// The row goes only once the server confirms the entry is cancelled or was
-// never there; otherwise it stays with the reason.
-async function discard(agent, row) {
-  if (busy.has(row.id)) return;
-  busy.add(row.id); renderPending();
-  let ok = false;
-  try {
-    const r = await api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 });
-    ok = r.ok || r.status === 404;
-    if (r.status === 409) toast("This message is being delivered right now");
-    else if (!ok) toast(`Not discarded (HTTP ${r.status})`);
-  } catch { toast("Could not reach the server — not discarded"); }
-  busy.delete(row.id);
-  if (ok) dropRow(agent, row);
+  dropRow(agent, row);
+  api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 }).catch(() => {});
   renderPending();
 }
 // A handed row is seen once the conversation records it: a user item with the
@@ -704,8 +668,8 @@ function observed(c, row) {
 }
 // Follow this device's rows: the sessions list's outbox moves queued → handed;
 // a queued or handed row the outbox no longer holds was cancelled or delivered
-// long ago; a sending or uncertain one is "not sure" with Send again; the
-// conversation recording a handed row removes it.
+// long ago; a sending one it does not hold is "not sure"; the conversation
+// recording a handed row removes it.
 function syncPending() {
   if (!openId) return;
   const agent = openId, s = sess(agent), rows = rowsOf(agent), wire = s?.outbox || [];
@@ -717,7 +681,7 @@ function syncPending() {
     if (seen || (!w && fresh && (row.state === "queued" || row.state === "handed"))) {
       if (w) api(`/api/sessions/${enc(agent)}/outbox/${enc(row.id)}`, { method: "DELETE" }).catch(() => {});
       dropRow(agent, row);
-    } else if (!w && fresh && (row.state === "sending" || row.state === "uncertain")) Object.assign(row, { state: "uncertain", server: false, gone: true });
+    } else if (!w && fresh && row.state === "sending") setState(row, "uncertain", row.error);
   }
   savePending(agent);
   renderPending();
@@ -727,19 +691,20 @@ function renderPending(follow) {
   const rows = openId ? rowsOf(openId) : [];
   const units = rows.map((r) => {
     const b = busy.has(r.id), slow = r.state === "handed" && r.t && Date.now() - r.t > 20000;
-    return { key: r.id, row: r, b, slow, sig: `${r.id}|${r.state}|${r.error}|${slow}|${b}|${r.stale}|${r.gone}` };
+    return { key: r.id, row: r, b, slow, sig: `${r.id}|${r.state}|${r.error}|${slow}|${b}|${r.stale}` };
   });
   const was = atBottom;
   const fr = reconcile($("pending"), units, pendNodes, (u) => {
     const r = u.row, w = el("div", `msg user pend st-${u.b ? "sending" : r.state}`);
     w.appendChild(el("div", "bubble", r.text));
     const meta = el("div", "pend-meta");
-    const label = u.b ? "Sending…" : r.stale ? "Written for an earlier conversation" : u.slow ? "Sent · not in the conversation yet" : (r.server ? "Not sure the agent got this" : LABEL[r.state] || r.state) + (r.error ? ` — ${r.error}` : "");
+    let label = u.b ? "Sending…" : r.stale ? "Written for an earlier conversation" : u.slow ? "Sent · not in the conversation yet" : (LABEL[r.state] || r.state) + (r.error ? ` — ${r.error}` : "");
+    if (!u.b && !r.stale && r.state === "uncertain") label += ". Check the conversation before sending it again";
     meta.appendChild(el("span", "", label));
     if (!u.b && (r.state === "failed" || r.state === "uncertain" || r.stale)) {
-      if (!r.stale) { const a = el("button", "link", r.gone ? "Send again" : "Retry"); a.type = "button"; a.addEventListener("click", () => retry(openId, r)); meta.appendChild(a); }
-      const d = el("button", "link", "Discard"); d.type = "button"; d.addEventListener("click", () => discard(openId, r));
-      meta.appendChild(d);
+      for (const [name, edit] of [["Edit", true], ["Discard", false]]) {
+        const a = el("button", "link", name); a.type = "button"; a.addEventListener("click", () => removeRow(openId, r, edit)); meta.appendChild(a);
+      }
     }
     w.appendChild(meta);
     return w;
@@ -868,7 +833,7 @@ function openConv(id, push) {
     input.value = draft;
   }
   $("list-screen").hidden = true; $("conv-screen").hidden = false;
-  if (fresh) { autosize(); refreshOutbox(id, true); } // measured once the screen is shown
+  if (fresh) { autosize(); refreshOutbox(id); } // measured once the screen is shown
   renderChrome(); renderItems(); renderPending(); renderCard();
   refreshNow();
 }
