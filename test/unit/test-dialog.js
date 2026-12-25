@@ -286,6 +286,53 @@ console.log("1b. claude's composer — text in the box and its footer are never 
   }
 }
 
+console.log("1c. verdict, card and keystroke gates agree (review 2026-12-25)");
+{
+  // detectState's verdict, the card (its `dialog`) and the two gates every
+  // keystroke path asks (claudeDialogHold, liveDialog) are one judgement: a
+  // "Needs input" verdict holds paste / Enter / Escape and liveDialog returns
+  // its card (same key); any other verdict has no card and no hold.
+  const R = "─".repeat(40);
+  const PAD = ["❯ earlier prompt", "", "● Earlier reply.", ""];
+  const agree = (L) => {
+    const s = detectState(L), h = claudeDialogHold(L), d = liveDialog(L);
+    if (s.state === "blocked" && s.dialog) return h === "Needs input" && !!d && d.key === s.dialog.key;
+    if (s.state === "blocked" && s.blockReason === "Needs input") return h === "Needs input";
+    return !s.dialog && h === null && d === null; // an API-error block (Usage limit) is left by typing
+  };
+  const quoted = ["● The captured menu looks like this:", "  ❯ 1. Yes", "    2. No", "  Esc to cancel"];
+  const cases = [
+    // [name, lines, state, substatus | null, options | undefined, "bare"]
+    // "bare": not read under an earlier exchange — with no box drawn, the
+    // earlier "❯ earlier prompt" row is taken for the prompt and the quoted
+    // menu under it reads as the question (as it did before this review).
+    ["a picker right under a \"❯ /x\" box, no hint row", [R, "❯ /x", R, "❯ 1. Red", "  2. Green", "  3. Blue"], "blocked", null, 3],
+    ["a numbered dialog between two rules, \"❯ 2.\" selected, no hint row", ["Do you want to proceed?", R, "  1. Yes", "❯ 2. No", R], "blocked", null, 2],
+    ["…with a statusline under its lower rule", ["Do you want to proceed?", R, "  1. Yes", "❯ 2. No", R, "  Opus 4.8  |  ctx 58%"], "blocked", null, 2],
+    ["a numbered draft in the box, a task row naming \"ctrl+g\" under it", [R, "❯ 1. fix the parser", "  2. add tests", R, "  ◯ investigate ctrl+g binding 2/3 agents done"], "working", "agents"],
+    ["a quoted menu with a thinking row under it", [...quoted, "", "✢ Thinking… (12s · 856 tokens)"], "working", "thinking", undefined, "bare"],
+    ["a quoted menu, a rule, then a running Bash", [...quoted, R, "● Bash(sleep 60)", "  ⎿  Running… (4s · timeout 2m)"], "working", "tool", undefined, "bare"],
+    ["a numbered draft with a blank row in the box", [R, "❯ 1. fix the parser", "", "  2. add tests", R], null, null],
+    ["an old ❯ prompt above a running tool, the live box's lower rule not drawn", [R, "❯ run the tests", "", "● Bash(npm test)", "  ⎿  Running… (3s)", R, "❯ "], "working", "tool"],
+    ["a banner over a box whose borders wrapped", ["  2 local agents still running", "─".repeat(32), "─".repeat(13), "❯ ", "─".repeat(32), "─".repeat(13)], "working", "agents"],
+    ["a background wait over a box whose borders wrapped", ["  Waiting for 2 background agents to finish", "─".repeat(32), "─".repeat(13), "❯ ", "─".repeat(32), "─".repeat(13)], "working", "agents"],
+    ["a session limit right over a labelled top border", ["● You've hit your session limit · resets 4:50pm (UTC)", "──── refactor-auth ────────────────", "❯ ", "───────────────────────────────────"], "blocked", null],
+    ["a \"* item…\" bullet above the turn's \"Worked for\" row", ["● Here is the remaining checklist:", "* Deploy to staging…", "✻ Worked for 4s · done 6:01 PM", R, "❯ ", R], null, null],
+  ];
+  for (const [name, L0, state, sub, nopts, bare] of cases) for (const [tag, L] of [["", L0], ...(bare ? [] : [[" (under an earlier exchange)", [...PAD, ...L0]]])]) {
+    const s = detectState(L);
+    const okState = s.state === state && (sub === null || s.substatus?.type === sub) && (nopts === undefined || s.dialog?.options.length === nopts);
+    ok(okState && agree(L), `${name}${tag}: ${state}${sub ? `/${sub}` : ""}${nopts ? ` with ${nopts} options` : ""}, gates agree (got ${s.state}/${s.substatus?.type ?? "-"}${s.dialog ? ` card ${s.dialog.options.length}` : ""}, hold ${claudeDialogHold(L)}, live ${liveDialog(L) ? "card" : "null"})`);
+  }
+  // The card's key is the one liveDialog (the answer route) computes: two
+  // options that differ only past the row clip (MAX_ROW) are two dialogs.
+  const mk = (c) => ["Do you want to proceed?", " ❯ 1. Yes", "   2. " + "e\u0301".repeat(500) + c, " Esc to cancel"];
+  const [a, b] = [mk("A"), mk("B")];
+  const [da, db] = [detectState(a).dialog, detectState(b).dialog];
+  ok(da && db && da.key !== db.key && da.key === liveDialog(a)?.key && db.key === liveDialog(b)?.key,
+    `options differing only past the row clip: detectState keys ${da?.key} / ${db?.key} differ and equal liveDialog's`);
+}
+
 // ── the real boundary ──
 const PORT = await new Promise((res, rej) => {
   const srv = createServer(); srv.on("error", rej);

@@ -498,7 +498,6 @@ function underToolCall(lines, i) {
 // reply's continuation line quoting the words, a lone reply line, and a draft typed
 // into the box (rows below that border) never match.
 const SUB_LIMIT_RE = /^[●⏺]\uFE0F? ?You've hit your (?:(?:session|5-hour|Fable|Opus|Sonnet|usage) )?limit(?: ·|$)/;
-const RULE_RE = /^\s*─{8,}\s*$/;
 const TURN_TIME_RE = /^[✻✶✢✳✽] \p{Lu}\p{Ll}+ for \d+(?:\.\d+)?[smh](?: \d+[sm])*\s*$/u;
 const AGENT_DONE_ROW_RE = /^[⏺●]\uFE0F?\s+Agent ".+" finished · /;
 const SHELLS_ROW_RE = /^\s+⎿\s+\d+ background shells?(?:\s+\(.*\))?\s*$/;
@@ -507,8 +506,8 @@ function lastAboveComposer(lines, j) {
   while (j < lines.length && BETWEEN_LIMIT_AND_BOX(lines[j])) j++;
   if (j >= lines.length) return false;
   if (/^❯/.test(lines[j])) return true;
-  if (!RULE_RE.test(lines[j])) return false;
-  while (j < lines.length && RULE_RE.test(lines[j])) j++; // a border wider than the pane wraps onto a second row
+  if (!isRuleRow(lines[j].trim())) return false; // the box's top border, a label on it too ("──── name ────")
+  while (j < lines.length && isRuleRow(lines[j].trim())) j++; // a border wider than the pane wraps onto a second row
   return j < lines.length && /^❯/.test(lines[j]);
 }
 function findApiError(lines) {
@@ -689,7 +688,8 @@ const clampPct = (n) => Math.max(0, Math.min(100, n));
 const DIALOG_CHROME_RE = /\(shift\+tab to cycle\)|^\s*(?:⏵⏵|⏸)\s|\bctx \[|\s\|\s|^\s*↑\/↓ to select · Enter to view/;
 // Is the parsed dialog the last thing on the pane? Its hint row or an option is
 // the bottom row, or the bottom rows are claude's chrome under it: up to 4 rows
-// under a solid rule (the statusline is the operator's own text), or
+// under a solid rule (the statusline is the operator's own text, but a tool
+// call "● Bash(…)" or its "⎿" result row is transcript), or
 // chrome-shaped rows with no rule. A ❯ or "!" row in that chrome is a composer
 // (a draft the input box encloses never reaches here: parseDialog drops it).
 function dialogAtBottom(rawLines, dialog) {
@@ -708,6 +708,7 @@ function dialogAtBottom(rawLines, dialog) {
   while (t !== null && !rule && !isDialogRow(t)) {
     if (isRuleRow(t)) rule = true;
     else if (/^[❯!]/.test(t) || ++rows > 4) return false; // a composer (❯, or bash mode's "!")
+    else if (TOOL_CALL_RE.test(t) || /^⎿\s/.test(t)) return false; // a tool call and its result: transcript
     else chrome.push(t);
     i--; t = up();
   }
@@ -722,17 +723,28 @@ function dialogAtBottom(rawLines, dialog) {
 // no dialog: typing at claude's prompt is how it is left. Shared by every
 // path that types into a claude pane: the outbox, legacy /message, the review
 // trigger, autostart — before the paste and again before the Enter.
-// With claude's composer on screen no dialog is up (server/composer.js): the
-// text in the box and its footer are never read as one.
+// The hold is detectState's own verdict, so state, card and what may be typed
+// agree: the text in claude's composer and its footer are never a dialog
+// (server/composer.js), a picker drawn under the box is one.
 export function claudeDialogHold(lines) {
-  if (findComposer(lines)) return null;
-  const d = parseDialog(lines);
-  if (d && dialogAtBottom(lines, d)) return "Needs input";
   const snap = detectState(lines);
   return snap.state === "blocked" && snap.blockReason === "Needs input" ? "Needs input" : null;
 }
 
+// The dialog on screen, as the card shows it: detectState's `dialog` when it
+// reads the pane as blocked on input, else null. The answer route compares the
+// card's key with this one (re-exported by server/composer.js).
+export function liveDialog(lines) {
+  const snap = detectState(lines);
+  return snap.state === "blocked" && snap.blockReason === "Needs input" && snap.dialog ? snap.dialog : null;
+}
+
 export function detectState(rawLines, opts = {}) {
+  // parseDialog clips rows itself and hashes the dialog's key over the rows as
+  // captured: it gets them unclipped, so two options that differ only past the
+  // clip are two keys (the same key liveDialog / the answer route computes).
+  const captured = rawLines;
+  const dialogOf = () => parseDialog(captured);
   rawLines = clipRows(rawLines); // see server/pane-rows.js
   // ── Step 0: Alt-screen (full-screen TUI) short-circuit ──
   // When the pane is in the alternate screen buffer, it's a full-screen TUI
@@ -775,7 +787,7 @@ export function detectState(rawLines, opts = {}) {
   const composer = findComposer(rawLines);
   const blk = optionBlock(rawLines);
   const listInComposer = !!composer && !!blk && blk.start > composer.top && blk.start < composer.bottom;
-  const bottomDialog = listInComposer ? null : parseDialog(rawLines);
+  const bottomDialog = listInComposer ? null : dialogOf();
   if (bottomDialog && dialogAtBottom(rawLines, bottomDialog)) return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: bottomDialog };
 
   // ── Step 2: The input box ──
@@ -783,7 +795,10 @@ export function detectState(rawLines, opts = {}) {
   // with a rule within 2 rows above it and a rule below it. Without one (a
   // narrow or partial capture), the lowest ❯ row that is not a numbered
   // selection is the prompt, and the box is bounded by the rules around it.
-  const box = listInComposer ? { promptIdx: composer.prompt, top: composer.top, chromeFrom: composer.bottom + 1 } : findBox(rawLines, end);
+  // The composer's box is the box when the list is in it, and when its ❯ row
+  // is itself a numbered draft ("❯ 1. fix …"), which findBox never takes.
+  const boxFromComposer = !!composer && (listInComposer || SELECTION_PROMPT_RE.test(rawLines[composer.prompt].trim()));
+  const box = boxFromComposer ? { promptIdx: composer.prompt, top: composer.top, chromeFrom: composer.bottom + 1 } : findBox(rawLines, end);
   const promptIdx = box.promptIdx;
   const hasPrompt = promptIdx >= 0;
   // "tail": the last 15 drawn rows, used for the retry / blocked checks.
@@ -849,10 +864,13 @@ export function detectState(rawLines, opts = {}) {
   // composer is gone while claude asks).
   const inDraft = (i) => !!blk && blk.inBox && i >= blk.start && i <= blk.end;
   const inComposer = (i) => !!composer && i > composer.top && i < composer.bottom;
-  for (let i = Math.max(0, end - 5); i < end; i++) {
+  // A question sits under the turn's spinner row, never above it: a list or
+  // a dialog phrase above the stale candidate's row is the reply quoting one.
+  const spinnerAt = staleWorking ? rawLines.lastIndexOf(staleWorking.evidence) : -1;
+  for (let i = Math.max(0, end - 5, spinnerAt + 1); i < end; i++) {
     const line = rawLines[i];
     if (SELECTION_PROMPT_RE.test(line.trim()) && !inDraft(i) && !inComposer(i) && !(hasPrompt && i < promptIdx)) {
-      return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: parseDialog(rawLines) };
+      return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: dialogOf() };
     }
   }
   // 4b. Permission / input dialogs — `dialog` is the parsed card (server/dialog.js),
@@ -863,10 +881,10 @@ export function detectState(rawLines, opts = {}) {
   // claude's status footer ("· 2 shells · 1 local agent") is the question.
   // A draft the input box encloses (a menu quoted under the composer's row, the
   // hint row with it) is the box's text: only the rows under the box are read.
-  const liveFrom = (i) => tail.slice(Math.max(0, i + 1 - tailBase));
+  const liveFrom = (i) => tail.slice(Math.max(0, Math.max(i, spinnerAt) + 1 - tailBase));
   const draftBox = hasPrompt && !!blk && blk.inBox && blk.start >= promptIdx && blk.end < box.chromeFrom;
-  if (WAITING_INPUT_RE.test((composer ? liveFrom(composer.bottom) : hasPrompt ? liveFrom(draftBox ? box.chromeFrom - 1 : promptIdx) : tail).join("\n"))) {
-    return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: parseDialog(rawLines) };
+  if (WAITING_INPUT_RE.test((composer ? liveFrom(composer.bottom) : hasPrompt ? liveFrom(draftBox ? box.chromeFrom - 1 : promptIdx) : liveFrom(tailBase - 1)).join("\n"))) {
+    return { state: "blocked", blockReason: "Needs input", substatus: null, dialog: dialogOf() };
   }
 
   // ── Step 5: Background work, then the stale candidate ──
@@ -991,9 +1009,13 @@ export function staleLabel(snap) {
   return snap.evidence.trim().replace(/^\S+\s+/, "").replace(/\s*\(.*$/, "").trim() || null;
 }
 
+// A finished turn's row ("✻ Worked for 4s", "· done 6:01 PM" after it): a
+// spinner-shaped row above it is history, or a reply's "* item…" bullet.
+const TURN_DONE_ROW_RE = /^[✻✶✢✳✽] \p{Lu}\p{Ll}+ for \d+(?:\.\d+)?[smh](?: \d+[sm])*(?: · done \d{1,2}:\d{2}(?: [AP]M)?)?\s*$/u;
 function staleIndicator(above, hasPrompt) {
   for (let i = above.length - 1; i >= 0; i--) {
     const line = above[i];
+    if (TURN_DONE_ROW_RE.test(line.trim())) return null;
     const pm = line.match(PROPAGATING_RE);
     if (pm) {
       const info = pm[1];
@@ -1039,7 +1061,9 @@ const COMPOSER_ROW = (t) => PROMPT_ROW(t) || t === "!" || /^!\s/.test(t);
 //                2 rows above it and a rule row below it (within 30 rows — a
 //                multi-line draft); a ❯ row under the box (the footer's task
 //                list takes the mark) or above it (an old prompt in the
-//                transcript) is not the composer. No such row: the lowest ❯
+//                transcript) is not the composer. A ❯ row under a rule with
+//                no rule below it (the live box, its lower rule not drawn; not
+//                a footer task row) ends the search. No such row: the lowest ❯
 //                row anywhere, else -1.
 //   top        — the box's top: the upper rule; without a composer, the
 //                bottom-most rule below the prompt, else the prompt (or a rule
@@ -1070,7 +1094,13 @@ function findBox(rawLines, end) {
     for (let j = i + 1; j < Math.min(end, i + 31); j++) {
       if (isRuleRow(rawLines[j].trim())) return { promptIdx: i, top, chromeFrom: j + 1 };
     }
-    if (!bang) openBox = true;
+    if (!bang) {
+      // the live box with its lower rule not drawn: a ❯ row higher up is an
+      // old prompt in the transcript. The footer's task row ("❯ ◯ review …")
+      // under a closed box takes the mark too; that one is no box.
+      if (!TASK_ROW_RE.test(rawLines[i])) break;
+      openBox = true;
+    }
   }
   let promptIdx = -1;
   for (let i = end - 1; i >= 0; i--) {
@@ -1096,7 +1126,8 @@ function findBox(rawLines, end) {
 // The rows claude draws right above its input box while background work runs:
 // { wait, banners } — the index of the lowest "Waiting for N … to finish" row
 // (-1 = none) and the indices of the "N shells / local agents still running"
-// rows. Read upwards from the box's top over at most 24 rows; blank rows, the
+// rows. Read upwards from the box's top (above the rest of a wrapped top
+// border) over at most 24 rows; blank rows, the
 // session survey pair, Tip rows, an "[Image #N]" attachment row directly above
 // the box, the todo list (shapes below) and the queued-message notice pair
 // ("● Next task queued: …" / "⎿ waiting for the current turn to finish") are
@@ -1125,6 +1156,8 @@ function liveRowsAboveBox(rawLines, top) {
   // rows, confirmed only by the "⎿" row that opens their block
   let need = null;
   let seen = false; // any row read yet: an [Image #N] row counts only directly above the box
+  // a top border wider than the pane wraps: its other segment is the row above
+  while (top > 0 && RULE_ROW_RE.test(rawLines[top - 1].trim())) top--;
   for (let i = top - 1; i >= Math.max(0, top - 24); i--) {
     const line = rawLines[i].trimEnd();
     if (TODO_COL0_RE.test(line)) { if (need && !(need.wrap === 2)) break; need = null; seen = true; continue; }

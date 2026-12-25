@@ -948,27 +948,38 @@ npm test
 #                            -l is reliable only for short text, hence the cap); no token → 401. Keystroke guards (same
 #                            fixture: `P` arms a dialog on the next printable byte, $2 picks the start screen idle/trust/
 #                            bash dialog): legacy /message to claude re-captures the pane under the pane lock and refuses
-#                            409 with nothing typed while a dialog is up (claudeDialogHold: parseDialog or detectState's
-#                            "Needs input"; an API-error block is no dialog), force included (force = paste into a bare
+#                            409 with nothing typed while a dialog is up (claudeDialogHold = detectState's "Needs input"
+#                            verdict; an API-error block is no dialog), force included (force = paste into a bare
 #                            shell, never answer a dialog), `hadron message` exits 1, the same message goes once the dialog
 #                            is answered; the screen is read again between the paste and the Enter — a dialog that came up
 #                            in between gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`; claude's input
-#                            box is never a dialog (server/composer.js findComposer: a column-0 ❯ row under a ──── rule, its
+#                            box is never a dialog (server/composer.js findComposer: a column-0 ❯ row under a ──── rule —
+#                            or two rows under it when the row between is the short rest of that rule wrapped —, its
 #                            two-space continuation rows, the closing rule, footer rows to the last drawn row with no dialog
-#                            hint — "shift+tab to cycle" is none; liveDialog = no box → parseDialog): claudeDialogHold,
+#                            hint — "shift+tab to cycle" is none, nor is a footer task row "◯ … investigate ctrl+g"; liveDialog
+#                            = detectState's card when it reads "Needs input", else null, the dialog key hashed over the
+#                            unclipped rows both ways): claudeDialogHold,
 #                            detectState's selection / "Needs input" steps (rows inside the box only — a picker under
 #                            "❯ /x" is still read; a list inside the box, a numbered one on the composer's own row
 #                            included, is the draft for the state, the card and the keystroke gates alike — the bare
 #                            parseDialog alone still sees a list), /interrupt and the answer route skip it; the task HUD's
 #                            "↑/↓ to select · Enter to view" row in the footer is no dialog hint (HUD_RE); claudeDialogHold
 #                            counts a parsed dialog only at the bottom of the pane (dialogAtBottom — one quoted above a
-#                            running tool is no hold), so text the paste
+#                            running tool is no hold, a rule between them too: a "● Tool(" call or "⎿" row under the rule is
+#                            transcript; a list or a dialog phrase above the turn's spinner row is never the question), so text the paste
 #                            just put in the box — wrapped, multi-line, starting "1. ", quoting a dialog — is no hold: with
 #                            `composer` as the fixture's first screen (box + bypass footer, wrapped echo, SUBMIT logged
 #                            base64) each such text via outbox auto, legacy /message and attributed `hadron message` is
 #                            submitted exactly once, and left in the box (enter:false) it reads idle with no card (unit 1b:
 #                            the same on spliced captures, every blocked-dialog-*-v2 fixture still a dialog, an earlier
-#                            "❯ 1. …" prompt or a reply quoting a dialog above an empty box no hold); the annotation review
+#                            "❯ 1. …" prompt or a reply quoting a dialog above an empty box no hold; unit 1c: verdict, card
+#                            and both gates agree on twelve review shapes, bare and under an earlier exchange — a picker
+#                            under "❯ /x" with no hint row and a numbered dialog between two rules ("❯ 2." selected) are
+#                            blocked with their cards; a numbered draft (a blank row in it, or a task row naming ctrl+g under
+#                            the box) is the draft; an open live box ends findBox's search (an older ❯ above is history); a
+#                            wrapped top border is skipped above the box (its banner / wait rows read); a session limit over
+#                            a labelled top border is Usage limit; a "* item…" row above a "✻ Worked for 4s · done …" row
+#                            is no spinner); the annotation review
 #                            trigger takes the pane lock and refuses a bare shell, an unreadable pane, a dialog or a turn on
 #                            screen (dispatchError, nothing typed) and reads the screen again 250 ms after typing, before
 #                            its Enter (a dialog up by then → dispatchError, no Enter), a retry types it once; /interrupt

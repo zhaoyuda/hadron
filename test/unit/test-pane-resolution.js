@@ -577,7 +577,10 @@ if (!haveTmux) {
       txSafe(["kill-session", "-t", "ctx"]);
       newSession("ctx", null);              // keystrokes queue in the pty until bash reads them
       tx(["send-keys", "-t", "ctx", FOOTER_CMD.replace("setInterval(()=>{},1e9)", "0"), "Enter"]);
-      await untilOnScreen("ctx", "72% context used");
+      // the typed command line carries the text too: wait for node's own output
+      // row and for node to have exited (the shell back in the foreground)
+      await untilOnScreen("ctx", "\n72% context used\n");
+      for (let i = 0; i < 100 && txSafe(["display-message", "-p", "-t", "ctx", "#{pane_current_command}"]) !== "bash"; i++) await sleep(50);
       session.state = "working";
       session.contextPct = 72;                       // what the last agent-process capture left
       // Not a tautology: the pane's own ❯ line makes this poll's verdict idle, so a

@@ -1,12 +1,13 @@
 // claude's composer (its ❯ input box), found by structure: a ❯ row at column 0
-// with a rule row right above it (within 2 rows), the box's continuation rows
+// with a rule row right above it (or two rows up, the row between the short
+// rest of that rule wrapped), the box's continuation rows
 // (indented two spaces, or blank) under it, a rule row closing the box, and the
 // footer rows below that rule down to the last drawn row. claude draws the box
 // only while no dialog is up — a dialog replaces it — so with the box on
 // screen, nothing inside it (the draft the operator typed, a message Hadron
 // just pasted) or in its footer (the permission-mode line says "shift+tab")
 // is a dialog, and every dialog judgement skips those rows.
-import { parseDialog, DIALOG_HINT_SRC, HUD_RE } from "./dialog.js";
+import { DIALOG_HINT_SRC, HUD_RE } from "./dialog.js";
 
 // A rule row: a pure run of ─, or one carrying a label ("──── name ────").
 const RULE_RE = /^(?:─{8,}|─{2,} \S.* ─{2,})$/;
@@ -18,7 +19,10 @@ const RULE_RE = /^(?:─{8,}|─{2,} \S.* ─{2,})$/;
 // The task HUD's own row ("↑/↓ to select · Enter to view") is claude's footer
 // while a turn runs, never a dialog's hint.
 const DIALOG_HINT_RE = new RegExp(`${DIALOG_HINT_SRC}|to navigate`);
-const dialogHint = (l) => !HUD_RE.test(l) && DIALOG_HINT_RE.test(l);
+// A task row of the footer ("◯ name … 2/3 agents done") is claude's own row
+// too: a task named "investigate ctrl+g" is no hint.
+const TASK_ROW_RE = /^\s{0,4}(?:❯\s{1,3})?◯\s+\S/;
+const dialogHint = (l) => !HUD_RE.test(l) && !TASK_ROW_RE.test(l) && DIALOG_HINT_RE.test(l);
 const PROMPT_RE = /^❯(?: |\u00a0|$)/;
 const FOOTER_MAX = 14;   // footer rows under the box's bottom rule
 const BOX_MAX = 60;      // rows inside the box (a long draft)
@@ -37,7 +41,10 @@ export function findComposer(lines) {
     for (let p = b - 1; p >= Math.max(0, b - BOX_MAX); p--) {
       const l = lines[p] || "";
       if (PROMPT_RE.test(l)) {
-        const top = isRule(lines[p - 1]) ? p - 1 : isRule(lines[p - 2]) ? p - 2 : -1;
+        // the upper rule right above the ❯ row, or two rows up when the row
+        // between is the short rest of that rule wrapped (a border wider than
+        // the pane) — any other row there is inside something else's frame
+        const top = isRule(lines[p - 1]) ? p - 1 : isRule(lines[p - 2]) && /^─+$/.test(lines[p - 1] || "") ? p - 2 : -1;
         if (top >= 0) return { top, prompt: p, bottom: b, end };
         break;
       }
@@ -47,8 +54,6 @@ export function findComposer(lines) {
   return null;
 }
 
-// The dialog on screen, with the composer's rows (and its footer) out of the
-// question: null whenever the composer is drawn.
-export function liveDialog(lines) {
-  return findComposer(lines) ? null : parseDialog(lines);
-}
+// The dialog on screen as the card shows it — detectState's verdict, defined
+// beside it (server/state-detector.js) and re-exported here for the routes.
+export { liveDialog } from "./state-detector.js";
