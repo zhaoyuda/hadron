@@ -23,7 +23,7 @@ import { syncSkills } from "./skills.js";
 import { collectProvenance } from "./provenance.js";
 import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, readTranscriptFiles, filesWire, FILES_CHUNK_BYTES, FILES_MAX_LINE, FILES_CORE } from "./transcript.js";
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
-import { readCodexModels, CODEX_EFFORT_RE } from "./codex-models.js";
+import { readCodexModels, readCodexDefaults, codexLaunchFlags, CODEX_MODEL_ID_RE } from "./codex-models.js";
 import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots, homeRule, cwdGrants, spawnCwdShape, openRegular, readRegular, FILE_READ_MAX } from "./file-jail.js";
 import { liveDialog } from "./composer.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
@@ -652,11 +652,10 @@ async function launchLine(id, launcher) {
   } else if (launcher.kind === "codex") {
     // The model and effort a handoff picked (POST /handoff {model, effort}),
     // validated there and on the record — passed as codex's -m and
-    // -c model_reasoning_effort=<level>.
-    const s = sessions.get(id);
-    const model = CODEX_MODEL_RE.test(String(s?.codexModel || "")) ? s.codexModel : null;
-    const effort = codexEffortOf(s, model);
-    if (model) cmdLine += ` ${shellQuoteArgv(["-m", model, ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : [])])}`;
+    // -c model_reasoning_effort=<level> (codexLaunchFlags: one id shape, an
+    // effort the model no longer lists dropped, every drop warned once).
+    const flags = codexLaunchFlags(sessions.get(id), id);
+    if (flags.length) cmdLine += ` ${shellQuoteArgv(flags)}`;
   } else if (launcher.kind === "pi") {
     // Regular TUI mode draws inline (transcript in the scrollback, no alternate
     // screen); --session-id creates the cwd's session with this id, or opens it.
@@ -1537,9 +1536,8 @@ function withLanding(config) {
 
 // The codex models the phone's model sheet offers for a handoff to codex: codex's
 // own list (server/codex-models.js — models_cache.json under CODEX_HOME).
-// CODEX_MODEL_RE is the shape a stored codexModel may have (records from before).
-const CODEX_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
-const codexEffortOf = (s, model) => (CODEX_EFFORT_RE.test(String(s?.codexEffort || "")) && model ? s.codexEffort : null);
+// codexDefaults: the user's own top-level model / model_reasoning_effort from
+// codex's config.toml (readCodexDefaults — nothing else from the file).
 
 app.get("/api/workspace", (req, res) => {
   const configPath = join(getWorkspaceDir(), ".hadron", "config.json");
@@ -1548,6 +1546,7 @@ app.get("/api/workspace", (req, res) => {
     if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("not an object");
     config.cwd = getWorkspaceDir();
     config.codexModels = readCodexModels();
+    config.codexDefaults = readCodexDefaults();
     res.json(withLanding(config));
   } catch {
     // Missing: the defaults. Does not parse: the defaults plus configProblem
@@ -1556,6 +1555,7 @@ app.get("/api/workspace", (req, res) => {
     const body = { name: basename(getWorkspaceDir()) || "workspace", cwd: getWorkspaceDir() };
     if (workspaceConfigProblem()) body.configProblem = true;
     body.codexModels = readCodexModels();
+    body.codexDefaults = readCodexDefaults();
     res.json(withLanding(body));
   }
 });
@@ -4016,7 +4016,7 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   if (model !== undefined) {
     // codex fails on an unknown model or level only at its first API call: both
     // must be in codex's own list (models_cache.json) before anything launches.
-    if (typeof model !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(model)) return res.status(400).json({ error: "model must be 1-64 letters, digits, . _ -" });
+    if (typeof model !== "string" || !CODEX_MODEL_ID_RE.test(model)) return res.status(400).json({ error: "model must be 1-64 letters, digits, . _ : - (starting with a letter or digit)" });
     const listed = readCodexModels().find((m) => m.id === model);
     if (!listed) return res.status(400).json({ error: `${model} is not in codex's model list` });
     if (effort !== undefined && (typeof effort !== "string" || !listed.efforts.includes(effort))) return res.status(400).json({ error: `effort must be one of ${model}'s levels: ${listed.efforts.join(", ") || "(none listed)"}` });
@@ -6062,9 +6062,7 @@ function resumeScreenAgent(sessionId, session, { release = null } = {}) {
   // with the flags it was launched with (--session-id opens the cwd's session).
   // codex resumes with the model and effort it was launched with
   // (`codex -m <model> -c model_reasoning_effort=<level> resume <id>`).
-  const codexModel = codex && CODEX_MODEL_RE.test(String(session.codexModel || "")) ? session.codexModel : null;
-  const codexEffort = codexEffortOf(session, codexModel);
-  const launchArgv = pi ? [...argv, ...PI_LAUNCH_FLAGS, "-e", PI_EXTENSION] : store.dialect === "grok" ? [...argv, "--no-alt-screen"] : codexModel ? [...argv, "-m", codexModel, ...(codexEffort ? ["-c", `model_reasoning_effort=${codexEffort}`] : [])] : argv;
+  const launchArgv = pi ? [...argv, ...PI_LAUNCH_FLAGS, "-e", PI_EXTENSION] : store.dialect === "grok" ? [...argv, "--no-alt-screen"] : codex ? [...argv, ...codexLaunchFlags(session, sessionId)] : argv;
   const cursor = { fileExists: store.exists, isUp: (cmd) => isUp(cmd, session), where: store.where, runtime, ...(pi ? { program: "Pi", resumeFlag: "--session-id" } : codex ? { program: "codex", resumeFlag: "resume" } : {}) };
   // Held for the whole resume — and only when one will happen (a new agent's
   // autostart checks the same lock): a pending handoff delivery

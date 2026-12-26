@@ -140,6 +140,19 @@ console.log("\n[model + effort — the composer bar]");
   ok(w.model === "claude-x" && w.effort === "medium", `the next assistant record wins again, and the wire carries both (${w.model} / ${w.effort})`);
 }
 
+console.log("\n[codex turn_context: every effort codex writes]");
+{
+  const xc = createConversation({ dialect: "codex" });
+  const tc = (effort, i) => { for (const x of codexRecords(xc, { timestamp: T(i), type: "turn_context", payload: { model: "gpt-x", effort } })) ingestRecord(xc, x); };
+  const seen = [];
+  for (const [i, e] of ["minimal", "xhigh", "max", "ultra", "persistent"].entries()) { tc(e, i + 1); seen.push(xc.effort); }
+  ok(JSON.stringify(seen) === JSON.stringify(["minimal", "xhigh", "max", "ultra", "persistent"]), `a codex effort of codex's level shape is kept, max / ultra / persistent included (${seen.join(", ")})`);
+  tc("none", 9);
+  ok(xc.effort === null && xc.model === "gpt-x", "\"none\" = no effort");
+  tc("High; rm", 10);
+  ok(xc.effort === null, "a value outside the level shape moves nothing");
+}
+
 console.log("\n[claude 2.1.3xx: a local command is a system local_command record]");
 {
   const conv = createConversation();

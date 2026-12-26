@@ -16,7 +16,7 @@ process.env.CODEX_HOME = join(T, "codex");
 mkdirSync(process.env.CODEX_HOME);
 const FILE = join(process.env.CODEX_HOME, "models_cache.json");
 
-const { readCodexModels, parseCodexModels, codexModelsPath, CODEX_MODELS_MAX } = await import("../../server/codex-models.js");
+const { readCodexModels, parseCodexModels, codexModelsPath, CODEX_MODELS_MAX, CODEX_MODEL_ID_RE, readCodexDefaults, codexConfigPath, codexLaunchFlags } = await import("../../server/codex-models.js");
 const { firedWarnings, resetWarnOnce } = await import("../../server/log.js");
 
 let passed = 0, failed = 0;
@@ -85,6 +85,43 @@ try {
   rmSync(FILE);
   resetWarnOnce();
   ok(JSON.stringify(readCodexModels()) === "[]" && warned("missing"), "removed again → []");
+
+  console.log("\n7. one model id shape");
+  ok(CODEX_MODEL_ID_RE.test("gpt_6-mini.2") && CODEX_MODEL_ID_RE.test("a:b") && !CODEX_MODEL_ID_RE.test("_lead") && !CODEX_MODEL_ID_RE.test("-m") && !CODEX_MODEL_ID_RE.test("a b"), "ids start with a letter or digit, then letters, digits, . _ : -");
+  write({ models: [{ slug: "gpt_6_under", visibility: "list", priority: 1, supported_reasoning_levels: lv("low") }, { slug: "-dash", visibility: "list", priority: 2, supported_reasoning_levels: lv("low") }] }, new Date(1_700_000_400_000));
+  ok(JSON.stringify(readCodexModels().map((m) => m.id)) === JSON.stringify(["gpt_6_under"]), "a listed id with _ is kept, one starting with - is not listed");
+
+  console.log("\n8. codex's own defaults (config.toml)");
+  const CFG = codexConfigPath();
+  ok(CFG === join(process.env.CODEX_HOME, "config.toml"), "config.toml is read under CODEX_HOME");
+  ok(JSON.stringify(readCodexDefaults()) === JSON.stringify({ model: null, effort: null }), "no file → both null");
+  const cfg = (text, ms) => { writeFileSync(CFG, text); utimesSync(CFG, new Date(ms), new Date(ms)); };
+  cfg(['# codex config', 'model = "gpt_6-mini"', "model_reasoning_effort = 'xhigh' # mine", 'openai_api_key = "sk-FAKE-SECRET-123"', 'approval_policy = "never"', "", "[profiles.fast]", 'model = "other-model"', 'model_reasoning_effort = "low"'].join("\n"), 1_700_000_500_000);
+  const d = readCodexDefaults();
+  ok(JSON.stringify(d) === JSON.stringify({ model: "gpt_6-mini", effort: "xhigh" }), `the top-level model and effort only, the [profiles] table ignored (${JSON.stringify(d)})`);
+  ok(!JSON.stringify(d).includes("FAKE-SECRET") && !JSON.stringify(d).includes("never"), "no other key from the file is read out");
+  cfg(['model_reasoning_effort = "High"', 'model = "bad model"'].join("\n"), 1_700_000_600_000);
+  ok(JSON.stringify(readCodexDefaults()) === JSON.stringify({ model: null, effort: null }), "values outside the shapes → null");
+  cfg(["[table]", 'model = "after-table"'].join("\n"), 1_700_000_700_000);
+  ok(readCodexDefaults().model === null, "a key under a [table] header is not top-level");
+  cfg('model_reasoning_effort = "medium"', 1_700_000_800_000);
+  ok(readCodexDefaults().effort === "medium", "a new mtime is read again");
+  writeFileSync(CFG, 'model_reasoning_effort = "lowlow"'); utimesSync(CFG, new Date(1_700_000_800_000), new Date(1_700_000_800_000));
+  ok(readCodexDefaults().effort === "medium", "same mtime and size → the cached value");
+
+  console.log("\n9. launch / resume flags");
+  resetWarnOnce();
+  const list = [{ id: "gpt_6", efforts: ["low", "high"], defaultEffort: "low" }];
+  const fl = (rec, models = list) => JSON.stringify(codexLaunchFlags(rec, "ag", { models }));
+  ok(fl({}) === "[]" && firedWarnings.size === 0, "no stored model → no flags, no warning");
+  ok(fl({ codexModel: "gpt_6", codexEffort: "high" }) === JSON.stringify(["-m", "gpt_6", "-c", "model_reasoning_effort=high"]), "a listed model with _ and a listed effort → -m + -c");
+  ok(fl({ codexModel: "gpt_6", codexEffort: "max" }) === JSON.stringify(["-m", "gpt_6"]) && firedWarnings.has("codex-launch-effort:ag"), "an effort the listed model no longer offers → model only, one warning");
+  ok(!JSON.stringify([...firedWarnings.values()]).includes("sk-"), "the warning names the agent and validated values only");
+  ok(fl({ codexModel: "gpt_6", codexEffort: "max" }, []) === JSON.stringify(["-m", "gpt_6", "-c", "model_reasoning_effort=max"]), "an unreadable list → the effort as stored");
+  ok(fl({ codexModel: "unlisted-1", codexEffort: "max" }) === JSON.stringify(["-m", "unlisted-1", "-c", "model_reasoning_effort=max"]), "a model the list does not name → the effort as stored");
+  resetWarnOnce();
+  ok(fl({ codexModel: "-x; rm", codexEffort: "high" }) === "[]" && firedWarnings.has("codex-launch-model:ag"), "a stored model of another shape → dropped with a warning, never silent");
+  ok(fl({ codexModel: "gpt_6", codexEffort: "HIGH" }) === JSON.stringify(["-m", "gpt_6"]) && firedWarnings.has("codex-launch-effort:ag"), "a stored effort of another shape → dropped with a warning");
 } finally {
   console.warn = origWarn;
   rmSync(T, { recursive: true, force: true });

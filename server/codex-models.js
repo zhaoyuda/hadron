@@ -9,13 +9,18 @@ import { join } from "path";
 import { homedir } from "os";
 import { warnOnce } from "./log.js";
 
-export const CODEX_MODEL_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+// One shape for a codex model id everywhere: the list (parseCodexModels), the
+// handoff route, the record (agent-store) and the launch / resume line
+// (codexLaunchFlags) — a listed id is never dropped at launch.
+export const CODEX_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 export const CODEX_EFFORT_RE = /^[a-z]{1,16}$/;
 export const CODEX_MODELS_MAX = 30;
 export const CODEX_EFFORTS_MAX = 10;
 const FILE_MAX = 4 << 20;
 
-export const codexModelsPath = () => join(process.env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json");
+const codexHome = () => process.env.CODEX_HOME || join(homedir(), ".codex");
+export const codexModelsPath = () => join(codexHome(), "models_cache.json");
+export const codexConfigPath = () => join(codexHome(), "config.toml");
 
 // The parsed cache file → the wire list (throws on a file that is not the shape).
 export function parseCodexModels(raw) {
@@ -59,4 +64,63 @@ export function readCodexModels() {
   }
   cache = { path, mtimeMs: st.mtimeMs, size: st.size, models };
   return models.map((m) => ({ ...m, efforts: [...m.efforts] }));
+}
+
+// The user's own codex defaults from <CODEX_HOME>/config.toml: ONLY the
+// top-level `model` and `model_reasoning_effort` keys (a small line parser that
+// stops at the first [table] header), each validated (CODEX_MODEL_ID_RE /
+// CODEX_EFFORT_RE) or null. Nothing else from the file is read out. Cached by
+// mtime + size; a missing or unreadable file is {model: null, effort: null}.
+export function parseCodexDefaults(raw) {
+  const out = { model: null, effort: null };
+  for (const line of String(raw).split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    if (t.startsWith("[")) break;
+    const m = /^(model|model_reasoning_effort)\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$/.exec(t);
+    if (!m) continue;
+    const v = m[2] ?? m[3];
+    if (m[1] === "model") out.model = CODEX_MODEL_ID_RE.test(v) ? v : null;
+    else out.effort = CODEX_EFFORT_RE.test(v) ? v : null;
+  }
+  return out;
+}
+let defaultsCache = null; // {path, mtimeMs, size, value}
+export function readCodexDefaults() {
+  const path = codexConfigPath();
+  let st;
+  try { st = statSync(path); } catch { defaultsCache = null; return { model: null, effort: null }; }
+  if (defaultsCache && defaultsCache.path === path && defaultsCache.mtimeMs === st.mtimeMs && defaultsCache.size === st.size) return { ...defaultsCache.value };
+  let value = { model: null, effort: null };
+  try { if (st.isFile() && st.size <= FILE_MAX) value = parseCodexDefaults(readFileSync(path, "utf-8")); } catch {}
+  defaultsCache = { path, mtimeMs: st.mtimeMs, size: st.size, value };
+  return { ...value };
+}
+
+// codex's launch / resume flags for an agent's record: ["-m", model] plus
+// ["-c", "model_reasoning_effort=<level>"] — an argv fragment, shell-quoted by
+// the caller. A stored model or effort that cannot be passed is dropped with
+// one warning per agent (agent id; only validated values are named): a model
+// not of CODEX_MODEL_ID_RE, an effort not of CODEX_EFFORT_RE, or — when codex's
+// list is readable and names the model — an effort not among its levels (codex
+// would fail at its first API call). An unreadable list passes the effort on.
+export function codexLaunchFlags(rec, agentId, { models = null } = {}) {
+  const model = rec?.codexModel, effort = rec?.codexEffort;
+  if (model == null || model === "") return [];
+  if (typeof model !== "string" || !CODEX_MODEL_ID_RE.test(model)) {
+    warnOnce(`codex-launch-model:${agentId}`, `[codex] ${agentId}: the stored codex model is not a valid model id — launched with codex's default model and effort`);
+    return [];
+  }
+  const out = ["-m", model];
+  if (effort == null || effort === "") return out;
+  if (typeof effort !== "string" || !CODEX_EFFORT_RE.test(effort)) {
+    warnOnce(`codex-launch-effort:${agentId}`, `[codex] ${agentId}: the stored reasoning effort is not a valid level — launched with ${model} at codex's default effort`);
+    return out;
+  }
+  const listed = (models || readCodexModels()).find((m) => m.id === model);
+  if (listed && !listed.efforts.includes(effort)) {
+    warnOnce(`codex-launch-effort:${agentId}`, `[codex] ${agentId}: ${model} no longer lists effort ${effort} (codex's model list) — launched with ${model} at its default effort`);
+    return out;
+  }
+  return [...out, "-c", `model_reasoning_effort=${effort}`];
 }

@@ -43,6 +43,7 @@
 import { openSync, readSync, closeSync, statSync } from "fs";
 import { createHash } from "crypto";
 import { posix } from "path";
+import { CODEX_EFFORT_RE } from "./codex-models.js";
 import "../client/tool-lines.js"; // one line counter for the chat and the per-turn file list
 const toolLines = globalThis.hadronToolLines;
 
@@ -721,7 +722,8 @@ export function piRecords(conv, rec) {
 // `compacted` record the boundary + its summary. 0.137-0.144 wrote no
 // item_completed: their user_message / agent_message events are read as
 // prompt / reply, their tool calls are not drawn.
-const CODEX_EFFORT_RE = /^(none|minimal|low|medium|high|xhigh)$/;
+// Any level of codex's shape (CODEX_EFFORT_RE, server/codex-models.js —
+// minimal … xhigh, max, ultra, persistent, what a model lists next); "none" = no effort.
 // A key for records codex gives no id (legacy prompts/replies, compactions):
 // the timestamp plus a short hash of the text — two in one millisecond differ.
 const cxKey = (kind, ts, text) => `cx:${kind}:${str(ts)}:${createHash("sha1").update(String(text)).digest("hex").slice(0, 10)}`;

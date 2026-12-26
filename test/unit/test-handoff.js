@@ -252,6 +252,9 @@ writeFileSync(join(HOME, ".codex", "models_cache.json"), JSON.stringify({ fetche
   { slug: "gpt-reserve", display_name: "Reserve", visibility: "hide", priority: 0, default_reasoning_level: "low", supported_reasoning_levels: lv("low") },
   { slug: "gpt-6-astra", display_name: "GPT-6 Astra", visibility: "list", priority: 2, default_reasoning_level: "high", supported_reasoning_levels: lv("low", "medium", "high", "xhigh", "max", "ultra", "persist") },
 ] }));
+// codex's own config.toml (SYNTHETIC): the top-level model / effort travel as
+// codexDefaults, nothing else (a secret-looking key, a [profiles] table) does.
+writeFileSync(join(HOME, ".codex", "config.toml"), ['model = "gpt-5.6-sol"', 'model_reasoning_effort = "xhigh"', 'openai_api_key = "sk-FAKE-NOT-A-KEY-42"', "", "[profiles.quick]", 'model = "gpt-6-astra"'].join("\n"));
 writeFileSync(join(WS, ".hadron", "config.json"), JSON.stringify({
   name: "handoff", groups: ["Workers"],
   launchers: { "cc-fix": { argv: [FIXTURE, LOG], kind: "claude" }, "cur-fix": { argv: [CFIXTURE, CLOG, CUR], kind: "cursor" }, "grok-fix": { argv: [GFIXTURE, GLOG, CUR], kind: "cursor" }, "cx-fix": { argv: [XFIXTURE, XLOG, CUR], kind: "codex" } },
@@ -315,7 +318,7 @@ async function live() {
   ok((await handoff(id, { to: "codex", launchCommand: "cur-fix" })).status === 400, "codex with a cursor launcher → 400");
   ok((await handoff(id, { to: "claude" })).status === 400, "claude → claude → 400");
   ok((await handoff(id, { to: "cursor", launchCommand: "cur-fix", model: "gpt-6-astra" })).status === 400, "a model with to: cursor → 400");
-  for (const bad of ["-rf", "gpt 6", "a;b", "", "x".repeat(65), 5]) ok((await handoff(id, { to: "codex", model: bad })).status === 400, `model ${JSON.stringify(bad).slice(0, 20)} → 400`);
+  for (const bad of ["-rf", "_lead", ".dot", "gpt 6", "a;b", "", "x".repeat(65), 5]) ok((await handoff(id, { to: "codex", model: bad })).status === 400, `model ${JSON.stringify(bad).slice(0, 20)} → 400`);
   {
     const r1 = await handoff(id, { to: "codex", model: "gpt-reserve" });
     ok(r1.status === 400 && r1.json?.error === "gpt-reserve is not in codex's model list", `a hidden / unlisted model → 400 naming it (${r1.json?.error})`);
@@ -333,6 +336,8 @@ async function live() {
       { id: "gpt-6-astra", label: "GPT-6 Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persist"], defaultEffort: "high" },
       { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium" },
     ]), `GET /api/workspace: codexModels from codex's cache — listed only, by priority (${JSON.stringify(w.json?.codexModels)})`);
+    ok(JSON.stringify(w.json?.codexDefaults) === JSON.stringify({ model: "gpt-5.6-sol", effort: "xhigh" }), `GET /api/workspace: codexDefaults = config.toml's top-level model and effort (${JSON.stringify(w.json?.codexDefaults)})`);
+    ok(!JSON.stringify(w.json).includes("FAKE-NOT-A-KEY") && !JSON.stringify(w.json).includes("quick"), "…and nothing else from config.toml");
     ok((await api("GET", "/api/workspace", undefined, { Origin: BASE })).status === 401, "…token-gated");
   }
   ok((await handoff("nobody", { to: "cursor" })).status === 404, "unknown agent → 404");
@@ -619,6 +624,15 @@ async function live() {
     const XL = read(XLOG).length;
     await startServer("handoff-boot-4");
     ok(await until(() => read(XLOG).slice(XL).includes(`ARGS -m gpt-5.6-sol -c model_reasoning_effort=high resume ${rid}`), 20000), `codex relaunched as \`codex -m <model> -c model_reasoning_effort=<effort> resume <id>\` (${JSON.stringify(read(XLOG).slice(XL).split("\n").filter((l) => l.startsWith("ARGS ")).map((l) => l.replace(/[0-9a-f-]{36}/g, "<id>")))})`);
+
+    console.log("\n6f. reboot with a stored effort the model no longer lists → resumed without it, warned once");
+    { const g = new Promise((r) => server.once("exit", r)); server.kill("SIGTERM"); await g; }
+    tmuxSafe(["kill-session", "-t", `=${paneOf(xp)}`]);
+    writeFileSync(join(WS, ".hadron", "agents", `${xp}.json`), JSON.stringify({ ...onDisk(xp), codexEffort: "ultra" }, null, 2));
+    const XL2 = read(XLOG).length, SL2 = serverLog.length;
+    await startServer("handoff-boot-5");
+    ok(await until(() => read(XLOG).slice(XL2).includes(`ARGS -m gpt-5.6-sol resume ${rid}`), 20000), `codex relaunched as \`codex -m <model> resume <id>\` — the unlisted effort dropped (${JSON.stringify(read(XLOG).slice(XL2).split("\n").filter((l) => l.startsWith("ARGS ")).map((l) => l.replace(/[0-9a-f-]{36}/g, "<id>")))})`);
+    ok(await until(() => serverLog.slice(SL2).includes(`[codex] ${xp}: gpt-5.6-sol no longer lists effort ultra`), 5000), "…with one warning naming the agent");
   }
 
   console.log("\n7. no leaks");
