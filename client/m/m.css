@@ -286,8 +286,19 @@ button.sh-row:active, a.sh-row:active { background: var(--surface2); }
 .mpill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .mpill.be-claude { border-color: #d9775740; }
 .mpill.be-codex, .mpill.be-cursor { border-color: #ecebe840; }
-.sh-vendor { display: flex; align-items: center; gap: 7px; }
-.sh-vendor .logo { width: 15px; height: 15px; }
+/* model sheet: one group open at a time */
+.sh-ghead { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 48px; padding: 6px; border-top: 1px solid var(--line); font-weight: 600; text-align: left; }
+.sh-ghead:first-child { border-top: 0; }
+.sh-ghead .logo { width: 16px; height: 16px; }
+.sh-gname { flex: 1; }
+.sh-chev { color: var(--muted); transition: transform .15s; }
+.sh-ghead[aria-expanded="true"] .sh-chev { transform: rotate(90deg); }
+.sh-gbody { padding: 0 0 8px 6px; }
+.sh-gbody .sh-row { min-height: 44px; }
+.sh-more .sh-name { color: var(--muted); }
+.sh-go { width: 100%; margin-top: 8px; }
+.sh-effort { overflow-x: auto; scrollbar-width: none; }
+.seg.sh-effort button { flex: 1 0 auto; min-width: 40px; padding: 0 4px; font-size: 13px; white-space: nowrap; }
 .sh-cur { color: var(--text); }
 .sh-text { font-size: 15px; margin: 4px 0 12px; }
 .sh-err { color: var(--bad); font-size: 14px; margin: 0 0 10px; overflow-wrap: anywhere; }

@@ -34,12 +34,16 @@
  *   - bottom sheets (Back / backdrop close): ⋮ = Session details (state, folder, group, the
  *     background counts) / Pin (PATCH, pinned first with a mark); Files = download links; the
  *     context ring opens Usage with the quota (stubbed /api/quota, fetched only when the
- *     sheet opens, nothing periodic; a failure says "Couldn't load usage — <reason>"); the model pill picks /model as ONE idle outbox entry for
- *     that agent, effort is one segmented row and the handoff rows are on screen at 412×915; codex
- *     says switch in the terminal; rows grouped by vendor with logos, other vendors from handoffTo
- *     (codex once per codexModels entry; Cursor is never offered) → a confirm step → ONE POST
- *     /handoff {to, model} (stubbed), refusal text shown, success opens the peer, Back returns; a
- *     running codex peer (wire handoffPeers) is ONE row "Codex · <its model>" that sends no model
+ *     sheet opens, nothing periodic; a failure says "Couldn't load usage — <reason>")
+ *   - the model sheet: groups Anthropic / OpenAI / Google / Pi with logos, one open at a time, the
+ *     agent's vendor open by default; two or three models + "More models" (in place, that opening
+ *     only); no description nodes; a claude pick is ONE idle outbox entry; the effort row follows
+ *     the highlighted codex model (stubbed codexModels: 7 levels / 5 levels, default preselected) →
+ *     confirm → ONE POST /handoff {to: "codex", model, effort} (stubbed), refusal shown, success
+ *     opens the peer, Back returns; an empty list → "Codex model list unavailable" + plain Codex
+ *     row; a running codex peer (wire handoffPeers) is ONE row that sends no model; a codex agent
+ *     says "Switch in its terminal"; Google "Not available yet"; a Pi agent (stubbed piControl)
+ *     lists Pi's models and levels and posts /pi/setting; 7 levels fit one row at 360 px
  *   - vendor logos on list rows, the top bar and the model pill; a handoff family (stubbed wire)
  *     is one row, a member needing attention keeps its own; "Continued from Claude" opens the source;
  *     the peer's handoff.error is a one-line "Handoff not delivered — …" notice above the composer
@@ -49,7 +53,8 @@
  *     server" with its request aborted, headers or not (setTimeout's 60000 shortened in the page)
  *   - the page requests none of the desktop client's files
  * marked is served from /m (no outside request is made). Screenshots: m46-list,
- * m46-conversation, m46-permission, m46-composer, m46-360 (360×780).
+ * m46-conversation, m46-permission, m46-composer, m46-360 (360×780), sheet-anthropic and
+ * sheet-openai (360×780).
  *
  * Run: node test/e2e/m46-mobile.js
  */
@@ -740,31 +745,74 @@ try {
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await page.unroute("**/api/sessions"); await page.unroute("**/api/quota");
 
-  // ── model / effort picker (alpha runs the m33 fixture, not a real claude) ──
-  // handoffTo / handoff / parked are rewritten on the wire (the server's own come from the box's installed CLIs)
+  // ── model sheet (alpha runs the m33 fixture, not a real claude) ──
+  // handoffTo / handoff / parked / piControl are rewritten on the wire (the server's own come from the box's
+  // installed CLIs); codex's model list on GET /api/workspace is stubbed: one 7-level model, one 5-level, a third
+  // behind "More models"
+  const CODEX_MODELS = [
+    { id: "gpt-6-astra", label: "Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persist"], defaultEffort: "high" },
+    { id: "gpt-5.6-sol", label: "Sol", efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "medium" },
+    { id: "gpt-5.5-mini", label: "Mini", efforts: ["low", "medium", "high"], defaultEffort: "low" },
+  ];
+  let codexList = CODEX_MODELS;
+  const stubSheetWire = async () => {
+    await page.route("**/api/workspace", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const res = await route.fetch(), j = await res.json();
+      return route.fulfill({ response: res, json: { ...j, codexModels: codexList } });
+    });
+    await page.route("**/api/sessions", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const res = await route.fetch(), j = await res.json();
+      for (const s of j) { if (s.id === "alpha") s.handoffTo = ["codex", "cursor"]; if (s.id === "cx") s.handoffTo = ["claude"]; }
+      return route.fulfill({ response: res, json: wire(j) });
+    });
+  };
   let wire = (j) => j;
-  await page.route("**/api/sessions", async (route) => {
-    if (route.request().method() !== "GET") return route.continue();
-    const res = await route.fetch(), j = await res.json();
-    for (const s of j) { if (s.id === "alpha") s.handoffTo = ["codex", "cursor"]; if (s.id === "cx") s.handoffTo = ["claude"]; }
-    return route.fulfill({ response: res, json: wire(j) });
-  });
+  await stubSheetWire();
+  const gheads = page.locator("#sheet-body .sh-ghead"), openHeads = page.locator('#sheet-body .sh-ghead[aria-expanded="true"]');
+  const gbody = page.locator("#sheet-body .sh-gbody"), effBtns = page.locator("#sheet-body .sh-effort button");
+  const texts = async (loc) => (await loc.allTextContents()).map((t) => t.trim());
+  const head = (g) => page.locator(`#sheet-body .sh-ghead[data-g="${g}"]`);
   const mpill = page.locator("#model");
   r.ok(await until(async () => /^Opus 5\.5/.test((await mpill.textContent()) || ""), 6000), `the pill shows the conversation's model (${await mpill.textContent()})`);
   r.ok(await page.locator("#model svg.lg-claude").count() === 1, "…with the Claude logo before it");
   const ast = await until(async () => ["idle", "done"].includes((await agentRec("alpha")).state), 8000);
   r.ok(ast, `alpha at its prompt before the pick (${(await agentRec("alpha")).state})`);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  r.ok(await until(async () => (await sheetRows.count()) === 9, 4000), "the codex models arrive (GET /api/workspace)");
-  const mrows2 = (await sheetRows.allTextContents()).map((t) => t.trim());
-  r.ok(mrows2.includes("Opus✓") && mrows2.includes("Sonnet") && mrows2.slice(7).join("|") === "Codex · Astragpt-6-astra|Codex · Solgpt-5.6-sol", `rows: 7 models (Opus ✓), then Codex · Astra / Sol, no Cursor (${mrows2.join(", ")})`);
-  const segs = (await page.locator("#sheet-body .seg button").allTextContents()).map((t) => t.trim());
-  const segBoxes = await page.locator("#sheet-body .seg button").evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().top)));
-  r.ok(segs.join("|") === "Low|Medium|High|XHigh|Max" && new Set(segBoxes).size === 1, `effort is one segmented row (${segs.join(" ")}; tops ${segBoxes.join(",")})`);
-  const solBox = await sheetRows.filter({ hasText: "Codex · Sol" }).boundingBox();
-  r.ok(solBox && solBox.y + solBox.height <= 915, `…the handoff rows are on screen at 412×915 without scrolling (Sol row bottom ${solBox && Math.round(solBox.y + solBox.height)})`);
-  const vheads = (await page.locator("#sheet-body .sh-vendor").allTextContents()).map((t) => t.trim());
-  r.ok(vheads.join("|") === "Anthropic · this agent|OpenAI" && await page.locator("#sheet-body .sh-vendor svg.logo").count() === 2, `one group per vendor, each with its logo, no Cursor (${vheads.join(" / ")})`);
+  r.ok((await texts(gheads)).join("|") === "Anthropic›|OpenAI›|Google›|Pi›" && await gheads.locator("svg.lg-claude").count() === 1 && await gheads.locator("svg.lg-codex").count() === 1, `four groups, Anthropic and OpenAI with their logos (${(await texts(gheads)).join(" / ")})`);
+  r.ok((await openHeads.count()) === 1 && await head("anthropic").getAttribute("aria-expanded") === "true", "a claude agent: Anthropic is the one group open");
+  r.ok((await texts(sheetRows)).join("|") === "Fable|Opus✓|Sonnet|More models›", `Anthropic: Fable, Opus ✓, Sonnet, More models (${(await texts(sheetRows)).join(", ")})`);
+  r.ok(await page.locator("#sheet-body .sh-dim").count() === 0, "no description text under any model name");
+  const rowHs = await sheetRows.evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().height)));
+  r.ok(rowHs.every((h) => h >= 44 && h < 60), `single-line rows of at least 44 px (${rowHs.join(",")})`);
+  const effTops = await effBtns.evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().top)));
+  r.ok((await texts(effBtns)).join("|") === "Low|Med|High|XHigh|Max" && new Set(effTops).size === 1, `claude's effort: one segmented row (${(await texts(effBtns)).join(" ")})`);
+  await sheetRows.filter({ hasText: "More models" }).tap();
+  r.ok((await texts(sheetRows)).join("|") === "Fable|Opus✓|Sonnet|Fable · 1M|Opus · 1M|Sonnet · 1M|Haiku", `More models expands in place (${(await texts(sheetRows)).join(", ")})`);
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  r.ok((await sheetRows.count()) === 4, "…for that opening only: the next one shows the first three again");
+  // exclusive groups
+  await head("openai").tap();
+  r.ok(await until(async () => (await texts(sheetRows)).join("|") === "Astra|Sol|More models›", 4000), `OpenAI: codex's two strongest + More models (${(await texts(sheetRows)).join(", ")})`);
+  r.ok((await openHeads.count()) === 1 && await head("openai").getAttribute("aria-expanded") === "true" && (await gbody.count()) === 1, "…and Anthropic closed: one group open at a time");
+  r.ok((await effBtns.count()) === 0, "…no effort row before a model is chosen");
+  await sheetRows.filter({ hasText: "Astra" }).tap();
+  const e7 = await texts(effBtns), e7tops = await effBtns.evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().top)));
+  r.ok(e7.join("|") === "Low|Med|High|XHigh|Max|Ultra|Persist" && new Set(e7tops).size === 1, `Astra highlighted: its 7 levels in one row (${e7.join(" ")})`);
+  r.ok((await texts(page.locator("#sheet-body .sh-effort button.on"))).join() === "High" && (await texts(sheetRows))[0] === "Astra✓", "…its default (High) preselected, the row checked");
+  await sheetRows.filter({ hasText: "Sol" }).tap();
+  r.ok((await texts(effBtns)).join("|") === "Low|Med|High|XHigh|Max" && (await texts(page.locator("#sheet-body .sh-effort button.on"))).join() === "Med", `Sol: the effort row follows it — 5 levels, Med preselected (${(await texts(effBtns)).join(" ")})`);
+  await sheetRows.filter({ hasText: "More models" }).tap();
+  r.ok((await texts(sheetRows)).join("|") === "Astra|Sol✓|Mini", "…More models adds Mini");
+  await head("google").tap();
+  r.ok((await openHeads.count()) === 1 && (await gbody.textContent()) === "Not available yet" && (await sheetRows.count()) === 0, "Google: a dim \"Not available yet\", OpenAI closed");
+  await head("pi").tap();
+  r.ok((await openHeads.count()) === 1 && (await gbody.textContent()) === "Open a Pi agent to switch its model", "Pi on a claude agent: \"Open a Pi agent to switch its model\"");
+  await head("pi").tap();
+  r.ok((await openHeads.count()) === 0 && (await gbody.count()) === 0, "…tapping the open group closes it");
+  await head("anthropic").tap();
   const nMsg = reqs.length;
   await sheetRows.filter({ hasText: /^Sonnet$/ }).tap();
   r.ok(await until(() => sheet.isHidden(), 3000) && /Switching…/.test(await mpill.textContent()), "a pick closes the sheet; the pill says Switching…");
@@ -777,43 +825,77 @@ try {
   await rows.locator('.row[data-id="cx"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
   r.ok(await until(async () => /gpt/.test((await mpill.textContent()) || ""), 6000), `codex: the pill shows its model (${await mpill.textContent()})`);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  const cxRows = (await sheetRows.allTextContents()).map((t) => t.trim());
-  r.ok(/Switch in the terminal/.test(await page.locator("#sheet-body").textContent()) && cxRows.length === 2 && /gpt.*Current model$/.test(cxRows[0]) && cxRows[1] === "Claude", `…its own group says Switch in the terminal with the current model; Anthropic offers Claude (${cxRows.join(" | ")})`);
-  r.ok((await page.locator("#sheet-body .sh-vendor").allTextContents()).map((t) => t.trim()).join("|") === "OpenAI · this agent|Anthropic", "…groups OpenAI (this agent), Anthropic");
+  r.ok(await head("openai").getAttribute("aria-expanded") === "true" && (await openHeads.count()) === 1, "a codex agent: OpenAI is the group open");
+  r.ok(/^gpt/.test((await page.locator("#sheet-body .sh-cur").textContent()) || "") && /Switch in its terminal/.test(await gbody.textContent()) && (await page.locator("#sheet-body .sh-gbody button").count()) === 0, `…its current model and "Switch in its terminal", nothing to pick (${await gbody.textContent()})`);
+  await head("anthropic").tap();
+  r.ok((await texts(sheetRows)).join("|") === "Claude", `…Anthropic offers the handoff to Claude (${(await texts(sheetRows)).join(" | ")})`);
   r.ok(await page.locator("#model svg.lg-codex").count() === 1 && await page.locator("#title svg.lg-codex").count() === 1, "…the OpenAI logo on the pill and the top bar");
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   r.ok(!reqs.slice(nMsg + 1).some((x) => x.p.endsWith("/message") && /\/(model|effort)/.test(x.b || "")), "no other /model or /effort was sent");
   await page.locator("#back").tap();
 
-  // ── hand off from the sheet: confirm, ONE POST, refusal shown, success opens the peer (stubbed route) ──
+  // ── hand off from the sheet: model + effort, confirm, ONE POST, refusal shown, success opens the peer (stubbed route) ──
   let hoAnswer = null, hoN = 0;
   await page.route("**/api/sessions/alpha/handoff", async (route) => { hoN++; await sleep(1200); return route.fulfill(hoAnswer); });
   await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
-  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  await until(async () => (await sheetRows.count()) === 9, 4000);
+  const openCodex = async (model) => {
+    await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+    await head("openai").tap(); await until(async () => (await sheetRows.count()) >= 2, 4000);
+    if (model) await sheetRows.filter({ hasText: model }).tap();
+  };
+  await openCodex("Sol");
+  await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap();
   const nHo = reqs.length;
   hoAnswer = { status: 409, json: { error: "alpha is in the middle of a turn (test)" } };
-  await sheetRows.filter({ hasText: "Codex · Sol" }).tap();
-  r.ok((await page.locator("#sheet-title").textContent()) === "Hand off to Codex · Sol?" && /^Codex gets a summary of this session — task, recent messages, changed files — not the full history\.$/.test(await page.locator("#sheet-body .sh-text").textContent()), "another vendor's row opens the confirm step in the sheet");
+  await page.locator("#sheet-body .sh-go").tap();
+  r.ok((await page.locator("#sheet-title").textContent()) === "Hand off to Codex · Sol · High?" && /^Codex gets a summary of this session — task, recent messages, changed files — not the full history\.$/.test(await page.locator("#sheet-body .sh-text").textContent()), `a highlighted codex model + effort opens the confirm step (${await page.locator("#sheet-title").textContent()})`);
   r.ok(reqs.length === nHo, "…nothing is sent before Hand off");
   const goBtn = page.locator("#sheet-body .sh-btn.primary"), noBtn = page.locator("#sheet-body .sh-btn:not(.primary)");
   await goBtn.tap(); await goBtn.tap({ force: true }).catch(() => {});
   r.ok(await goBtn.isDisabled() && await noBtn.isDisabled(), "…both buttons disabled while the POST is in flight");
   r.ok(await until(async () => (await page.locator("#sheet-body .sh-err").textContent()) === "alpha is in the middle of a turn (test)", 4000), "a refusal shows the server's error in the sheet");
   const hos = reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"));
-  r.ok(hos.length === 1 && hoN === 1 && hos[0].p === "/api/sessions/alpha/handoff" && hos[0].b === JSON.stringify({ to: "codex", model: "gpt-5.6-sol" }), `exactly one POST /handoff {to: codex, model: gpt-5.6-sol} (${hos.map((x) => x.b).join(" ")})`);
+  r.ok(hos.length === 1 && hoN === 1 && hos[0].p === "/api/sessions/alpha/handoff" && hos[0].b === JSON.stringify({ to: "codex", model: "gpt-5.6-sol", effort: "high" }), `exactly one POST /handoff {to: codex, model: gpt-5.6-sol, effort: high} (${hos.map((x) => x.b).join(" ")})`);
   r.ok(await goBtn.isEnabled() && await sheet.isVisible() && new URL(page.url()).hash === "#alpha", "…the buttons come back, the sheet stays, nothing opened");
   await noBtn.tap();
   r.ok(await until(() => sheet.isHidden(), 3000) && new URL(page.url()).hash === "#alpha", "Cancel closes it on alpha");
-  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  await until(async () => (await sheetRows.count()) === 9, 4000);
+  await openCodex("Astra");
   hoAnswer = { status: 201, json: { ok: true, peer: await agentRec("cx"), created: false } };
-  await sheetRows.filter({ hasText: "Codex · Astra" }).tap(); await goBtn.tap();
+  await page.locator("#sheet-body .sh-go").tap(); await goBtn.tap();
   r.ok(await until(() => new URL(page.url()).hash === "#cx" && sheet.isHidden(), 5000), "success opens the peer's conversation");
-  r.ok(reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff")).length === 2 && reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"))[1].b === JSON.stringify({ to: "codex", model: "gpt-6-astra" }), "…one more POST, model gpt-6-astra");
+  const hos2 = reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"));
+  r.ok(hos2.length === 2 && hos2[1].b === JSON.stringify({ to: "codex", model: "gpt-6-astra", effort: "high" }), `…one more POST, Astra at its default effort (${hos2[1]?.b})`);
   await page.goBack();
   r.ok(await until(() => new URL(page.url()).hash === "#alpha" && sheet.isHidden(), 3000), "…Back returns to the agent handed from");
+  // codex's list unavailable: a dim line and a plain Codex row that sends no model
+  codexList = [];
+  await openCodex(null);
+  r.ok(await until(async () => /^Codex model list unavailable/.test((await gbody.textContent()) || ""), 4000) && (await texts(sheetRows)).join("|") === "Codex", `an empty codex list: "Codex model list unavailable" + a plain Codex row (${await gbody.textContent()})`);
+  hoAnswer = { status: 409, json: { error: "test" } };
+  await sheetRows.filter({ hasText: "Codex" }).tap(); await goBtn.tap();
+  r.ok(await until(() => reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff")).length === 3, 4000) && reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"))[2].b === JSON.stringify({ to: "codex" }), "…which posts {to: codex}");
+  await noBtn.tap(); await until(() => sheet.isHidden(), 3000);
+  codexList = CODEX_MODELS;
   await page.unroute("**/api/sessions/alpha/handoff");
+  // a Pi agent (beta rewritten on the wire) with Hadron's extension connected
+  wire = (j) => { for (const s of j) if (s.id === "beta") Object.assign(s, { backend: "pi", piControl: { connected: true, models: [{ provider: "anthropic", id: "claude-opus-5-5", name: "Opus 5.5" }, { provider: "openai", id: "gpt-6-astra", name: "Astra" }, { provider: "google", id: "gemini-4", name: "Gemini 4" }], model: { provider: "openai", id: "gpt-6-astra" }, thinking: "medium", levels: ["off", "minimal", "low", "medium", "high", "xhigh"] } }); return j; };
+  let piBody = null;
+  await page.route("**/api/sessions/beta/pi/setting", (route) => { piBody = route.request().postData(); return route.fulfill({ status: 200, json: { ok: true } }); });
+  await page.locator("#back").tap();
+  await rows.locator('.row[data-id="beta"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  r.ok(await until(async () => (await mpill.textContent()) === "Astra · medium", 6000), `a Pi agent: the pill shows Pi's model and thinking (${await mpill.textContent()})`);
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  r.ok(await head("pi").getAttribute("aria-expanded") === "true" && (await openHeads.count()) === 1, "…Pi is the group open");
+  r.ok((await texts(sheetRows)).join("|") === "Opus 5.5|Astra✓|More models›" && (await texts(effBtns)).join("|") === "Off|Minimal|Low|Med|High|XHigh" && (await texts(page.locator("#sheet-body .sh-effort button.on"))).join() === "Med", `…its models (first two + More) and its levels as the effort row (${(await texts(sheetRows)).join(", ")} / ${(await texts(effBtns)).join(" ")})`);
+  await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap();
+  r.ok(await until(() => piBody !== null, 3000) && piBody === JSON.stringify({ thinking: "high" }) && await sheet.isHidden(), `an effort tap posts pi/setting {thinking} (${piBody})`);
+  piBody = null;
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  await sheetRows.filter({ hasText: "More models" }).tap();
+  await sheetRows.filter({ hasText: "Gemini 4" }).tap();
+  r.ok(await until(() => piBody !== null, 3000) && piBody === JSON.stringify({ model: { provider: "google", id: "gemini-4" } }), `…a model tap posts pi/setting {model} (${piBody})`);
+  await page.unroute("**/api/sessions/beta/pi/setting");
+  wire = (j) => j;
   await page.locator("#back").tap();
 
   // ── families: alpha → cx linked by handoff show as one row ──
@@ -860,28 +942,25 @@ try {
   link({ parked: true }, {});
   r.ok(await until(() => herr.isHidden(), 5000), "…gone once the record carries no error");
   await page.goBack(); await until(async () => new URL(page.url()).hash === "#cx", 5000);
-  // a running codex peer (the server's handoffPeers): one row with its model, sent without a model
+  // a running codex peer (the server's handoffPeers): one row with its model and effort, sent without a model
   link({ parked: true, handoffPeers: [{ backend: "codex", id: "cx", running: false, model: null }] }, { parked: true });
   await from.tap(); await until(async () => new URL(page.url()).hash === "#alpha", 5000);
-  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  await until(async () => (await sheetRows.count()) === 9, 4000);
-  const idleRows = (await sheetRows.allTextContents()).map((t) => t.trim()).filter((t) => t.startsWith("Codex"));
-  r.ok(idleRows.join("|") === "Codex · Astragpt-6-astra|Codex · Solgpt-5.6-sol", `a codex peer that is not running: the model rows (${idleRows.join(" | ")})`);
+  await openCodex(null);
+  r.ok(await until(async () => (await texts(sheetRows)).join("|") === "Astra|Sol|More models›", 4000), `a codex peer that is not running: the model rows (${(await texts(sheetRows)).join(" | ")})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await page.goBack(); await until(async () => new URL(page.url()).hash === "#cx", 5000);
-  link({ parked: true, handoffPeers: [{ backend: "codex", id: "cx", running: true, model: "gpt-5.6-sol" }] }, { parked: true });
+  link({ parked: true, handoffPeers: [{ backend: "codex", id: "cx", running: true, model: "gpt-5.6-sol", effort: "high" }] }, { parked: true });
   let liveHo = null;
   await page.route("**/api/sessions/alpha/handoff", (route) => { liveHo = route.request().postData(); return route.fulfill({ status: 409, json: { error: "test" } }); });
   await from.tap(); await until(async () => new URL(page.url()).hash === "#alpha", 5000);
-  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  await sleep(1500);
-  const liveRows = (await sheetRows.allTextContents()).map((t) => t.trim()).filter((t) => t.startsWith("Codex"));
-  r.ok(liveRows.length === 1 && liveRows[0].startsWith("Codex · Sol"), `a running codex peer (parked on the record) is one row with its model (${liveRows.join(" | ")})`);
+  await openCodex(null);
+  await sleep(1000);
+  r.ok((await texts(sheetRows)).join("|") === "Codex · Sol · High" && (await effBtns.count()) === 0, `a running codex peer (parked on the record) is one row with its model and effort (${(await texts(sheetRows)).join(" | ")})`);
   await sheetRows.filter({ hasText: "Codex · Sol" }).tap(); await goBtn.tap();
   r.ok(await until(() => liveHo !== null, 4000) && liveHo === JSON.stringify({ to: "codex" }), `…its POST /handoff carries no model (${liveHo})`);
   await page.unroute("**/api/sessions/alpha/handoff");
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
-  await page.unroute("**/api/sessions");
+  await page.unroute("**/api/sessions"); await page.unroute("**/api/workspace");
   for (let i = 0; i < 3 && await page.locator("#conv-screen").isVisible(); i++) { await page.locator("#back").tap(); await sleep(300); }
 
   // ── attachments ──
@@ -964,6 +1043,20 @@ try {
   const hb = await items.locator(".tools-head").first().boundingBox();
   r.ok(await overflow(page) && hb.height <= 48, `360 px: no horizontal overflow, the tool summary stays one row (${hb.height}px)`);
   await shot(page, "360");
+  // the model sheet at 360 px (screenshots for the review)
+  wire = (j) => j; await stubSheetWire();
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000); await sleep(400);
+  await page.screenshot({ path: `${SHOTS}/sheet-anthropic.png` });
+  await head("openai").tap(); await until(async () => (await sheetRows.count()) >= 2, 4000);
+  await sheetRows.filter({ hasText: "Astra" }).tap();
+  const segBox = await page.locator("#sheet-body .sh-effort").boundingBox();
+  const e360 = await effBtns.evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().top)));
+  const clipped = await effBtns.evaluateAll((bs) => bs.filter((b) => b.scrollWidth > b.clientWidth).length);
+  r.ok(clipped === 0, `360 px: no effort label is cut (${clipped} cut)`);
+  r.ok((await effBtns.count()) === 7 && new Set(e360).size === 1 && segBox && segBox.x >= 0 && segBox.x + segBox.width <= 360 && await overflow(page), `360 px: 7 effort levels in one row inside the sheet (${segBox && Math.round(segBox.width)} px wide)`);
+  await sleep(200); await page.screenshot({ path: `${SHOTS}/sheet-openai.png` });
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await page.unroute("**/api/sessions"); await page.unroute("**/api/workspace");
 
   // ── what the page loads ──
   const desktop = ["/chat.js", "/markdown.js", "/tool-lines.js", "/chat.css", "/app.js", "/style.css"];

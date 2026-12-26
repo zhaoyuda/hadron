@@ -139,7 +139,6 @@ const LOGO_D = {
   codex: "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z",
 };
 const PROG = { claude: "Claude", codex: "Codex", cursor: "Cursor" };
-const VENDOR = { claude: "Anthropic", codex: "OpenAI", cursor: "Cursor" };
 function logo(be) {
   if (!PROG[be]) return null;
   const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg");
@@ -925,7 +924,7 @@ function openSheet(title, render) {
   if (!sheetOpen) { history.pushState({ id: openId, sheet: true }, "", location.href); sheetOpen = true; }
   sheetGen++;
   $("sheet-title").textContent = title;
-  const body = $("sheet-body"); body.replaceChildren(); render(body);
+  const body = $("sheet-body"); body.replaceChildren(); body._owner = null; render(body);
   $("sheet").hidden = false; $("sheet-back").hidden = false;
 }
 function closeSheet(quiet) {
@@ -943,14 +942,17 @@ function shRow(tag, name, dim) {
 }
 function kv(body, k, v) { if (v == null || v === "") return; const r = el("div", "sh-kv"); r.append(el("span", null, k), el("span", null, String(v))); body.appendChild(r); }
 
-// ── model / effort (the desktop composer bar's rules) ──
+// ── model / effort ──
+// Claude aliases: the first three are the Anthropic group's rows, the rest sit
+// behind its "More models". Every claude model takes the same effort levels.
 const MODELS = [
-  { alias: "fable", label: "Fable", family: "fable", long: false }, { alias: "fable[1m]", label: "Fable · 1M context", family: "fable", long: true },
-  { alias: "opus", label: "Opus", family: "opus", long: false }, { alias: "opus[1m]", label: "Opus · 1M context", family: "opus", long: true },
-  { alias: "sonnet", label: "Sonnet", family: "sonnet", long: false }, { alias: "sonnet[1m]", label: "Sonnet · 1M context", family: "sonnet", long: true },
+  { alias: "fable", label: "Fable", family: "fable", long: false }, { alias: "opus", label: "Opus", family: "opus", long: false },
+  { alias: "sonnet", label: "Sonnet", family: "sonnet", long: false }, { alias: "fable[1m]", label: "Fable · 1M", family: "fable", long: true },
+  { alias: "opus[1m]", label: "Opus · 1M", family: "opus", long: true }, { alias: "sonnet[1m]", label: "Sonnet · 1M", family: "sonnet", long: true },
   { alias: "haiku", label: "Haiku", family: "haiku", long: false },
 ];
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const EFF = { low: "Low", medium: "Med", high: "High", xhigh: "XHigh", max: "Max", ultra: "Ultra", persist: "Persist" };
 const SWITCH_BLOCKS = new Set(["Model unavailable", "Usage limit", "Context full", "Login needed"]);
 const cap = (e) => (e === "xhigh" ? "XHigh" : e ? e[0].toUpperCase() + e.slice(1) : "");
 function modelLabel(m) {
@@ -958,10 +960,7 @@ function modelLabel(m) {
   return x ? `${cap(x[1].toLowerCase())} ${x[2]}${x[3] ? `.${x[3]}` : ""}${x[4] ? " (1M context)" : ""}` : m || "";
 }
 const isModel = (cur, m) => !!cur && cur.toLowerCase().includes(m.family) && /1m/i.test(cur) === m.long;
-function switchBlock(s) {
-  const be = backendOf(s);
-  if (be === "pi") return s.piControl?.connected ? "" : "Hadron's Pi extension is not connected — switch in Pi's terminal";
-  if (be !== "claude") return "Switch in the terminal";
+function claudeBlock(s) {
   if (!conv?.conversationId) return "No claude conversation in this agent";
   if (s.state === "working") return "Claude is working — switch once the turn is over";
   if (s.state === "blocked") return !s.dialog && SWITCH_BLOCKS.has(s.blockReason) ? "" : "Claude is waiting on a dialog — answer it first";
@@ -984,84 +983,92 @@ function renderPill() {
   b.hidden = !t;
   if (b._sig !== sig) { b._sig = sig; b.className = `mpill be-${be}`; const lg = logo(be); b.replaceChildren(...(lg ? [lg] : []), el("span", "mpill-text", t)); }
 }
-function pick(body, name, on, why, go, dim) {
-  const r = shRow("button", name, dim); if (on) r.appendChild(el("span", "sh-check", "✓"));
-  r.disabled = !!why; r.addEventListener("click", () => { closeSheet(); go(); });
-  body.appendChild(r);
-}
-// The sheet is one group per vendor: the agent's own (claude: /model + /effort;
-// codex / cursor: its model, switched in the terminal), then every backend the
-// server would hand it to (handoffTo) — OpenAI lists the workspace's codex
-// models (GET /api/workspace, fetched once when first needed). A row of another
-// vendor opens a confirm step; Hand off is one POST /handoff.
+// codex's own model list (GET /api/workspace codexModels), fetched each time the sheet opens.
 let codexModels = null;
 async function loadCodexModels() {
-  if (codexModels) return codexModels;
-  try { const d = await getJson("/api/workspace"); codexModels = (Array.isArray(d.codexModels) ? d.codexModels : []).filter((m) => m && typeof m.id === "string"); }
-  catch { return []; }
+  try { const d = await getJson("/api/workspace"); codexModels = (Array.isArray(d.codexModels) ? d.codexModels : []).filter((m) => m && typeof m.id === "string" && Array.isArray(m.efforts)); }
+  catch { codexModels = codexModels || []; }
   return codexModels;
 }
-function vendorHead(body, be, own) {
-  const h = el("div", `sh-label sh-vendor be-${be}`), lg = logo(be);
-  if (lg) h.appendChild(lg);
-  h.appendChild(el("span", null, own ? `${VENDOR[be]} · this agent` : VENDOR[be]));
-  body.appendChild(h);
-}
-function handRow(body, s, req, label, dim) {
-  const r = shRow("button", label, dim);
-  r.addEventListener("click", () => confirmHandoff(s, req, label));
-  body.appendChild(r);
-}
+// The sheet: four groups (Anthropic, OpenAI, Google, Pi), one open at a time —
+// the agent's own vendor first. A group shows two models and "More models";
+// its effort row follows the model selected (or highlighted, for a handoff).
+const GROUPS = [["anthropic", "Anthropic", "claude"], ["openai", "OpenAI", "codex"], ["google", "Google", ""], ["pi", "Pi", ""]];
 $("model").addEventListener("click", () => {
   const s = sess(openId); if (!s) return;
-  openSheet("Model", (body) => {
-    const why = switchBlock(s), be = backendOf(s), p = s.piControl;
-    if (be === "pi") {
-      if (why) body.appendChild(el("p", "sh-note", why));
-      if (why) return;
-      body.appendChild(el("div", "sh-label", "Model"));
-      for (const m of p.models || []) pick(body, m.name || m.id, m.provider === p.model?.provider && m.id === p.model?.id, "", () => piSwitch(s.id, { model: { provider: m.provider, id: m.id } }), m.provider);
-      body.appendChild(el("div", "sh-label", "Thinking"));
-      for (const l of p.levels || []) pick(body, cap(l), p.thinking === l, "", () => piSwitch(s.id, { thinking: l }));
-      return;
-    }
-    vendorHead(body, be, true);
-    if (why) body.appendChild(el("p", "sh-note", why));
-    if (be === "claude") {
-      body.appendChild(el("div", "sh-label", "Model"));
-      for (const m of MODELS) pick(body, m.label, isModel(conv?.model, m), why, () => claudeSwitch(s.id, "model", m));
-      body.appendChild(el("p", "sh-note", "Sends /model — claude also saves it as the default for new sessions."));
-      body.appendChild(el("div", "sh-label", "Effort"));
-      const seg = el("div", "seg");
-      for (const e of EFFORTS) {
-        const bt = el("button", conv?.effort === e ? "on" : "", cap(e)); bt.type = "button"; bt.disabled = !!why;
-        bt.addEventListener("click", () => { closeSheet(); claudeSwitch(s.id, "effort", e); });
-        seg.appendChild(bt);
-      }
-      body.appendChild(seg);
-      body.appendChild(el("p", "sh-note", "Sends /effort to this session."));
-    } else {
-      const cur = el("div", "sh-row sh-cur"); const m = el("span", "sh-main");
-      m.append(el("span", "sh-name", pillText(s) || "Model not known yet"), el("span", "sh-dim", "Current model"));
-      cur.appendChild(m); body.appendChild(cur);
-    }
-    const to = Array.isArray(s.handoffTo) ? s.handoffTo : [];
-    if (be !== "claude" && to.includes("claude")) { vendorHead(body, "claude"); handRow(body, s, { to: "claude" }, "Claude"); }
-    if (be !== "codex" && to.includes("codex")) {
-      vendorHead(body, "codex");
-      const box = el("div"); body.appendChild(box);
-      // codex takes its model at launch: a running codex peer is handed to as it is.
-      const live = (s.handoffPeers || []).find((p) => p.backend === "codex" && p.running);
-      const fill = (list) => {
-        box.replaceChildren();
-        if (live) { const m = list.find((x) => x.id === live.model); handRow(box, s, { to: "codex" }, `Codex · ${m?.label || live.model || "current"}`, `${sess(live.id)?.name || live.id} is running`); return; }
-        if (!list.length) handRow(box, s, { to: "codex" }, "Codex", "codex's own default model");
-        for (const x of list) handRow(box, s, { to: "codex", model: x.id }, `Codex · ${x.label || x.id}`, x.label ? x.id : "");
-      };
-      if (codexModels) fill(codexModels);
-      else { box.appendChild(el("p", "sh-note", "Loading…")); const gen = sheetGen; loadCodexModels().then((l) => { if (gen === sheetGen) fill(l); }); }
+  const be = backendOf(s);
+  const st = { open: be === "codex" ? "openai" : be === "pi" ? "pi" : "anthropic", more: false, hi: null, eff: null };
+  const to = Array.isArray(s.handoffTo) ? s.handoffTo : [];
+  const draw = () => openSheet("Model", (body) => {
+    body._owner = st;
+    for (const [g, name, lg] of GROUPS) {
+      const open = st.open === g, h = el("button", "sh-ghead"), mark = lg && logo(lg);
+      h.type = "button"; h.dataset.g = g; h.setAttribute("aria-expanded", String(open));
+      h.append(...(mark ? [mark] : []), el("span", "sh-gname", name), el("span", "sh-chev", "›"));
+      h.addEventListener("click", () => { st.open = open ? null : g; st.more = false; st.hi = st.eff = null; draw(); });
+      body.appendChild(h);
+      if (!open) continue;
+      const box = el("div", "sh-gbody"); box.dataset.g = g; body.appendChild(box);
+      ({ anthropic, openai, google, pi })[g](box);
     }
   });
+  const dimLine = (box, t) => box.appendChild(el("p", "sh-note", t));
+  const row = (box, name, on, go, disabled) => {
+    const r = shRow("button", name); if (on) r.appendChild(el("span", "sh-check", "✓"));
+    r.disabled = !!disabled; r.addEventListener("click", go); box.appendChild(r); return r;
+  };
+  const list = (box, items, render, n = 2) => {
+    items.slice(0, st.more ? items.length : n).forEach(render);
+    if (items.length > n && !st.more) { const m = row(box, "More models", false, () => { st.more = true; draw(); }); m.classList.add("sh-more"); m.appendChild(el("span", "sh-chev", "›")); }
+  };
+  const effRow = (box, levels, cur, go, disabled) => {
+    if (!levels.length) return;
+    const seg = el("div", "seg sh-effort");
+    for (const e of levels) {
+      const bt = el("button", e === cur ? "on" : "", EFF[e] || cap(e)); bt.type = "button"; bt.disabled = !!disabled; bt.dataset.e = e;
+      bt.addEventListener("click", () => go(e)); seg.appendChild(bt);
+    }
+    box.append(el("div", "sh-label", "Effort"), seg);
+  };
+  const hand = (box, req, label) => row(box, label, false, () => confirmHandoff(s, req, label));
+  function anthropic(box) {
+    if (be !== "claude") {
+      if (to.includes("claude")) hand(box, { to: "claude" }, "Claude"); else dimLine(box, "Not offered for this agent");
+      return;
+    }
+    const why = claudeBlock(s); if (why) dimLine(box, why);
+    list(box, MODELS, (m) => row(box, m.label, isModel(conv?.model, m), () => { closeSheet(); claudeSwitch(s.id, "model", m); }, why), 3);
+    effRow(box, EFFORTS, conv?.effort, (e) => { closeSheet(); claudeSwitch(s.id, "effort", e); }, why);
+  }
+  function openai(box) {
+    if (be === "codex") {
+      const cur = el("div", "sh-row sh-cur"); cur.appendChild(el("span", "sh-name", pillText(s) || "Model not known yet")); box.appendChild(cur);
+      dimLine(box, "Switch in its terminal"); return;
+    }
+    if (!to.includes("codex")) { dimLine(box, "Not offered for this agent"); return; }
+    // codex takes its model at launch: a running codex peer is handed to as it is.
+    const live = (s.handoffPeers || []).find((p) => p.backend === "codex" && p.running);
+    const ms = codexModels;
+    if (!ms) { dimLine(box, "Loading…"); return; }
+    if (live) { const m = ms.find((x) => x.id === live.model); hand(box, { to: "codex" }, ["Codex", m?.label || live.model || "current", live.effort && (EFF[live.effort] || cap(live.effort))].filter(Boolean).join(" · ")); return; }
+    if (!ms.length) { dimLine(box, "Codex model list unavailable"); hand(box, { to: "codex" }, "Codex"); return; }
+    list(box, ms, (m) => row(box, m.label || m.id, st.hi === m.id, () => { st.hi = m.id; st.eff = m.defaultEffort || m.efforts[0] || null; draw(); }));
+    const m = ms.find((x) => x.id === st.hi); if (!m) return;
+    effRow(box, m.efforts, st.eff, (e) => { st.eff = e; draw(); });
+    const label = `Codex · ${m.label || m.id}`, go = el("button", "sh-btn primary sh-go", `Continue in ${label}`); go.type = "button";
+    go.addEventListener("click", () => confirmHandoff(s, { to: "codex", model: m.id, ...(st.eff ? { effort: st.eff } : {}) }, st.eff ? `${label} · ${EFF[st.eff] || cap(st.eff)}` : label));
+    box.appendChild(go);
+  }
+  function google(box) { dimLine(box, "Not available yet"); }
+  function pi(box) {
+    const p = s.piControl;
+    if (be !== "pi") { dimLine(box, "Open a Pi agent to switch its model"); return; }
+    if (!p?.connected) { dimLine(box, "Hadron's Pi extension is not connected — switch in Pi's terminal"); return; }
+    list(box, p.models || [], (m) => row(box, m.name || m.id, m.provider === p.model?.provider && m.id === p.model?.id, () => { closeSheet(); piSwitch(s.id, { model: { provider: m.provider, id: m.id } }); }));
+    effRow(box, p.levels || [], p.thinking, (l) => { closeSheet(); piSwitch(s.id, { thinking: l }); });
+  }
+  draw();
+  if (be !== "codex" && to.includes("codex")) loadCodexModels().then(() => { if (sheetOpen && $("sheet-body")._owner === st && st.open === "openai") draw(); });
 });
 // The confirm step, inside the sheet. Hand off sends ONE POST; a refusal shows
 // the server's words and leaves both buttons to try again or cancel; success

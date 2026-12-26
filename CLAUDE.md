@@ -1333,12 +1333,22 @@ npm test
 #                            is launched `<codex argv> -m <model>` (the fixture logs "ARGS -m gpt-5.6-sol") and keeps it as
 #                            `codexModel` on its record; a handoff with a `model` other than the reused codex peer's codexModel
 #                            while its program is up → 409 "<peer> is already running Codex with <model or its default model> —
-#                            hand off without a model, or close it first", neither record changed; 6e: a reboot relaunches `codex -m <model> resume <id>`; GET /api/workspace
-#                            (token) carries `codexModels` [{id, label}] — the config key of that name (validated, ≤ 20), default
-#                            Astra gpt-6-astra and Sol gpt-5.6-sol — the phone's model sheet lists them; the token-bearing sessions list
-#                            carries `handoffPeers` [{backend, id, running, model}] on the source: the peers the route would reuse
-#                            (same matching, familyLinked included), running = the detector reads a non-shell foreground in the peer's pane, model = its
-#                            codexModel or null — absent from the open GET)
+#                            hand off without a model, or close it first", neither record changed; `effort` only with to "codex" and a
+#                            model (else 400), one of that model's levels in codex's list (else 400 naming them), a model not in the list
+#                            → 400 when the list is readable: the peer is launched `<codex argv> -m <model> -c model_reasoning_effort=<effort>`
+#                            and keeps it as `codexEffort` (a handoff without one drops it); a reused running peer with another effort →
+#                            409 "running Codex with <model> (<effort>)"; 6e: a reboot relaunches `codex -m <model> -c
+#                            model_reasoning_effort=<effort> resume <id>`; GET /api/workspace (token) carries `codexModels` [{id, label,
+#                            efforts, defaultEffort}] read from codex's own <CODEX_HOME|~/.codex>/models_cache.json (server/codex-models.js;
+#                            the suite writes a synthetic one under its HOME) — the phone's model sheet lists them; the token-bearing
+#                            sessions list carries `handoffPeers` [{backend, id, running, model, effort}] on the source: the peers the route
+#                            would reuse (same matching, familyLinked included), running = the detector reads a non-shell foreground in the
+#                            peer's pane, model / effort = its codexModel / codexEffort or null — absent from the open GET)
+#   + test-codex-models.js  (server/codex-models.js parseCodexModels / readCodexModels over codex's models_cache.json: only
+#                            visibility "list" entries, sorted by priority (lower = stronger), each {id: slug, label: display_name,
+#                            efforts: supported_reasoning_levels' efforts, defaultEffort: default_reasoning_level when among them};
+#                            ids and levels shape-checked, ≤ 30 models / 10 levels; CODEX_HOME respected; cached by path + mtime + size;
+#                            a missing or unparsable file → [] and a warnOnce naming the path)
 #   + test-pi-state.js      (Pi backend — server/pi.js, @earendil-works/pi-coding-agent 1.8 launched `pi --tui-mode regular
 #                            -e <checkout>/extensions/pi/hadron.ts --session-id <Hadron's uuid>` (the same --session-id opens it
 #                            again on resume; Pi reuses the cursor machinery: CursorRuntimeTracker runtime "pi", performResume,
@@ -1430,7 +1440,7 @@ npm test
 #                            in the same folder never does; every day dir is walked
 #                            (a resumed session appends to the file under its START date), session_meta cached per file; codexStore → CursorRuntimeTracker runtime "codex": no id at launch, the
 #                            folder's newest cli rollout after a working turn → correlated, decideResume(codex) resumes it as
-#                            `<launcher argv> [-m <codexModel>] resume <id>` (-m when the record carries the model picked at handoff), never as cursor; 3 shell polls → clean-exit tombstone. Server side
+#                            `<launcher argv> [-m <codexModel> [-c model_reasoning_effort=<codexEffort>]] resume <id>` (-m / -c when the record carries the model / effort picked at handoff), never as cursor; 3 shell polls → clean-exit tombstone. Server side
 #                            outside the suite: /interrupt on a codex agent sends Escape under the pane lock only when a fresh read
 #                            is working with "esc to interrupt" (409 otherwise); when:idle → 400; handoff to/from codex: test-handoff 6d.
 #                            Chat view (fixtures/codex/rollout-chat.jsonl, synthetic): conversation.js dialect "codex" (codexRecords) reads
@@ -2154,16 +2164,26 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            (stubbed in the test); a failed fetch shows "Couldn't load usage — <reason>" under the context line,
 #                            which stays; the model pill shows
 #                            the conversation's model · effort, a claude pick is ONE POST /message {text "/model <alias>" or
-#                            "/effort <level>" (effort is one segmented row, the handoff rows on screen at 412×915), when "idle", requestId, deviceId} to that agent (typed once into the m33
-#                            fixture), "Switching…" until the wire shows it or 20 s; rows only where the desktop barBlock allows,
-#                            else the reason; Pi with piControl.connected → POST /pi/setting; codex / cursor show the
-#                            current model under "Switch in the terminal"; the sheet groups rows by vendor (a heading with the logo:
-#                            "Anthropic · this agent", "OpenAI") and lists codex from the wire's handoffTo (Cursor is never offered)
-#                            once per GET /api/workspace codexModels entry ("Codex · Astra" / "Codex · Sol", fetched once) — with a
-#                            running codex peer in the wire's handoffPeers (running true — parked or not), ONE row "Codex · <its model's label, or current>" whose POST
-#                            carries no model; such a
-#                            row opens a confirm step in the sheet ("Hand off to Codex · Sol?", what the peer gets, Cancel / Hand
-#                            off): nothing is sent before Hand off, then exactly ONE POST /handoff {to, model?} with both buttons
+#                            "/effort <level>", when "idle", requestId, deviceId} to that agent (typed once into the m33
+#                            fixture), "Switching…" until the wire shows it or 20 s; the model sheet is four collapsible vendor groups
+#                            — Anthropic, OpenAI, Google, Pi — each header with its logo (claude, codex), one open at a time (tapping
+#                            one closes the others, tapping the open one closes it), the agent's vendor open by default (claude →
+#                            Anthropic, codex → OpenAI, pi → Pi); rows are single-line ≥ 44 px with ✓ on the current model and no
+#                            description text; a group shows its two strongest models (Anthropic three: Fable, Opus, Sonnet) and a
+#                            "More models" row that expands in place for that opening only (Anthropic: fable[1m], opus[1m], sonnet[1m], haiku); the effort row is
+#                            one segmented row (Low / Med / High / XHigh / Max / Ultra / Persist, 7 fit at 360 px) with the levels of
+#                            the selected model; claude rows only where the desktop barBlock allows, else the reason; on another backend
+#                            Anthropic is one "Claude" handoff row; OpenAI on a claude agent lists GET /api/workspace codexModels
+#                            (stubbed: a 7-level and a 5-level model + a third under More models; fetched when the sheet opens) — a tap
+#                            highlights the model and shows its levels with its defaultEffort on, "Continue in Codex · <label>" confirms
+#                            {to: "codex", model, effort}; an empty list → "Codex model list unavailable" + a plain "Codex" row ({to:
+#                            "codex"}); a running codex peer in the wire's handoffPeers (running true — parked or not) → ONE row "Codex ·
+#                            <label> · <effort>" whose POST carries no model; on a codex agent OpenAI shows its current model and "Switch
+#                            in its terminal", nothing pickable; Google is "Not available yet"; Pi on a Pi agent with piControl.connected
+#                            (stubbed on the wire) lists Pi's models and its levels, a tap → POST /pi/setting {model} or {thinking};
+#                            elsewhere "Open a Pi agent to switch its model"; Cursor is never offered; a handoff
+#                            row opens a confirm step in the sheet ("Hand off to Codex · Sol · High?", what the peer gets, Cancel / Hand
+#                            off): nothing is sent before Hand off, then exactly ONE POST /handoff {to, model?, effort?} with both buttons
 #                            disabled in flight (route stubbed); a refusal shows the server's error in the sheet with the buttons
 #                            back; success replaces the sheet's history entry with the peer's conversation, Back returns to the
 #                            agent handed from; a member with handoff.dir "in" opens with "Continued from <Claude|Codex|Cursor>"
@@ -2177,7 +2197,7 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            server's 415 text; a failed chip keeps its reason and holds Send (text typed too) until × removes it,
 #                            no retry; an upload with no answer for 60 s is failed "No answer from the server" with its request
 #                            aborted, also when the headers came and the body stalled (the page's setTimeout(…, 60000) shortened in
-#                            the test); m46-{list,conversation,permission,composer,sheets,360}.png)
+#                            the test); m46-{list,conversation,permission,composer,sheets,360}.png, sheet-anthropic.png and sheet-openai.png at 360×780)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

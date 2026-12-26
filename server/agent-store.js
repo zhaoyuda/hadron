@@ -303,6 +303,7 @@ export function saveAgent(agent) {
   }
   // The codex model a handoff to codex picked (index.js launchLine / resumeScreenAgent pass it as -m).
   if (typeof agent.codexModel === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(agent.codexModel)) data.codexModel = agent.codexModel;
+  if (data.codexModel && typeof agent.codexEffort === "string" && /^[a-z]{1,16}$/.test(agent.codexEffort)) data.codexEffort = agent.codexEffort;
   // The claude ⇄ cursor handoff link (server/handoff.js): the peer agent, which
   // way the work went, when, and the handoff file — absent unless handed off.
   const h = agent.handoff;
