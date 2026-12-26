@@ -140,6 +140,9 @@ for (const d of [HOME, FIX, PROJ, join(WS, ".hadron")]) mkdirSync(d, { recursive
 writeFileSync(join(HOME, ".profile"), `export PATH="${FIX}:$PATH"\n`);
 writeFileSync(join(HOME, ".bashrc"), `export PATH="${FIX}:$PATH"\n`);
 const FIXTURE = join(FIX, "claude");
+// DIALOG: claude's Bash permission dialog (blocked "Needs input") until IDLE or WORK.
+const DIALOG = join(T, "dialog.txt");
+writeFileSync(DIALOG, ["", "● Bash(rm -f zz.txt)", "  ⎿  Waiting…", "", "─".repeat(60), " Bash command", " rm -f zz.txt", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", "", " Esc to cancel · Tab to amend", ""].join("\n"));
 writeFileSync(FIXTURE, `#!/usr/bin/env bash
 if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a claude bash "$0" "$@"; fi
 LOG="$1"; shift
@@ -147,9 +150,10 @@ case "$LOG" in /*) printf 'ARGS %s\\n' "$*" >> "$LOG" ;; esac   # \`claude --hel
 printf '\\n❯ \\n'
 while IFS= read -r line; do
   # WORK: a turn (a ticking spinner) until IDLE — typed with tmux send-keys, never logged.
-  if [ -n "$SPIN" ] && { [ "$line" = WORK ] || [ "$line" = IDLE ]; }; then kill "$SPIN" 2>/dev/null; wait "$SPIN" 2>/dev/null; SPIN=; fi
+  if [ -n "$SPIN" ] && { [ "$line" = WORK ] || [ "$line" = IDLE ] || [ "$line" = DIALOG ]; }; then kill "$SPIN" 2>/dev/null; wait "$SPIN" 2>/dev/null; SPIN=; fi
   if [ "$line" = WORK ]; then ( i=1; while :; do printf '\\e[2J\\e[H\\n✻ Thinking… (%ss · 12 tokens)\\n\\n❯ \\n' "$i"; i=$((i+1)); sleep 0.3; done ) & SPIN=$!; continue; fi
   if [ "$line" = IDLE ]; then printf '\\e[2J\\e[H\\n❯ \\n'; continue; fi
+  if [ "$line" = DIALOG ]; then printf '\\e[2J\\e[H'; cat "${DIALOG}"; continue; fi
   printf '%s\\n' "$line" >> "$LOG"; printf '\\n❯ \\n'
 done
 `);
@@ -580,8 +584,7 @@ async function live() {
     const fm = await api("POST", `/api/sessions/${xp}/message`, { text: "follow-up for codex", requestId: "m-follow-1", when: "auto" });
     ok(fm.status === 202 && fm.json?.queued === true, `a message to the peer while its handoff is pending is queued (${fm.status} ${fm.json?.error || ""})`);
     const fs1 = await api("POST", `/api/sessions/${xp}/outbox/m-follow-1/send`);
-    // (the handoff may already have landed: then the entry is no longer queued and the route says so)
-    ok((fs1.status === 202 && fs1.json?.queued === true) || (fs1.status === 409 && fs1.json?.entry?.state !== "queued"), `…"Send now" on it while the handoff is pending stays queued (${fs1.status} ${fs1.json?.error || fs1.json?.reason || ""})`);
+    ok(fs1.status === 202 && fs1.json?.queued === true, `…"Send now" on it while the handoff is pending stays queued (${fs1.status} ${fs1.json?.error || fs1.json?.reason || ""})`);
     const xpeer = onDisk(xp);
     ok(xpeer.backend === "codex" && xpeer.launchCommand === "cx-fix" && xpeer.handoff?.peer === did && onDisk(did).handoff?.peer === xp && onDisk(did).parked === true, "peer: codex backend, linked both ways, source parked");
     ok(await until(() => paneCmd(xp) === "codex", 15000), "codex runs in the peer's pane");
@@ -720,6 +723,42 @@ async function live() {
     ok(xs().split("codex queued one").length === 2 && xs().split("codex queued two").length === 2 && xs().split("# Handoff from Claude Code").length === 2, "…each exactly once");
     const rp = await q("hq-3", "codex queued one");
     ok(rp.status === 200 && rp.json?.replay === true && rp.json?.peer?.id === `${eid}-codex`, `a replay after it fired → 200, nothing sent again (${rp.status} ${rp.json?.error || ""})`);
+    // A NEW message sent to the parked source after it fired (the phone had not
+    // followed yet): one entry in the peer's outbox, no second handoff.
+    const XL2 = read(XLOG).length, xs2 = () => read(XLOG).slice(XL2);
+    const nf = await q("hq-5", "codex after it fired");
+    ok(nf.status === 200 && nf.json?.peer?.id === `${eid}-codex` && nf.json?.entry?.id === "hq-5", `a new requestId after it fired → 200, queued on the peer (${nf.status} ${nf.json?.error || ""})`);
+    ok(await until(() => xs2().includes("codex after it fired"), 20000), "…it reaches codex");
+    await sleep(2500);
+    ok(xs2().split("codex after it fired").length === 2 && !xs2().includes("# Handoff from Claude Code") && !onDisk(eid).handoffQueued, `…once, with no second handoff text (${JSON.stringify(xs2().slice(0, 200))})`);
+    // A queue left on disk by a crash after the handoff was made: the next boot
+    // passes the messages on and drops it, never a second handoff.
+    { const g = new Promise((r) => server.once("exit", r)); server.kill("SIGKILL"); await g; }
+    const hrec = onDisk(eid);
+    writeFileSync(join(WS, ".hadron", "agents", `${eid}.json`), JSON.stringify({ ...hrec, handoffQueued: { to: "codex", messages: [{ text: "codex after a crash", requestId: "hq-6", at: hrec.handoff.at }], at: hrec.handoff.at } }, null, 2));
+    const XL3 = read(XLOG).length, xs3 = () => read(XLOG).slice(XL3);
+    await startServer("handoff-boot-6");
+    ok(await until(() => !onDisk(eid).handoffQueued, 15000), "a queue on a source already handed off is dropped at boot");
+    ok(await until(() => xs3().includes("codex after a crash"), 20000), "…its message reaches codex");
+    await sleep(2500);
+    ok(xs3().split("codex after a crash").length === 2 && !xs3().includes("# Handoff from Claude Code") && onDisk(eid).handoff?.peer === `${eid}-codex`, `…once, with no second handoff text (${JSON.stringify(xs3().slice(0, 200))})`);
+
+    // A permission dialog is no end of the turn: the queue waits through it and fires once the source is idle.
+    const fr = await api("POST", "/api/sessions", { name: "foxtrot", cwd: PROJ, launchCommand: "cc-fix", group: "Workers", task: "check the dialog", autostart: true });
+    const fid = fr.json?.id;
+    ok(fr.status === 201 && await until(() => paneCmd(fid) === "claude", 15000) && await until(() => read(LOG).includes("check the dialog"), 15000), "a claude source foxtrot");
+    const fkey = (k) => tmuxSafe(["send-keys", "-t", `=${paneOf(fid)}:`, k, "Enter"]);
+    fkey("WORK");
+    ok(await until(async () => (await listed(fid))?.state === "working", 10000), "…working");
+    ok((await handoff(fid, { to: "codex", when: "idle", message: { text: "after the dialog", requestId: "hq-f1" } })).status === 202, "…a handoff queued");
+    fkey("DIALOG");
+    ok(await until(async () => { const l = await listed(fid); return l?.state === "blocked" && l.blockReason === "Needs input"; }, 10000), `…then a permission dialog (${JSON.stringify(await listed(fid).then((l) => [l?.state, l?.blockReason]))})`);
+    await sleep(6000);
+    ok(onDisk(fid).handoffQueued?.messages?.length === 1 && !onDisk(fid).handoff && !onDisk(fid).parked && !(await listed(`${fid}-codex`)), `a dialog shown past the fire threshold fires nothing (${JSON.stringify(onDisk(fid).handoff)})`);
+    const XL4 = read(XLOG).length;
+    fkey("IDLE");
+    ok(await until(() => !onDisk(fid).handoffQueued && onDisk(fid).handoff?.peer === `${fid}-codex` && onDisk(fid).parked === true, 15000), "answered and idle → the handoff is made");
+    ok(await until(() => read(XLOG).slice(XL4).includes("after the dialog"), 30000), "…and its message reaches codex");
   }
 
   console.log("\n7. no leaks");

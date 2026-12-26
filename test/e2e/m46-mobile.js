@@ -880,8 +880,8 @@ try {
   await page.locator("#back").tap();
 
   // ── lazy handoff: a pick across vendors is a pending target; Send asks the server for the handoff with the message in it (stubbed routes) ──
-  let hoAnswer = null, hoN = 0;
-  await page.route("**/api/sessions/alpha/handoff", async (route) => { hoN++; await sleep(1200); return route.fulfill(typeof hoAnswer === "function" ? hoAnswer(JSON.parse(route.request().postData())) : hoAnswer); });
+  let hoAnswer = null, hoN = 0, hoAbort = 0;
+  await page.route("**/api/sessions/alpha/handoff", async (route) => { hoN++; await sleep(1200); if (hoAbort > 0) { hoAbort--; return route.abort(); } return route.fulfill(typeof hoAnswer === "function" ? hoAnswer(JSON.parse(route.request().postData())) : hoAnswer); });
   await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
   const openCodex = async (model) => {
     await mpill.tap(); await until(() => sheet.isVisible(), 3000);
@@ -945,17 +945,38 @@ try {
   await pendLast.locator("button.hand-x").tap();
   r.ok(await until(async () => (await page.locator("#input").inputValue()) === "hello codex" && (await page.locator("#pending .pend").count()) === 0 && await sendErr.isHidden(), 5000) && hqDel === 1, `✕ → one DELETE /handoff/queued, the text back in the composer, the row gone (${hqDel} / ${await page.locator("#input").inputValue()})`);
   r.ok(await until(async () => await chip.isVisible() && (await chipText.textContent()) === "Next message → Codex · Sol · High", 4000), "…and the target is on the chip again");
-  // a request failure: the text kept, one reason line, Send retries
-  hoAnswer = { status: 500, json: { error: "boom (test)" } };
+  // a refusal (4xx): the text kept, one reason line, Send retries
+  hoAnswer = { status: 409, json: { error: "boom (test)" } };
   const nF = reqs.length;
   await sendBtn.tap();
-  r.ok(await until(async () => (await sendErr.textContent()) === "Handoff not done — boom (test)" && (await page.locator("#input").inputValue()) === "hello codex" && await chip.isVisible(), 6000) && await sendErr.locator("button").count() === 0, `a 5xx: "Handoff not done — boom (test)", the text and the chip kept, no buttons (${await sendErr.textContent()})`);
+  r.ok(await until(async () => (await sendErr.textContent()) === "Handoff not done — boom (test)" && (await page.locator("#input").inputValue()) === "hello codex" && await chip.isVisible(), 6000) && await sendErr.locator("button").count() === 0 && hos(nF).length === 1, `a 4xx: "Handoff not done — boom (test)", one POST, the text and the chip kept, no buttons (${await sendErr.textContent()})`);
   hoAnswer = queueAnswer;
   await sendBtn.tap();
   r.ok(await until(() => hos(nF).length === 2, 5000) && await until(async () => (await seText.textContent()) === "Waiting for Claude to finish…", 5000), "…Send again is the retry: a second POST, now queued");
+  // no answer: asked again with the SAME requestId, never "not done"
+  await pendLast.locator("button.hand-x").tap();
+  r.ok(await until(async () => (await page.locator("#input").inputValue()) === "hello codex" && await chip.isVisible(), 5000) && hqDel === 2, "(cancelled again for the next case)");
+  hoAbort = 1;
+  const nA = reqs.length;
+  await sendBtn.tap();
+  r.ok(await until(async () => (await seText.textContent()) === "Waiting for Claude to finish…", 10000), `the first POST aborted: retried, then queued (${await sendErr.textContent()})`);
+  const ab = hos(nA).map((x) => JSON.parse(x.b).message?.requestId);
+  r.ok(ab.length === 2 && ab[0] === ab[1] && !!ab[0] && (await page.locator("#input").inputValue()) === "", `…two POSTs with the same requestId, the composer empty (${ab.join(" ")})`);
+  await pendLast.locator("button.hand-x").tap();
+  r.ok(await until(async () => (await page.locator("#input").inputValue()) === "hello codex" && await chip.isVisible(), 5000) && hqDel === 3, "(cancelled again)");
+  // no answer at all (a 5xx is no refusal either): "Not sure this was sent", Try again reuses the id
+  hoAnswer = { status: 502, json: { error: "bad gateway (test)" } }; hoAbort = 2;
+  const nU = reqs.length;
+  await sendBtn.tap();
+  r.ok(await until(async () => (await seText.textContent()) === "Not sure this was sent — bad gateway (test)" && await seBtn("Try again").isVisible(), 15000) && (await page.locator("#input").inputValue()) === "", `three tries without a readable answer: "Not sure this was sent", Try again, the text not back in the composer (${await sendErr.textContent()})`);
+  hoAnswer = queueAnswer;
+  await seBtn("Try again").tap();
+  r.ok(await until(async () => (await seText.textContent()) === "Waiting for Claude to finish…", 6000), "Try again → queued");
+  const ub = hos(nU).map((x) => JSON.parse(x.b).message?.requestId);
+  r.ok(ub.length === 4 && new Set(ub).size === 1, `…all four POSTs carried one requestId (${ub.join(" ")})`);
   // a fire-time error on the server (handoffQueued.error): the queue is taken back, the text in the composer, one reason line
   hq = { ...hq, error: "no codex launcher (test)" };
-  r.ok(await until(async () => (await sendErr.textContent()) === "Handoff not done — no codex launcher (test)" && (await page.locator("#input").inputValue()) === "hello codex", 8000) && hqDel === 2, `handoffQueued.error: one DELETE, the text back, "Handoff not done — …" (${hqDel} / ${await sendErr.textContent()})`);
+  r.ok(await until(async () => (await sendErr.textContent()) === "Handoff not done — no codex launcher (test)" && (await page.locator("#input").inputValue()) === "hello codex", 8000) && hqDel === 4, `handoffQueued.error: one DELETE, the text back, "Handoff not done — …" (${hqDel} / ${await sendErr.textContent()})`);
   // the 5-min prompt (shortened by the test hook): Keep waiting hides it, Stop and switch sends one /interrupt
   await page.evaluate(() => localStorage.setItem("hadron-m-test-stop-prompt-ms", "2000"));
   await sendBtn.tap();

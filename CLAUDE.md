@@ -1358,7 +1358,9 @@ npm test
 #                            `when` the route is unchanged (working → 409), `when` other than "idle" or an empty message → 400; DELETE
 #                            …/handoff/queued → {texts} (404 when none, 409 once started); the source calm for 3 ticks → the handoff is made and the
 #                            messages land in the peer's outbox after the handoff text, each exactly once, a replay then → 200 {replay, peer}; a
-#                            restart keeps the queue; a fire-time failure → handoffQueued.error, one log line by agent id, a doctor note, no retry)
+#                            restart keeps the queue; a fire-time failure → handoffQueued.error, one log line by agent id, a doctor note, no retry;
+#                            calm = idle/done or a switch block, never a dialog; a new requestId after it fired → one peer outbox entry, no second
+#                            handoff; a queue left on an already handed-off source at boot is passed on and dropped, no second handoff)
 #   + test-codex-models.js  (server/codex-models.js parseCodexModels / readCodexModels over codex's models_cache.json: only
 #                            visibility "list" entries, sorted by priority (lower = stronger), each {id: slug, label: display_name,
 #                            efforts: supported_reasoning_levels' efforts, defaultEffort: default_reasoning_level when among them};
@@ -2224,7 +2226,8 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            the test) it asks "Claude is still working. Stop it and switch now?" with Stop and switch (ONE POST /interrupt; a
 #                            refusal "Not stopped — <error>") and Keep waiting (another wait); handoffQueued.started → "Handing off to Codex…";
 #                            handoffQueued.error → the client takes the queue back (DELETE) and shows "Handoff not done — <error>" with the text in
-#                            the composer; a refusal (5xx, network) keeps the text and the chip ("Handoff not done — <error>", Send retries); once
+#                            the composer; a 4xx refusal keeps the text and the chip ("Handoff not done — <error>", Send retries); no readable answer
+#                            (aborted, 5xx) → up to 3 tries with the same requestId, then "Not sure this was sent" + Try again (same id); once
 #                            the source's handoff names the peer the view moves to the peer (Back returns to the source, its chip gone) with the
 #                            messages as its pending rows and "Starting Codex…" while its handoff.pending holds; the peer's handoff.error is
 #                            #hand-err "Handoff not delivered — <error>" with no buttons; at rest the route answers 200 {peer} and the peer opens

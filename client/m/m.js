@@ -735,7 +735,7 @@ function renderHandChip() {
 function handLine() {
   const s = sess(openId);
   if (!s) return null;
-  if (sendErr?.agent === openId) return { err: true, text: sendErr.text };
+  if (sendErr?.agent === openId) return { err: true, text: sendErr.text, acts: sendErr.acts };
   const h = s.handoff;
   if (h?.dir === "in" && h.pending && !h.error) return { text: `Starting ${PROG[backendOf(s)] || "the agent"}…` };
   const q = s.handoffQueued;
@@ -770,13 +770,26 @@ function putDraft(id, text) {
   try { localStorage.setItem(draftKey(id), v); } catch {}
   if (openId === id) { input.value = v; autosize(); renderSendStop(); }
 }
-async function handSend(agent, t, text) {
-  const typed = input.value.replace(/\s+$/, ""), requestId = newId();
-  clearAtts(agent);
-  if (openId === agent) { input.value = ""; autosize(); renderSendStop(); }
-  try { localStorage.removeItem(draftKey(agent)); } catch {}
+// Only a 4xx the server answered in full is a refusal (as post() reads it).
+// Anything else — no answer, a body that broke off, a 5xx — may have been
+// taken: asked again with the SAME requestId (the server dedupes by it), and
+// still nothing → "Not sure this was sent", retried on a tap, never a new id.
+const HAND_TRIES = 3;
+const handRefused = (r) => !!(r && !r.lost && r.data && r.status >= 400 && r.status < 500);
+async function handSend(agent, t, text, again) {
+  const typed = again ? again.typed : input.value.replace(/\s+$/, ""), requestId = again ? again.requestId : newId();
+  if (!again) {
+    clearAtts(agent);
+    if (openId === agent) { input.value = ""; autosize(); renderSendStop(); }
+    try { localStorage.removeItem(draftKey(agent)); } catch {}
+  } else if (sendErr?.agent === agent) { sendErr = null; if (openId === agent) renderSendErr(); }
   let r = null;
-  try { r = await api(`/api/sessions/${enc(agent)}/handoff`, { method: "POST", body: { ...handReq(t), when: "idle", message: { text, requestId } }, timeout: 60000 }); } catch {}
+  for (let i = 0; i < HAND_TRIES; i++) {
+    if (i) await new Promise((ok) => setTimeout(ok, 1000 * i));
+    r = null;
+    try { r = await api(`/api/sessions/${enc(agent)}/handoff`, { method: "POST", body: { ...handReq(t), when: "idle", message: { text, requestId } }, timeout: 60000 }); } catch {}
+    if (r?.ok || r?.status === 202 || handRefused(r)) break;
+  }
   const s = sess(agent), peer = r?.ok ? r.data?.peer : null;
   if (r?.ok && peer && typeof peer.id === "string") {
     store.set(handKey(agent), null);
@@ -789,10 +802,13 @@ async function handSend(agent, t, text) {
     if (s) s.handoffQueued = r.data.handoffQueued;
     const l = handQ.get(agent);
     handQ.set(agent, { t, since: l?.since || Date.now(), stopErr: null });
-  } else {
-    // nothing was queued: the text (attached paths included) and the target stay
+  } else if (handRefused(r)) {
+    // refused: nothing was queued — the text (attached paths included) and the target stay
     putDraft(agent, typed || text);
     sendErr = { agent, text: `Handoff not done — ${whyNot(r)}` };
+  } else {
+    // no answer we can read: it may be queued — the text waits here for the same request again
+    sendErr = { agent, uncertain: requestId, text: `Not sure this was sent — ${whyNot(r)}`, acts: [["Try again", () => handSend(agent, t, text, { requestId, typed })]] };
   }
   if (openId === agent) { renderHandChip(); renderPill(); renderPending(); renderSendStop(); }
 }
@@ -822,6 +838,14 @@ async function takeBackHandoff(agent, err) {
 // Each poll: a handoff this device queued that the server made opens the peer;
 // one that failed there is taken back.
 function followHandoffs() {
+  // "Not sure this was sent", and the poll shows it was: queued after all
+  const u = sendErr?.uncertain && sess(sendErr.agent);
+  if (u?.handoffQueued?.messages?.some((m) => m.requestId === sendErr.uncertain)) {
+    const t = store.get(handKey(sendErr.agent));
+    store.set(handKey(sendErr.agent), null);
+    handQ.set(sendErr.agent, { t, since: Date.now(), stopErr: null });
+    if (openId === sendErr.agent) { sendErr = null; renderHandChip(); renderPill(); renderPending(); renderSendStop(); } else sendErr = null;
+  }
   for (const [src, l] of handQ) {
     const s = sess(src); if (!s) continue;
     const q = s.handoffQueued, h = s.handoff;

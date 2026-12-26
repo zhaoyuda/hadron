@@ -1391,6 +1391,11 @@ app.get("/api/doctor", async (req, res) => {
       finding.message += ` · queued handoff not made: ${session.handoffQueued.error}`;
       if (finding.level !== "red") finding.level = "yellow";
     }
+    const hbusy = handoffBusyFor(session);
+    if (hbusy) {
+      finding.message += ` · queued handoff waiting ${Math.round(hbusy.ms / 1000)} s — ${hbusy.reason}`;
+      if (finding.level !== "red") finding.level = "yellow";
+    }
     if (session.handoff?.error) {
       finding.message += ` · handoff not delivered: ${session.handoff.error}`;
       if (finding.level !== "red") finding.level = "yellow";
@@ -4216,6 +4221,15 @@ async function queueHandoff(s, opts, entry) {
   const peer = s.handoff?.dir === "out" && isValidId(s.handoff.peer) ? sessions.get(s.handoff.peer) : null;
   const there = peer && Array.isArray(peer.outbox) ? peer.outbox.find((e) => e.id === msg.requestId) : null;
   if (there) return { status: 200, json: { ok: true, replay: true, peer: resolvedSession(peer), entry: there } };
+  // Handed off to that program already (a send that had not yet followed the
+  // source to its peer): the message joins the peer's outbox, no second handoff.
+  const fired = handedOffTo(s, opts.to);
+  if (fired) {
+    await queueOnPeer(fired, [msg]);
+    const entry = (fired.outbox || []).find((e) => e.id === msg.requestId);
+    if (!entry) return { status: 429, json: { error: `the outbox of ${fired.id} is full` } };
+    return { status: 200, json: { ok: true, peer: resolvedSession(fired), entry } };
+  }
   const r = await performHandoff(s, opts);
   if (r.busy) {
     s.handoffQueued = { ...handoffQueuedOpts(opts), messages: [msg], at: new Date().toISOString() };
@@ -4230,27 +4244,78 @@ async function queueHandoff(s, opts, entry) {
   await queueOnPeer(r.peer, [msg]);
   return { status: 200, json: { ...r.json, peer: resolvedSession(r.peer) } };
 }
+// The live peer `s` was handed off to, when it runs `to` and the source is
+// parked by that handoff (made at or after `since`, when given) — else null.
+function handedOffTo(s, to, since) {
+  if (s.handoff?.dir !== "out" || !s.parked || !isValidId(s.handoff.peer)) return null;
+  if (since && !(typeof s.handoff.at === "string" && s.handoff.at >= since)) return null;
+  const peer = sessions.get(s.handoff.peer);
+  return peer && !peer.archived && backendOf(peer) === to ? peer : null;
+}
+// The queue's messages onto the peer, then the queue off the source. A peer
+// that cannot be saved keeps the queue (error on it → doctor note, warned once).
+async function passQueuedOn(s, q, peer) {
+  const messages = s.handoffQueued?.messages || q.messages;
+  try { await queueOnPeer(peer, messages); } catch (e) {
+    delete q.started;
+    q.error = `the messages could not be passed on to ${peer.id} (${e.code || "error"})`;
+    warnOnce(`handoff-queued:${s.id}`, `[handoff] ${s.id}: the queued handoff was made but ${q.error}`);
+    await saveAgentLocked(s);
+    return;
+  }
+  delete s.handoffQueued;
+  await saveAgentLocked(s);
+  console.log(`[handoff] ${s.id}: queued handoff made, ${messages.length} message(s) passed on`);
+}
 // One tick of the dispatcher: fire every queued handoff whose moment has come.
 const handoffFiring = new Set();
 const handoffCalm = new Map();
 const HANDOFF_CALM_TICKS = 3;
+// A fire that keeps answering busy (the peer stuck in a turn): warned once and
+// a doctor note after HANDOFF_BUSY_WARN_MS.
+const handoffBusy = new Map();
+const HANDOFF_BUSY_WARN_MS = Number(process.env.HADRON_HANDOFF_BUSY_WARN_MS) || 60000;
+function handoffBusyFor(s) {
+  const b = handoffBusy.get(s.id);
+  if (!b || !s.handoffQueued) return null;
+  const ms = Date.now() - b.since;
+  return ms >= HANDOFF_BUSY_WARN_MS ? { ms, reason: b.reason } : null;
+}
 function fireQueuedHandoffs() {
   for (const s of sessions.values()) {
     const q = s.handoffQueued;
-    if (!q) { handoffCalm.delete(s.id); continue; }
+    if (!q) { handoffCalm.delete(s.id); handoffBusy.delete(s.id); continue; }
     if (q.error || s.archived || handoffFiring.has(s.id) || handoffLocks.has(s.id)) continue;
+    // Made already (a crash between the handoff and dropping the queue):
+    // only the messages are passed on, never a second handoff.
+    const done = handedOffTo(s, q.to, q.at);
+    if (done) {
+      handoffFiring.add(s.id);
+      passQueuedOn(s, q, done).catch((e) => console.error(`[handoff] ${s.id}: ${e.message}`)).finally(() => handoffFiring.delete(s.id));
+      continue;
+    }
     // The state reads idle right after a boot until the detector's verdict
     // lands: fire only after HANDOFF_CALM_TICKS ticks in a row read the pane
-    // out of a turn (a handoff fired mid-turn would park a working agent).
-    const calm = monitors.get(s.id)?.verdictSeen && s.state !== "working" && !staleSettled(s.id);
+    // out of a turn (a handoff fired mid-turn would park a working agent) —
+    // idle / done, or a block a switch is the way out of; never a dialog.
+    const calm = monitors.get(s.id)?.verdictSeen && outboxSwitchable(s) && !staleSettled(s.id);
     const n = calm ? (handoffCalm.get(s.id) || 0) + 1 : 0;
     handoffCalm.set(s.id, n);
+    if (!calm) handoffBusy.delete(s.id);
     if (n < HANDOFF_CALM_TICKS) continue;
     handoffFiring.add(s.id);
     (async () => {
       q.started = true;
       const r = await performHandoff(s, handoffQueuedOpts(q));
-      if (r.busy) { delete q.started; return; }
+      if (r.busy) {
+        delete q.started;
+        const b = handoffBusy.get(s.id) || { since: Date.now() };
+        b.reason = String(r.json?.error || "busy").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 200);
+        handoffBusy.set(s.id, b);
+        if (Date.now() - b.since >= HANDOFF_BUSY_WARN_MS) warnOnce(`handoff-busy:${s.id}`, `[handoff] ${s.id}: the queued handoff has waited over ${Math.round(HANDOFF_BUSY_WARN_MS / 1000)} s — ${b.reason}`);
+        return;
+      }
+      handoffBusy.delete(s.id);
       if (r.status !== 200) {
         delete q.started;
         q.error = String(r.json?.error || "the handoff failed").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 300);
@@ -4258,12 +4323,9 @@ function fireQueuedHandoffs() {
         await saveAgentLocked(s);
         return;
       }
-      // Messages sent while it fired came along (read after the await).
-      const messages = s.handoffQueued?.messages || q.messages;
-      delete s.handoffQueued;
-      await saveAgentLocked(s);
-      await queueOnPeer(r.peer, messages);
-      console.log(`[handoff] ${s.id}: queued handoff made, ${messages.length} message(s) passed on`);
+      // Messages sent while it fired came along (read inside, after the await):
+      // onto the peer first, the queue dropped only once they are there.
+      await passQueuedOn(s, q, r.peer);
     })().catch((e) => console.error(`[handoff] ${s.id}: ${e.message}`)).finally(() => handoffFiring.delete(s.id));
   }
 }
