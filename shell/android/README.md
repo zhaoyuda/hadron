@@ -44,9 +44,15 @@ phone (`allowBackup="false"` + `dataExtractionRules`).
 
 Behaviour: back = page history back, then exit; the WebView navigates only to the
 stored page path (`/m`) — links to another origin or another path on the server open
-in the system browser; `<input type=file>` opens the system picker; the soft keyboard
+in the system browser; `<input type=file>` opens the system picker (several files when the input has
+`multiple`); a same-origin download link (the Files sheet's `/api/file?path=…`) is
+fetched by Android's DownloadManager into the public Downloads folder (API 29+; the
+app's own Downloads folder on API 26-28, so no storage permission), named after the
+`path` parameter's basename, with the page's cookies so the HttpOnly session cookie
+authorises it, a "Downloading <name>" toast and a notification when done — the page
+stays where it is, and a download link to another origin is ignored; the soft keyboard
 shrinks the page (window insets on API 30+, adjustResize below); no zoom, text zoom
 100 %; cookies flushed on pause. Nothing is logged — no address, no token, and the
 page's console is kept out of logcat.
 
-Not in this cut: notifications, a badge, a settings screen, downloads, auto-update.
+Not in this cut: notifications, a badge, a settings screen, auto-update.

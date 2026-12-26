@@ -1,6 +1,8 @@
 package dev.hadron.shell;
 
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.ClipData;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
@@ -11,6 +13,7 @@ import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -25,6 +28,7 @@ import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SslErrorHandler;
+import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -38,6 +42,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /**
  * Hadron on Android: one WebView on the server's phone page (<server>/m).
@@ -122,6 +127,7 @@ public class MainActivity extends Activity {
                     return true;
                 }
                 if (isPage(u)) return false;
+                if (pageFinished && isFileDownload(u)) { download(u.toString(), null, null, null); return true; }
                 if (!pageFinished) {
                     // a redirect before /m ever showed: opening it elsewhere would leave a blank page
                     loadFailed("The server redirected to " + (sameOrigin(u) ? u.getPath() : u.getHost()), false);
@@ -142,12 +148,13 @@ public class MainActivity extends Activity {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                if (req.isForMainFrame()) loadFailed(String.valueOf(err.getDescription()), true);
+                // only the page itself: a download link's aborted navigation is no failed page
+                if (req.isForMainFrame() && isPage(req.getUrl())) loadFailed(String.valueOf(err.getDescription()), true);
             }
 
             @Override
             public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse res) {
-                if (req.isForMainFrame()) {
+                if (req.isForMainFrame() && isPage(req.getUrl())) {
                     int code = res.getStatusCode();
                     loadFailed("The server answered HTTP " + code
                         + (code == 403 ? " — is this host name allowed by the server (HADRON_ALLOWED_HOSTS)?" : ""),
@@ -186,7 +193,9 @@ public class MainActivity extends Activity {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = cb;
                 try {
-                    startActivityForResult(params.createIntent(), PICK_FILE);
+                    Intent pick = params.createIntent();
+                    if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    startActivityForResult(pick, PICK_FILE);
                     return true;
                 } catch (ActivityNotFoundException e) {
                     fileCallback = null;
@@ -194,6 +203,68 @@ public class MainActivity extends Activity {
                 }
             }
         });
+
+        // <a href="/api/file?path=…" download> on the page: Android's DownloadManager fetches it
+        // with the page's cookies (the HttpOnly session cookie authorises the GET)
+        web.setDownloadListener((url, userAgent, disposition, mime, length) -> download(url, userAgent, disposition, mime));
+    }
+
+    /** A file link on the server (the Files sheet's /api/file?path=…). */
+    private boolean isFileDownload(Uri u) {
+        return sameOrigin(u) && "/api/file".equals(u.getPath());
+    }
+
+    /** Hand a same-origin download to DownloadManager; anything else is ignored. Nothing is logged. */
+    private void download(String url, String userAgent, String disposition, String mime) {
+        Uri u = url == null ? null : Uri.parse(url);
+        if (!sameOrigin(u)) return;
+        String name = downloadName(u, url, disposition, mime);
+        try {
+            DownloadManager.Request r = new DownloadManager.Request(u);
+            String cookie = CookieManager.getInstance().getCookie(url);
+            if (cookie != null && !cookie.isEmpty()) r.addRequestHeader("Cookie", cookie);
+            if (userAgent != null && !userAgent.isEmpty()) r.addRequestHeader("User-Agent", userAgent);
+            if (mime != null && !mime.isEmpty() && !"application/octet-stream".equals(mime)) r.setMimeType(mime);
+            r.setTitle(name);
+            r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            // API 29+: the public Downloads folder needs no permission. API 26-28 would need
+            // WRITE_EXTERNAL_STORAGE granted at run time: use the app's own Downloads folder there.
+            if (Build.VERSION.SDK_INT >= 29) r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
+            else r.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, name);
+            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) throw new IllegalStateException();
+            dm.enqueue(r);
+            Toast.makeText(this, "Downloading " + name, Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException e) {
+            Toast.makeText(this, "Could not download " + name, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** The file's name: the path parameter's basename, else what the response/URL suggests. */
+    static String downloadName(Uri u, String url, String disposition, String mime) {
+        String name = null;
+        String path = null;
+        try { path = u.getQueryParameter("path"); } catch (RuntimeException ignored) { }
+        if (path != null) {
+            String p = path.replace('\\', '/');
+            while (p.endsWith("/")) p = p.substring(0, p.length() - 1);
+            name = p.substring(p.lastIndexOf('/') + 1);
+        }
+        if (name == null || name.isEmpty()) name = URLUtil.guessFileName(url, disposition, mime);
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            b.append(c < 0x20 || c == 0x7f || "/\\:*?\"<>|".indexOf(c) >= 0 ? '_' : c);
+        }
+        String safe = b.toString().trim();
+        while (safe.startsWith(".")) safe = safe.substring(1);
+        if (safe.isEmpty()) safe = "download";
+        if (safe.length() > 120) {
+            int dot = safe.lastIndexOf('.');
+            String ext = dot > 0 && safe.length() - dot <= 12 ? safe.substring(dot) : "";
+            safe = safe.substring(0, 120 - ext.length()) + ext;
+        }
+        return safe;
     }
 
     private boolean sameOrigin(Uri u) {
@@ -280,11 +351,28 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         if (request == PICK_FILE) {
-            if (fileCallback != null) fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+            if (fileCallback != null) fileCallback.onReceiveValue(pickedFiles(result, data));
             fileCallback = null;
             return;
         }
         super.onActivityResult(request, result, data);
+    }
+
+    /** Every file the picker returned: ClipData for a multiple pick, else the single result. */
+    private static Uri[] pickedFiles(int result, Intent data) {
+        if (result != RESULT_OK || data == null) return null;
+        ClipData clip = data.getClipData();
+        if (clip != null && clip.getItemCount() > 0) {
+            java.util.ArrayList<Uri> uris = new java.util.ArrayList<>();
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+            if (!uris.isEmpty()) return uris.toArray(new Uri[0]);
+        }
+        Uri[] one = WebChromeClient.FileChooserParams.parseResult(result, data);
+        if (one != null) return one;
+        return data.getData() != null ? new Uri[] { data.getData() } : null;
     }
 
     // ---- Server screen -----------------------------------------------------
