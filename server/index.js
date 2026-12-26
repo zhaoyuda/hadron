@@ -1964,7 +1964,7 @@ function resolvedSession(s, { authenticated = false, open = false } = {}) {
     // launcher): the context menu and the chat's usage-limit buttons. Which
     // launchers this workspace has is its own business: token-bearing readers
     // only (the dashboard always sends the token; absent = every label offered).
-    ...(authenticated ? { handoffTo: handoffTargets(backendOf(s)) } : {}),
+    ...(authenticated ? { handoffTo: handoffTargets(backendOf(s)), handoffPeers: handoffPeersOf(s) } : {}),
     // Blocked on claude's usage limit: when Hadron will send the queued
     // messages (the reset from the statusline receipt + grace; resetsAt null =
     // not known), and why a due send is still held once that has lasted.
@@ -3992,6 +3992,26 @@ function familyLinked(holder, id, cwd) {
   return !!back && (back === holder.id || back === id || handoffFamily(back) === handoffFamily(id));
 }
 function realCwd(p) { try { return realpathSync(p); } catch { return null; } }
+// The live peers a handoff from s would reuse (the route's own matching), for
+// the token-bearing list: whether the peer's CLI runs and the codex model it
+// was launched with. A parked codex peer may still run codex.
+function handoffPeersOf(s) {
+  const from = backendOf(s);
+  if (!from || !s.handoff?.peer) return [];
+  const out = [];
+  for (const to of HANDOFF_BACKENDS) {
+    if (to === from) continue;
+    const linked = isValidId(s.handoff.peer) ? (sessions.get(s.handoff.peer) || loadAgent(s.handoff.peer)) : null;
+    const peerId = linked && backendOf(linked) === to ? s.handoff.peer : peerIdFor(s.id, to);
+    const holder = isValidId(peerId) && peerId !== s.id ? sessions.get(peerId) : null;
+    if (!holder || holder.archived || backendOf(holder) !== to) continue;
+    if (holder.handoff?.peer !== s.id && !familyLinked(holder, s.id, realCwd(s.cwd))) continue;
+    // The detector's foreground command (read every second in one batch): no tmux call per poll.
+    const cmd = monitors.get(peerId)?.lastCmd;
+    out.push({ backend: to, id: peerId, running: !!cmd && !isShellCmd(cmd), model: holder.codexModel || null });
+  }
+  return out;
+}
 app.post("/api/sessions/:id/handoff", async (req, res) => {
   if (!tokenPresent(req)) return res.status(401).json({ error: "invalid or missing token" });
   const { id } = req.params;
@@ -4072,9 +4092,12 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
     const reason = s.state === "blocked" && s.blockReason ? s.blockReason : null;
     // The file holds the whole handoff, queued messages unclipped; the text
     // pasted into the peer is capped at HANDOFF_TEXT_MAX and points at it.
+    // A clipped paste is kept beside it (<file>.paste.md) so a delivery
+    // resumed after a restart pastes the same text.
     const hopts = { source: s, from, to, reason, exchanges, changes, queued: queuedEntries.map((e) => e.text), file, at };
-    const text = handoffText(hopts);
-    writeFileSync(file, handoffText({ ...hopts, whole: true }) + "\n", { mode: 0o600 });
+    const text = handoffText(hopts), whole = handoffText({ ...hopts, whole: true });
+    writeFileSync(file, whole + "\n", { mode: 0o600 });
+    if (text !== whole) writeFileSync(pasteFile(file), text + "\n", { mode: 0o600 });
 
     // The peer: a live one is unparked (and relaunched if its pane is a shell);
     // otherwise it is created — or its closed record revived, with a fresh
@@ -4198,12 +4221,18 @@ function codexHandoffItems(s, cwd) {
   return conv.items;
 }
 // After a restart: deliveries whose waiter was still running go on, the text
-// read back from the saved handoff file.
+// read back from the saved paste (a clipped handoff) or the handoff file.
+const pasteFile = (file) => file.replace(/\.md$/, ".paste.md");
 function resumeHandoffDeliveries() {
   for (const p of sessions.values()) {
     if (p.archived || !p.handoff?.pending || p.handoff.dir !== "in") continue;
     let text = null;
-    try { if (typeof p.handoff.file === "string" && p.handoff.file.startsWith(join(WORKSPACE, ".hadron", "handoff") + "/")) text = capHandoff(readFileSync(p.handoff.file, "utf-8").replace(/\n$/, ""), p.handoff.file); } catch {}
+    const f = p.handoff.file;
+    try {
+      if (typeof f === "string" && f.endsWith(".md") && f.startsWith(join(WORKSPACE, ".hadron", "handoff") + "/")) {
+        text = existsSync(pasteFile(f)) ? readFileSync(pasteFile(f), "utf-8").replace(/\n$/, "") : capHandoff(readFileSync(f, "utf-8").replace(/\n$/, ""), f);
+      }
+    } catch {}
     if (!text) { handoffFailed(p, `the handoff file is gone — the handoff was not sent`); continue; }
     handoffDeliver(p.id, p.launchCommand || p.backend || "claude", text);
   }

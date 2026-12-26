@@ -31,22 +31,22 @@
  *   - a hostile reply (<img onerror>, <script>, [x](javascript:)) renders inert
  *   - an expanded tool row spans the conversation (> 200 px, its group is no flex row — the
  *     composer's button row is .cbar / .cbtn)
- *   - bottom sheets (Back / backdrop close): ⋮ = Session details (name, state, folder, group, the
+ *   - bottom sheets (Back / backdrop close): ⋮ = Session details (state, folder, group, the
  *     background counts) / Pin (PATCH, pinned first with a mark); Files = download links; the
- *     context ring opens Usage with the quota (stubbed /api/quota, fetched when a conversation or
- *     the sheet opens, nothing periodic); the model pill picks /model as ONE idle outbox entry for
+ *     context ring opens Usage with the quota (stubbed /api/quota, fetched only when the
+ *     sheet opens, nothing periodic; a failure says "Couldn't load usage — <reason>"); the model pill picks /model as ONE idle outbox entry for
  *     that agent, effort is one segmented row and the handoff rows are on screen at 412×915; codex
  *     says switch in the terminal; rows grouped by vendor with logos, other vendors from handoffTo
  *     (codex once per codexModels entry; Cursor is never offered) → a confirm step → ONE POST
  *     /handoff {to, model} (stubbed), refusal text shown, success opens the peer, Back returns; a
- *     live codex peer is ONE row "Codex · <its model>" that sends no model
+ *     running codex peer (wire handoffPeers) is ONE row "Codex · <its model>" that sends no model
  *   - vendor logos on list rows, the top bar and the model pill; a handoff family (stubbed wire)
  *     is one row, a member needing attention keeps its own; "Continued from Claude" opens the source;
- *     the peer's handoff.error is a "Handoff not delivered — …" line under it
+ *     the peer's handoff.error is a one-line "Handoff not delivered — …" notice above the composer
  *   - "+" attachments: greyed while uploading (Send disabled), never attached to another agent,
  *     paths appended to the message one per line; 13 MB image / .exe fail with reasons and hold
  *     Send until removed with ×; an upload with no answer for 60 s fails "No answer from the
- *     server" with its request aborted (setTimeout's 60000 shortened in the page)
+ *     server" with its request aborted, headers or not (setTimeout's 60000 shortened in the page)
  *   - the page requests none of the desktop client's files
  * marked is served from /m (no outside request is made). Screenshots: m46-list,
  * m46-conversation, m46-permission, m46-composer, m46-360 (360×780).
@@ -674,7 +674,7 @@ try {
   await page.locator("#more").tap(); await until(() => sheet.isVisible(), 3000);
   await sheetRows.nth(0).tap();
   const details = await page.locator("#sheet-body").textContent();
-  r.ok((await page.locator("#sheet-title").textContent()) === "Session details" && /Alpha/.test(details) && details.includes(ws) && /Workers/.test(details) && !/Backend|Model|Context|background/.test(details), `Session details: name, folder, group; no backend / model / context, no background line while nothing runs (${details})`);
+  r.ok((await page.locator("#sheet-title").textContent()) === "Session details" && !/Name|Alpha/.test(details) && details.includes(ws) && /Workers/.test(details) && !/Backend|Model|Context|background/.test(details), `Session details: folder, group (the name is the sheet's title already); no name row, no backend / model / context, no background line while nothing runs (${details})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await page.locator("#more").tap(); await until(() => sheet.isVisible(), 3000);
   const nPatch = reqs.length;
@@ -716,7 +716,8 @@ try {
     sources: [{ name: "modal", label: "Modal", at: now(), windows: [{ key: "m", label: "credits", usedPct: 40, resetsAt: null, detail: "$12 of $30", level: "ok" }] }],
     sourceProblems: [{ name: "colab", file: "colab.json", error: "bad json" }], at: now() } }); });
   await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
-  r.ok(await until(() => quotaN === 1, 4000), `opening a conversation fetches the quota once (${quotaN})`);
+  await sleep(1500);
+  r.ok(quotaN === 0, `opening a conversation fetches no quota (${quotaN})`);
   const ring = page.locator("#ctx");
   r.ok(await until(async () => (await ring.isVisible()) && (await ring.textContent()).trim() === "64", 6000) && /warn/.test(await ring.getAttribute("class")), "the context ring shows 64 (amber)");
   await ring.tap(); await until(() => sheet.isVisible(), 3000);
@@ -727,10 +728,16 @@ try {
   r.ok(/Claude/.test(ut) && /61%/.test(ut) && /12%/.test(ut) && /Codex/.test(ut) && /90%/.test(ut) && /\$12 of \$30/.test(ut) && /colab: bad json/.test(ut), "…Claude, Codex, the Modal source with its detail, the colab problem line");
   r.ok(/resets \d\d:\d\d/.test(ut) && /resets [A-Z][a-z]{2} \d\d:\d\d/.test(ut), "…resets as HH:MM today, weekday HH:MM later");
   r.ok(await usage.locator(".qbar.bad").count() === 1 && await usage.locator(".qbar.warn").count() === 1, "…90% red, 61% amber");
-  r.ok(quotaN === 2, `…fetched once more on open (${quotaN})`);
+  r.ok(quotaN === 1, `…fetched once, when the sheet opened (${quotaN})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await sleep(1500);
-  r.ok(quotaN === 2, "closed: no more quota requests");
+  r.ok(quotaN === 1, "closed: no more quota requests");
+  await page.unroute("**/api/quota");
+  await page.route("**/api/quota", (route) => route.fulfill({ status: 500, json: { error: "quota reader broke (test)" } }));
+  await ring.tap(); await until(() => sheet.isVisible(), 3000);
+  r.ok(await until(async () => /Couldn't load usage — quota reader broke \(test\)/.test(await usage.textContent()), 4000), `a failed quota request: "Couldn't load usage — <reason>" (${await usage.textContent()})`);
+  r.ok(/64% used · 128k of 200k tokens/.test(await usage.textContent()), "…the context figure from the sessions poll still shows");
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await page.unroute("**/api/sessions"); await page.unroute("**/api/quota");
 
   // ── model / effort picker (alpha runs the m33 fixture, not a real claude) ──
@@ -836,20 +843,40 @@ try {
   r.ok(await until(async () => new URL(page.url()).hash === "#cx" && await from.isVisible(), 5000), "…Back returns to the peer");
   link({ parked: true }, { handoff: { peer: "alpha", dir: "in", at: at1, error: "codex never came up (test)" } });
   const herr = page.locator("#hand-err");
-  r.ok(await until(async () => (await herr.isVisible()) && (await herr.textContent()) === "Handoff not delivered — codex never came up (test)", 5000), `the peer's handoff.error shows under the divider (${await herr.textContent()})`);
-  const fb = await from.boundingBox(), eb = await herr.boundingBox();
-  r.ok(fb && eb && eb.y >= fb.y + fb.height - 1, "…as a line below \"Continued from Claude\"");
+  r.ok(await until(async () => (await herr.isVisible()) && (await herr.textContent()) === "Handoff not delivered — codex never came up (test)", 5000), `the peer's handoff.error is a notice (${await herr.textContent()})`);
+  const eb = await herr.boundingBox(), cb = await page.locator(".composer").boundingBox();
+  r.ok(eb && cb && eb.y + eb.height <= cb.y + 1 && eb.y >= 0 && eb.y + eb.height <= 915 && eb.height < 40, `…one line directly above the composer, in the viewport (${eb && Math.round(eb.y)}–${eb && Math.round(eb.y + eb.height)}, composer at ${cb && Math.round(cb.y)})`);
+  r.ok(await page.locator("#scroll #hand-err").count() === 0, "…nothing at the top of the transcript");
   link({ parked: true }, {});
   r.ok(await until(() => herr.isHidden(), 5000), "…gone once the record carries no error");
-  // a live codex peer: one row with its model, sent without a model
-  link({ parked: true }, { codexModel: "gpt-5.6-sol" });
+  // a long transcript (alpha's) with the notice: still on screen, the transcript opened at its end
+  link({}, {});
+  await from.tap(); await until(async () => new URL(page.url()).hash === "#alpha", 5000);
+  link({ handoff: { peer: "cx", dir: "in", at: at1, error: "codex never came up (test)" } }, { handoff: { peer: "alpha", dir: "out", at: at0 } });
+  r.ok(await until(() => herr.isVisible(), 5000), "a long transcript with a handoff error: the notice shows");
+  const longT = await page.locator("#scroll").evaluate((x) => x.scrollHeight > x.clientHeight * 1.5);
+  const lb = await herr.boundingBox();
+  r.ok(longT && lb && lb.y >= 0 && lb.y + lb.height <= 915, `…inside the viewport (transcript scrolls: ${longT}; notice at ${lb && Math.round(lb.y)})`);
+  link({ parked: true }, {});
+  r.ok(await until(() => herr.isHidden(), 5000), "…gone once the record carries no error");
+  await page.goBack(); await until(async () => new URL(page.url()).hash === "#cx", 5000);
+  // a running codex peer (the server's handoffPeers): one row with its model, sent without a model
+  link({ parked: true, handoffPeers: [{ backend: "codex", id: "cx", running: false, model: null }] }, { parked: true });
+  await from.tap(); await until(async () => new URL(page.url()).hash === "#alpha", 5000);
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  await until(async () => (await sheetRows.count()) === 9, 4000);
+  const idleRows = (await sheetRows.allTextContents()).map((t) => t.trim()).filter((t) => t.startsWith("Codex"));
+  r.ok(idleRows.join("|") === "Codex · Astragpt-6-astra|Codex · Solgpt-5.6-sol", `a codex peer that is not running: the model rows (${idleRows.join(" | ")})`);
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await page.goBack(); await until(async () => new URL(page.url()).hash === "#cx", 5000);
+  link({ parked: true, handoffPeers: [{ backend: "codex", id: "cx", running: true, model: "gpt-5.6-sol" }] }, { parked: true });
   let liveHo = null;
   await page.route("**/api/sessions/alpha/handoff", (route) => { liveHo = route.request().postData(); return route.fulfill({ status: 409, json: { error: "test" } }); });
   await from.tap(); await until(async () => new URL(page.url()).hash === "#alpha", 5000);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
   await sleep(1500);
   const liveRows = (await sheetRows.allTextContents()).map((t) => t.trim()).filter((t) => t.startsWith("Codex"));
-  r.ok(liveRows.length === 1 && liveRows[0].startsWith("Codex · Sol"), `a live codex peer is one row with its model (${liveRows.join(" | ")})`);
+  r.ok(liveRows.length === 1 && liveRows[0].startsWith("Codex · Sol"), `a running codex peer (parked on the record) is one row with its model (${liveRows.join(" | ")})`);
   await sheetRows.filter({ hasText: "Codex · Sol" }).tap(); await goBtn.tap();
   r.ok(await until(() => liveHo !== null, 4000) && liveHo === JSON.stringify({ to: "codex" }), `…its POST /handoff carries no model (${liveHo})`);
   await page.unroute("**/api/sessions/alpha/handoff");
@@ -914,6 +941,16 @@ try {
   await page.unroute("**/api/sessions/alpha/upload");
   await page.locator("#chips .chip-x").first().tap();
   r.ok(await page.locator("#chips").isHidden(), "× removes it");
+  // headers arrive (200), the body never does: the timeout still says "No answer from the server"
+  await page.evaluate(() => {
+    const st = window.setTimeout, f0 = window.fetch; window.__st = st; window.__f0 = f0;
+    window.setTimeout = (f, ms, ...a) => st(f, ms === 60000 ? 1500 : ms, ...a);
+    window.fetch = (u, o) => !String(u).includes("/upload") ? f0(u, o) : Promise.resolve(new Response(new ReadableStream({ start(c) { o.signal.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError"))); } }), { status: 200, headers: { "content-type": "application/json" } }));
+  });
+  await page.setInputFiles("#file", [{ name: "half.txt", mimeType: "text/plain", buffer: Buffer.from("half\n") }]);
+  r.ok(await until(async () => (await page.locator("#chips .chip.failed").count()) === 1, 6000) && (await page.locator("#chips .chip-err").textContent()) === "No answer from the server", `an upload whose headers came but whose body stalled: "No answer from the server" (${await page.locator("#chips .chip-err").textContent()})`);
+  await page.evaluate(() => { window.setTimeout = window.__st; window.fetch = window.__f0; });
+  await page.locator("#chips .chip-x").first().tap();
   await page.locator("#input").fill("");
   await shot(page, "sheets");
   await page.locator("#back").tap();

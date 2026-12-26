@@ -197,7 +197,8 @@ button:disabled { opacity: .45; cursor: default; }
 .composer textarea:focus { max-height: 50dvh; }
 .composer textarea::placeholder { color: var(--muted); }
 .dock.noting .composer { display: none; }
-#note { padding: 0 16px 6px; }
+#note, #hand-err { padding: 0 16px 6px; }
+#hand-err { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .send {
   flex: none; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
   background: var(--text); color: var(--bg); transition: opacity .15s, transform .1s;
@@ -296,7 +297,6 @@ button.sh-row:active, a.sh-row:active { background: var(--surface2); }
 .from { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; margin: 0 0 8px; color: var(--muted); font-size: 13px; }
 .from .logo { width: 14px; height: 14px; }
 .from-rule { flex: 1; height: 1px; background: var(--line); }
-.hand-err { margin: -4px 0 10px; }
 /* effort: one segmented row */
 .seg { display: flex; margin: 4px 0 6px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .seg button { flex: 1; min-width: 0; min-height: 44px; font-size: 13.5px; color: var(--muted); border-left: 1px solid var(--line); }

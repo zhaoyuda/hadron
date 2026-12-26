@@ -479,6 +479,33 @@ async function live() {
     ok(left.length === 1 && left[0].id === "q-stale" && left[0].state === "queued", `the stale message is still queued on the source, the long one moved (${JSON.stringify(left.map((e) => `${e.id}:${e.state}`))})`);
   }
 
+  console.log("\n6b4. reboot with a clipped handoff still pending → the same text as the first delivery");
+  {
+    // from the title to the last line of "What to do" (the fixture logs line by line)
+    const body = (t) => { const a = t.indexOf("# Handoff from Claude Code — agent \"eps\""), l = a < 0 ? -1 : t.indexOf("Look at the files", a), z = l < 0 ? -1 : t.indexOf("\n", l); return z < 0 ? "" : t.slice(a, z); };
+    const e = await api("POST", "/api/sessions", { name: "eps", cwd: PROJ, launchCommand: "cc-fix", group: "Workers", task: "eps work", autostart: true });
+    const eid = e.json?.id;
+    ok(e.status === 201 && await until(async () => ["idle", "done"].includes((await listed(eid))?.state), 15000), "a claude source eps, idle");
+    await api("PATCH", `/api/sessions/${eid}`, { state: "blocked" });
+    for (let i = 0; i < 8; i++) await api("POST", `/api/sessions/${eid}/message`, { text: `q${i} ${String.fromCharCode(97 + i).repeat(4000)}`, requestId: `q-eps-${i}`, when: "auto" });
+    const C0 = read(CLOG).length;
+    const eh = await handoff(eid, { to: "cursor", launchCommand: "cur-fix" });
+    const ep = eh.json?.peer?.id;
+    ok(eh.status === 200 && eh.json.moved === 8, `8 long queued messages moved into the handoff (${eh.status} ${eh.json?.error || eh.json?.moved})`);
+    ok(await until(() => body(read(CLOG).slice(C0)), 20000), "the first delivery ends with \"What to do\"");
+    const first = body(read(CLOG).slice(C0));
+    ok(read(join(WS, eh.json.file)).includes("a".repeat(4000)) && !first.includes("a".repeat(4000)), "the file holds the queued messages whole, the paste clips them");
+    { const g = new Promise((r) => server.once("exit", r)); server.kill("SIGTERM"); await g; }
+    const prec = onDisk(ep);
+    writeFileSync(join(WS, ".hadron", "agents", `${ep}.json`), JSON.stringify({ ...prec, handoff: { ...prec.handoff, pending: true } }, null, 2));
+    const C1 = read(CLOG).length;
+    await startServer("handoff-boot-2c");
+    ok(await until(() => body(read(CLOG).slice(C1)) || read(CLOG).slice(C1).includes("handoff clipped"), 30000), "the pending handoff was delivered again after the restart");
+    const again = body(read(CLOG).slice(C1));
+    ok(again.includes("## What to do") && again === first, `…with the same text as the first delivery, "What to do" included (${again.length} vs ${first.length} chars)`);
+    ok(await until(() => !onDisk(ep).handoff?.pending, 8000), "…and is no longer pending");
+  }
+
   console.log("\n6c. Grok Build (cursor-agent's successor)");
   {
     const d = await api("POST", "/api/sessions", { name: "delta", cwd: PROJ, launchCommand: "cc-fix", group: "Workers", task: "grok port", autostart: true });
@@ -530,6 +557,12 @@ async function live() {
     const xback = xb.status === 200 ? read(join(WS, xb.json.file)) : "";
     ok(xb.json?.peer?.id === did && xback.includes("# Handoff from Codex (codex CLI)") && xback.includes("**User:**\nwrite d()") && xback.includes("**Codex:**\nd() written, codex says green") && !xback.includes("cargo test"), `the way back carries the rollout's exchanges, tools left out (${xb.status} ${xb.json?.error || ""})`);
     ok(onDisk(xp).parked === true && !onDisk(did).parked, "codex peer parked, claude source back");
+    // The parked codex peer still runs codex: the token list says so on the source.
+    const hp = (await listed(did))?.handoffPeers;
+    const hx = Array.isArray(hp) && hp.find((p) => p.backend === "codex");
+    ok(hx && JSON.stringify(hx) === JSON.stringify({ backend: "codex", id: xp, running: true, model: "gpt-5.6-sol" }), `handoffPeers on the token list names the running codex peer and its model (${JSON.stringify(hp)})`);
+    const open = (await (await fetch(`${BASE}/api/sessions`)).json()).find((x) => x.id === did);
+    ok(open && !("handoffPeers" in open), "…and is not on the open list");
     // delta's cursor peer → codex: the codex peer delta made is its family's, taken (not a 409).
     const dc = `${did}-cursor`;
     ok(await until(async () => ["idle", "done"].includes((await listed(dc))?.state), 10000), "delta's cursor peer, idle");

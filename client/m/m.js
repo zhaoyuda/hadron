@@ -900,7 +900,7 @@ async function upload(agent, a, f) {
   try {
     const res = await fetch(`/api/sessions/${enc(agent)}/upload`, { method: "POST", headers, body: f, signal: ac.signal });
     let j = null; try { j = await res.json(); } catch {}
-    if (res.ok && j?.path) { a.state = "done"; a.path = j.path; } else { a.state = "failed"; a.error = j?.error || `HTTP ${res.status}`; }
+    if (res.ok && j?.path) { a.state = "done"; a.path = j.path; } else { a.state = "failed"; a.error = ac.signal.aborted ? "No answer from the server" : j?.error || `HTTP ${res.status}`; }
   } catch { a.state = "failed"; a.error = "No answer from the server"; }
   clearTimeout(timer);
   if (openId === agent) { renderChips(); renderSendStop(); }
@@ -1051,10 +1051,10 @@ $("model").addEventListener("click", () => {
       vendorHead(body, "codex");
       const box = el("div"); body.appendChild(box);
       // codex takes its model at launch: a running codex peer is handed to as it is.
-      const live = sessions.find((x) => backendOf(x) === "codex" && !x.archived && !x.parked && (s.handoff?.peer === x.id || x.handoff?.peer === s.id));
+      const live = (s.handoffPeers || []).find((p) => p.backend === "codex" && p.running);
       const fill = (list) => {
         box.replaceChildren();
-        if (live) { const m = list.find((x) => x.id === live.codexModel); handRow(box, s, { to: "codex" }, `Codex · ${m?.label || live.codexModel || "current"}`, `${live.name || live.id} is running`); return; }
+        if (live) { const m = list.find((x) => x.id === live.model); handRow(box, s, { to: "codex" }, `Codex · ${m?.label || live.model || "current"}`, `${sess(live.id)?.name || live.id} is running`); return; }
         if (!list.length) handRow(box, s, { to: "codex" }, "Codex", "codex's own default model");
         for (const x of list) handRow(box, s, { to: "codex", model: x.id }, `Codex · ${x.label || x.id}`, x.label ? x.id : "");
       };
@@ -1124,9 +1124,7 @@ async function piSwitch(agent, body) {
   refreshNow();
 }
 
-// ── context ring + Usage sheet (quota fetched when the sheet or a conversation opens; nothing periodic) ──
-let quota = null;
-const loadQuota = () => getJson("/api/quota").then((d) => (quota = d), () => null);
+// ── context ring + Usage sheet (quota fetched when the sheet opens; nothing periodic) ──
 function renderRing(s) {
   const c = s?.context, b = $("ctx");
   b.hidden = typeof c?.pct !== "number"; if (b.hidden) return;
@@ -1157,7 +1155,8 @@ $("ctx").addEventListener("click", () => openSheet("Usage", (body) => {
   const gen = sheetGen, show = (d) => {
     if (gen !== sheetGen) return;
     q.replaceChildren();
-    if (!d) { q.appendChild(el("p", "sh-note", "Quota not available")); return; }
+    if (!d.ok || !d.data) { q.appendChild(el("p", "sh-err", `Couldn't load usage — ${d.data?.error || (d.status && !d.lost ? `HTTP ${d.status}` : "no answer from the server")}`)); return; }
+    d = d.data;
     for (const [label, ws] of [["Claude", d.claude?.windows], ["Codex", d.codex?.windows], ...(d.sources || []).map((x) => [x.label || x.name, x.windows])]) {
       const shown = (ws || []).filter((w) => typeof w.usedPct === "number");
       if (!shown.length) continue;
@@ -1166,8 +1165,7 @@ $("ctx").addEventListener("click", () => openSheet("Usage", (body) => {
     for (const p of d.sourceProblems || []) q.appendChild(el("p", "sh-note", `${p.label || p.name}: ${p.stale ? "stale" : p.error || "unreadable"}`));
     if (!q.childNodes.length) q.appendChild(el("p", "sh-note", "No quota sources"));
   };
-  if (quota) show(quota);
-  loadQuota().then((d) => { if (d || !quota) show(d); });
+  api("/api/quota").then(show, () => show({}));
 }));
 
 // ── Files sheet: pinned files + files this session changed; a tap downloads (the cookie covers the GET) ──
@@ -1201,7 +1199,7 @@ $("more").addEventListener("click", () => {
 function detailsSheet() {
   const s = sess(openId); if (!s) return;
   openSheet("Session details", (b) => {
-    kv(b, "Name", s.name || s.id); kv(b, "State", stateOf(s).label || s.state); kv(b, "Folder", s.cwd);
+    kv(b, "State", stateOf(s).label || s.state); kv(b, "Folder", s.cwd);
     kv(b, "Goal", s.checkpoint?.goal); kv(b, "Next", s.checkpoint?.next); kv(b, "Group", s.group);
     const n = s.substatus?.count || 0, q = (s.outbox || []).filter((e) => e.state === "queued").length, plural = (k, w) => `${k} ${w}${k > 1 ? "s" : ""}`;
     if (n && s.substatus.type === "shell") b.appendChild(shRow("div", plural(n, "background shell")));
@@ -1242,7 +1240,7 @@ function openConv(id, push) {
     renderChips();
   }
   $("list-screen").hidden = true; $("conv-screen").hidden = false;
-  if (fresh) { autosize(); refreshOutbox(id); loadQuota(); } // measured once the screen is shown
+  if (fresh) { autosize(); refreshOutbox(id); } // measured once the screen is shown
   renderChrome(); renderItems(); renderPending(); renderCard();
   refreshNow();
 }
