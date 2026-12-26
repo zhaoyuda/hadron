@@ -214,7 +214,8 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .send:active:not(:disabled) { transform: scale(.92); }
 .send:disabled { opacity: .3; }
-.stop span { width: 14px; height: 14px; border-radius: 3px; background: var(--bg); }
+#send.stop svg { display: none; }
+#send.stop::before { content: ""; width: 14px; height: 14px; border-radius: 3px; background: var(--bg); }
 
 /* ── composer bar: + attach, model pill ── */
 .cbar { display: flex; align-items: center; gap: 8px; margin-left: -8px; }

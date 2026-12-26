@@ -1350,7 +1350,15 @@ npm test
 #                            the synthetic config.toml also holds a fake api key and a [profiles.quick] table, neither on the wire); the token-bearing
 #                            sessions list carries `handoffPeers` [{backend, id, running, model, effort}] on the source: the peers the route
 #                            would reuse (same matching, familyLinked included), running = the detector reads a non-shell foreground in the
-#                            peer's pane, model / effort = its codexModel / codexEffort or null — absent from the open GET)
+#                            peer's pane, model / effort = its codexModel / codexEffort or null — absent from the open GET;
+#                            6g: {when: "idle", message: {text, requestId}} queues the handoff while the source works (202 {queued, handoffQueued},
+#                            nothing made, the source not parked): handoffQueued {to, model?, effort?, launchCommand?, messages [{text, requestId,
+#                            at}], at, error?, started?} persisted, on the token list only (texts clipped); the same requestId → 202 replay, more
+#                            messages appended in order (20 max → 429), another `to` → 409; at rest it runs at once and answers 200 {peer}; without
+#                            `when` the route is unchanged (working → 409), `when` other than "idle" or an empty message → 400; DELETE
+#                            …/handoff/queued → {texts} (404 when none, 409 once started); the source calm for 3 ticks → the handoff is made and the
+#                            messages land in the peer's outbox after the handoff text, each exactly once, a replay then → 200 {replay, peer}; a
+#                            restart keeps the queue; a fire-time failure → handoffQueued.error, one log line by agent id, a doctor note, no retry)
 #   + test-codex-models.js  (server/codex-models.js parseCodexModels / readCodexModels over codex's models_cache.json: only
 #                            visibility "list" entries, sorted by priority (lower = stronger), each {id: slug, label: display_name,
 #                            efforts: supported_reasoning_levels' efforts, defaultEffort: default_reasoning_level when among them};
@@ -2159,9 +2167,9 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            showing; another option's field opens empty) and the pane switching to the Bash dialog (D) closes it with nothing posted; with the list
 #                            frozen on WebFetch, Send re-checks and the server answers 409 (text on an option with no text field),
 #                            nothing typed; a truncated dialog says "Shown incomplete — answer in the terminal" with every
-#                            option disabled and only the Cancel (Esc) action enabled, a "Needs input" with no dialog "Answer this in the terminal"; ■ beside ↑
-#                            while working (text in the box too) → /interrupt → one Escape, disabled while in flight, a 409 shows the
-#                            server's error; offline banner; codex rollout paints (m38's); a hostile reply renders inert; Back frees
+#                            option disabled and only the Cancel (Esc) action enabled, a "Needs input" with no dialog "Answer this in the terminal"; with the box
+#                            empty while working Send is ■ (aria-label Stop, no separate button) → /interrupt → one Escape, disabled while in
+#                            flight, a 409 shows "Not stopped — <error>"; text in the box makes it Send again; offline banner; codex rollout paints (m38's); a hostile reply renders inert; Back frees
 #                            the conversation DOM; "no transcript yet" → "Waiting for …'s first turn"; a new generation with the
 #                            same item ids repaints; a conversation answering 500, empty, readable:false or complete:false is never acked (re-checked when the
 #                            ack would go), once it shows (complete, readable, non-empty) a 1-s dwell acks that attentionRev; a hung GET /api/sessions times out (8 s, body read included) and
@@ -2208,23 +2216,19 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            target's logo and a ✕, the pill shows the target ("Sol · High", "Claude") with its logo, and the sheet
 #                            opens on the target's group with its model checked and its effort selected; ✕, or a pick in the agent's own
 #                            vendor, clears it with no request; it survives a reload with the typed text; dropped once the agent runs
-#                            that backend, or the target is no longer in handoffTo / codex's list; while the agent is working Send is
-#                            disabled and #send-err says "Claude is working — the switch to Codex waits for the turn to end" with a
-#                            "Stop and switch" button: ONE POST /interrupt, then the sessions poll until the agent leaves working (≤ 15 s),
-#                            then the same send — an interrupt refused says "Not stopped — <error>" and posts no handoff, a turn that
-#                            does not end says so and hands nothing off; Send
-#                            with a target = ONE POST /handoff {to, model?, effort?} (route stubbed, 1.2 s) — while it is in flight
-#                            #send-err reads "Handing off to Codex…" and the typed text is a pending row, the composer empty; a refusal
-#                            stays on the source, sends nothing and puts the text back, attachments and target kept ("Handoff not done —
-#                            <error>"; Send again retries); success opens the
-#                            peer's conversation (Back returns to the source, its chip and draft gone) and hands the text to the peer
-#                            through its outbox (ONE POST /message {text, requestId, when "auto", deviceId}, after the handoff); while
-#                            that entry is queued or the peer's handoff.pending holds, #send-err reads "Starting Codex…" with the text as
-#                            a pending row, gone once the peer took it; the peer's handoff.error (stubbed on the sessions poll) reads
-#                            "Codex did not start — <error>" with Retry (ONE more POST /handoff from the source, same body) and "Back
-#                            to Claude" (PATCH {parked:false} on the source, DELETE of our still-queued entry on the peer, back to the
-#                            source with the text in its composer, no target) — nothing happens without the tap; a
-#                            refused message keeps the text in the peer's composer with "Not sent to Codex — <error>"; a running
+#                            that backend, or the target is no longer in handoffTo / codex's list; Send with a target (or with a handoff
+#                            already waiting) = ONE POST /handoff {to, model?, effort?, when "idle", message {text, requestId}} and no /message, no
+#                            /interrupt; Send is never disabled because the agent works; a 202 (queued) puts the text in a pending row "Switches to
+#                            Codex when Claude finishes this turn" with a ✕ (DELETE /handoff/queued → the texts back in the composer, the target on
+#                            the chip) and #send-err reads "Waiting for Claude to finish…"; after 5 min (localStorage hadron-m-test-stop-prompt-ms in
+#                            the test) it asks "Claude is still working. Stop it and switch now?" with Stop and switch (ONE POST /interrupt; a
+#                            refusal "Not stopped — <error>") and Keep waiting (another wait); handoffQueued.started → "Handing off to Codex…";
+#                            handoffQueued.error → the client takes the queue back (DELETE) and shows "Handoff not done — <error>" with the text in
+#                            the composer; a refusal (5xx, network) keeps the text and the chip ("Handoff not done — <error>", Send retries); once
+#                            the source's handoff names the peer the view moves to the peer (Back returns to the source, its chip gone) with the
+#                            messages as its pending rows and "Starting Codex…" while its handoff.pending holds; the peer's handoff.error is
+#                            #hand-err "Handoff not delivered — <error>" with no buttons; at rest the route answers 200 {peer} and the peer opens
+#                            at once; a running
 #                            peer's target POSTs {to: "codex"} only; on a codex agent OpenAI shows its current model and "Switch in its
 #                            terminal", nothing pickable; Pi on a Pi agent with piControl.connected (stubbed on the wire) lists Pi's
 #                            models and its levels, a tap → POST /pi/setting {model} or {thinking}; a Pi model name two providers

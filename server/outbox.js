@@ -1,3 +1,4 @@
+import { CODEX_MODEL_ID_RE, CODEX_EFFORT_RE } from "./codex-models.js";
 // The composer's outbox (chat view, block G3): what the operator asked Hadron to
 // deliver to an agent's pane and how far it got. One list per agent on the
 // record (`outbox`, absent when empty), so a phone and a laptop see the same
@@ -296,3 +297,31 @@ export function usageSwitchHold(s, next, headId, now = Date.now()) {
 // read yet: an idleOnly entry waits it out.
 export const IDLE_SETTLE_MS = 3000;
 export const recentlyHanded = (list, now = Date.now()) => (Array.isArray(list) ? list : []).some((e) => e.state === "handed" && e.handedAt && now - Date.parse(e.handedAt) < IDLE_SETTLE_MS);
+
+// A handoff waiting for the turn to end (POST /handoff {when: "idle"}): the
+// target and the messages typed for it, in order. Re-validated on the way in
+// from disk like the outbox; anything malformed is dropped whole or per message.
+export const HANDOFF_TARGETS = ["claude", "cursor", "codex"];
+export function safeHandoffQueued(q) {
+  if (!q || typeof q !== "object" || !HANDOFF_TARGETS.includes(q.to)) return null;
+  const out = { to: q.to };
+  if (typeof q.model === "string" && CODEX_MODEL_ID_RE.test(q.model)) out.model = q.model;
+  if (out.model && typeof q.effort === "string" && CODEX_EFFORT_RE.test(q.effort)) out.effort = q.effort;
+  if (typeof q.launchCommand === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(q.launchCommand)) out.launchCommand = q.launchCommand;
+  const msgs = [];
+  for (const m of Array.isArray(q.messages) ? q.messages : []) {
+    if (!m || typeof m.text !== "string" || !m.text.length || m.text.length > OUTBOX_TEXT_MAX || CONTROL_RE.test(m.text)) continue;
+    if (typeof m.requestId !== "string" || !ID_RE.test(m.requestId) || msgs.some((x) => x.requestId === m.requestId)) continue;
+    msgs.push({ text: m.text, requestId: m.requestId, at: safeAt(m.at) || new Date().toISOString() });
+    if (msgs.length >= OUTBOX_MAX) break;
+  }
+  if (!msgs.length) return null;
+  out.messages = msgs;
+  out.at = safeAt(q.at) || msgs[0].at;
+  if (typeof q.error === "string" && q.error) out.error = q.error.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 300);
+  return out;
+}
+// The list form: texts clipped like outbox rows; `started` (runtime only) while it fires.
+export function handoffQueuedWire(q) {
+  return { ...q, messages: q.messages.map((m) => ({ ...m, text: m.text.length > WIRE_TEXT ? m.text.slice(0, WIRE_TEXT) : m.text, chars: m.text.length, ...(m.text.length > WIRE_TEXT ? { truncated: true } : {}) })) };
+}

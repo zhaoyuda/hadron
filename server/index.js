@@ -40,7 +40,7 @@ import { handoffText, capHandoff, exchangesFromItems, exchangesFromCursorTranscr
 import { shellRunError, RUN_SHELL_NAME_RE, terminalOwner, promptRowOk, splitAtCell, watchStateOf, PASTE_WATCH_PERL, bashRunRc } from "./shell-run.js";
 import { validateCheckpoint, safeCheckpoint, verifyHookClaim, applyHookClaim } from "./checkpoint.js";
 import { createConversation, readConversation, backfillBefore, conversationWire, conversationIdFor, validateDraftPatch, safeDraft, draftEmpty, PAGE_MAX, PAGE_DEFAULT, MAX_LINE } from "./conversation.js";
-import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX, usageLimitBlock, trackUsageLimit, usageReady, usageWire, usageDueAt, usageSwitchHold, markUsageTry, clearUsage, USAGE_HOLD_WARN_MS } from "./outbox.js";
+import { validateEntry as validateOutboxEntry, safeOutbox, pruneOutbox, makeRoom as outboxMakeRoom, withPaneLock, outboxWire, safeHandoffQueued, handoffQueuedWire, entryStale as outboxEntryStale, entryReady as outboxEntryReady, recentlyHanded as outboxRecentlyHanded, switchable as outboxSwitchable, switchBlock as outboxSwitchBlock, heldBehind as outboxHeldBehind, SWITCH_BLOCKS as OUTBOX_SWITCH_BLOCKS, OUTBOX_MAX, usageLimitBlock, trackUsageLimit, usageReady, usageWire, usageDueAt, usageSwitchHold, markUsageTry, clearUsage, USAGE_HOLD_WARN_MS } from "./outbox.js";
 import {
   listAnnotations, createAnnotation, updateAnnotation, deleteAnnotation,
   sendAnnotations, resolveAnnotation, reopenAnnotations, retryDispatch,
@@ -1387,6 +1387,10 @@ app.get("/api/doctor", async (req, res) => {
     }
     // A "Needs input" screen the chat view could not read (dialog parser miss):
     // the card said "answer it in the terminal" — yellow, so the miss is seen.
+    if (session.handoffQueued?.error) {
+      finding.message += ` · queued handoff not made: ${session.handoffQueued.error}`;
+      if (finding.level !== "red") finding.level = "yellow";
+    }
     if (session.handoff?.error) {
       finding.message += ` · handoff not delivered: ${session.handoff.error}`;
       if (finding.level !== "red") finding.level = "yellow";
@@ -1944,6 +1948,7 @@ function resolvedSession(s, { authenticated = false, open = false } = {}) {
     // The outbox (queued / sent / failed messages from the composer) rides the
     // list with its text clipped; GET /api/sessions/:id/outbox has it whole.
     ...(authenticated && Array.isArray(s.outbox) && s.outbox.length ? { outbox: outboxWire(outboxOut(s)) } : {}),
+    ...(authenticated && s.handoffQueued ? { handoffQueued: handoffQueuedWire({ ...s.handoffQueued, ...(handoffFiring.has(s.id) ? { started: true } : {}) }) } : {}),
     // The dialog claude is showing (parsed from the pane — the command, the
     // file, the choices): the agent's business, token-bearing readers only.
     ...(authenticated && dialog && typeof dialog === "object" ? { dialog } : {}),
@@ -3289,6 +3294,7 @@ function startOutboxDispatcher() {
       if (armed && quota === undefined) quota = readClaudeQuota();
       trackUsageLimit(s, armed ? quota : null, Date.now(), { armed });
     }
+    fireQueuedHandoffs();
     for (const s of sessions.values()) {
       if (!Array.isArray(s.outbox) || !s.outbox.length) { if (s.usageHold?.switch) delete s.usageHold; continue; }
       const pruned = pruneOutbox(s.outbox);
@@ -4010,32 +4016,32 @@ function handoffPeersOf(s) {
   }
   return out;
 }
-app.post("/api/sessions/:id/handoff", async (req, res) => {
-  if (!tokenPresent(req)) return res.status(401).json({ error: "invalid or missing token" });
-  const { id } = req.params;
-  const s = sessions.get(id);
-  if (!isValidId(id) || !s || s.archived) return res.status(404).json({ error: "agent not found" });
-  const { to, launchCommand, model, effort } = req.body || {};
-  if (!HANDOFF_BACKENDS.includes(to)) return res.status(400).json({ error: "to must be \"claude\", \"cursor\" or \"codex\"" });
-  if ((model !== undefined || effort !== undefined) && to !== "codex") return res.status(400).json({ error: "model and effort are taken only with to: \"codex\"" });
-  if (effort !== undefined && model === undefined) return res.status(400).json({ error: "effort is taken only together with a model" });
+// The handoff itself — the route's and the queued handoff's one code path.
+// Returns { status, json } (+ busy: true when only the moment is wrong: a turn
+// running, a delivery in flight, the peer mid-turn, a handoff in progress —
+// a queued handoff waits on those; peer on success).
+async function performHandoff(s, { to, launchCommand, model, effort } = {}) {
+  const id = s.id;
+  if (!HANDOFF_BACKENDS.includes(to)) return { status: 400, json: { error: "to must be \"claude\", \"cursor\" or \"codex\"" } };
+  if ((model !== undefined || effort !== undefined) && to !== "codex") return { status: 400, json: { error: "model and effort are taken only with to: \"codex\"" } };
+  if (effort !== undefined && model === undefined) return { status: 400, json: { error: "effort is taken only together with a model" } };
   if (model !== undefined) {
     // codex fails on an unknown model or level only at its first API call: both
     // must be in codex's own list (models_cache.json) before anything launches.
-    if (typeof model !== "string" || !CODEX_MODEL_ID_RE.test(model)) return res.status(400).json({ error: "model must be 1-64 letters, digits, . _ : - (starting with a letter or digit)" });
+    if (typeof model !== "string" || !CODEX_MODEL_ID_RE.test(model)) return { status: 400, json: { error: "model must be 1-64 letters, digits, . _ : - (starting with a letter or digit)" } };
     const listed = readCodexModels().find((m) => m.id === model);
-    if (!listed) return res.status(400).json({ error: `${model} is not in codex's model list` });
-    if (effort !== undefined && (typeof effort !== "string" || !listed.efforts.includes(effort))) return res.status(400).json({ error: `effort must be one of ${model}'s levels: ${listed.efforts.join(", ") || "(none listed)"}` });
+    if (!listed) return { status: 400, json: { error: `${model} is not in codex's model list` } };
+    if (effort !== undefined && (typeof effort !== "string" || !listed.efforts.includes(effort))) return { status: 400, json: { error: `effort must be one of ${model}'s levels: ${listed.efforts.join(", ") || "(none listed)"}` } };
   }
   const from = backendOf(s);
-  if (!from) return res.status(409).json({ error: "only a claude, cursor or codex agent can hand off" });
-  if (from === to) return res.status(400).json({ error: `this agent already runs ${to}` });
-  if (s.state === "working" || staleSettled(id)) return res.status(409).json({ error: "the agent is in the middle of a turn — let it finish or stop it first" });
+  if (!from) return { status: 409, json: { error: "only a claude, cursor or codex agent can hand off" } };
+  if (from === to) return { status: 400, json: { error: `this agent already runs ${to}` } };
+  if (s.state === "working" || staleSettled(id)) return { status: 409, json: { error: "the agent is in the middle of a turn — let it finish or stop it first" }, busy: true };
   const launcher = handoffLauncher(to, launchCommand);
-  if (launcher.error) return res.status(launcher.status || 400).json({ error: launcher.error });
-  if (Array.isArray(s.outbox) && s.outbox.some((e) => e.state === "sending")) return res.status(409).json({ error: "a message is being delivered to this agent right now — try again in a moment" });
+  if (launcher.error) return { status: launcher.status || 400, json: { error: launcher.error } };
+  if (Array.isArray(s.outbox) && s.outbox.some((e) => e.state === "sending")) return { status: 409, json: { error: "a message is being delivered to this agent right now — try again in a moment" }, busy: true };
   const cwdOk = validateCwd(s.cwd);
-  if (cwdOk.error) return res.status(409).json({ error: `this agent's folder cannot be used: ${cwdOk.error}` });
+  if (cwdOk.error) return { status: 409, json: { error: `this agent's folder cannot be used: ${cwdOk.error}` } };
   // The peer: the agent the last handoff linked when it runs `to` (a claude agent
   // that went to cursor and now goes to codex gets a codex peer of its own),
   // else <base>-cursor / <base>-codex / the base id.
@@ -4045,19 +4051,19 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   // the same name.
   const linked = s.handoff?.peer && isValidId(s.handoff.peer) ? (sessions.get(s.handoff.peer) || loadAgent(s.handoff.peer)) : null;
   const peerId = linked && backendOf(linked) === to ? s.handoff.peer : peerIdFor(id, to);
-  if (!isValidId(peerId) || peerId === id) return res.status(409).json({ error: "this agent's id is too long to name a linked agent" });
+  if (!isValidId(peerId) || peerId === id) return { status: 409, json: { error: "this agent's id is too long to name a linked agent" } };
   const holder = sessions.get(peerId) || loadAgent(peerId);
-  if (holder && holder.handoff?.peer !== id && !familyLinked(holder, id, cwdOk.cwd)) return res.status(409).json({ error: `an agent named ${peerId} already exists and is not linked to this one — close or rename it first` });
+  if (holder && holder.handoff?.peer !== id && !familyLinked(holder, id, cwdOk.cwd)) return { status: 409, json: { error: `an agent named ${peerId} already exists and is not linked to this one — close or rename it first` } };
   // A live peer that moved to another CLI since (backend-follow) is not the
   // target any more — a handoff for cursor must never be pasted into Pi.
-  if (holder && !holder.archived && sessions.has(peerId) && backendOf(holder) !== to) return res.status(409).json({ error: `${peerId} now runs ${holder.backend || "another program"}, not ${HANDOFF_PROGRAM[to]} — close it or hand off from it first` });
-  if (holder && !holder.archived && sessions.has(peerId) && (holder.state === "working" || staleSettled(peerId))) return res.status(409).json({ error: `${peerId} is in the middle of a turn — let it finish first` });
+  if (holder && !holder.archived && sessions.has(peerId) && backendOf(holder) !== to) return { status: 409, json: { error: `${peerId} now runs ${holder.backend || "another program"}, not ${HANDOFF_PROGRAM[to]} — close it or hand off from it first` } };
+  if (holder && !holder.archived && sessions.has(peerId) && (holder.state === "working" || staleSettled(peerId))) return { status: 409, json: { error: `${peerId} is in the middle of a turn — let it finish first` }, busy: true };
   // codex takes its model at launch: a live codex peer cannot switch to another.
   if (model !== undefined && holder && !holder.archived && sessions.has(peerId) && (model !== holder.codexModel || (effort || null) !== (holder.codexEffort || null)) && !paneShellCheck(tmuxSessionName(peerId))()) {
     const running = holder.codexModel ? `${holder.codexModel}${holder.codexEffort ? ` (${holder.codexEffort})` : ""}` : "its default model";
-    return res.status(409).json({ error: `${holder.name || peerId} is already running Codex with ${running} — hand off without a model, or close it first` });
+    return { status: 409, json: { error: `${holder.name || peerId} is already running Codex with ${running} — hand off without a model, or close it first` } };
   }
-  if (handoffLocks.has(id) || handoffLocks.has(peerId) || handoffPending.has(peerId)) return res.status(409).json({ error: "a handoff for this agent is already in progress" });
+  if (handoffLocks.has(id) || handoffLocks.has(peerId) || handoffPending.has(peerId)) return { status: 409, json: { error: "a handoff for this agent is already in progress" }, busy: true };
   handoffLocks.add(id); handoffLocks.add(peerId);
   // The queued messages leave the source now, before anything awaits — the
   // dispatcher must not paste one into the source while the handoff is built.
@@ -4137,7 +4143,7 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
     await saveAgentLocked(peer);
     handoffDeliver(peer.id, launcher.name, text);
     console.log(`[handoff] ${id} → ${peer.id} (${from} → ${to})${queuedEntries.length ? `, ${queuedEntries.length} queued message(s) moved` : ""}`);
-    res.json({ ok: true, peer: resolvedSession(peer), file: relative(WORKSPACE, file), moved: queuedEntries.length, created: fresh });
+    return { status: 200, json: { ok: true, peer: resolvedSession(peer), file: relative(WORKSPACE, file), moved: queuedEntries.length, created: fresh }, peer };
   } catch (e) {
     if (!committed && queuedEntries.length) {
       // Put the queued messages back where they were (nothing moved).
@@ -4146,10 +4152,131 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
       saveAgentLocked(s).catch(() => {});
     }
     console.error(`[handoff] ${id}: ${e.message}`);
-    res.status(e.status || 500).json({ error: e.message });
+    return { status: e.status || 500, json: { error: e.message } };
   } finally {
     handoffLocks.delete(id); handoffLocks.delete(peerId);
   }
+}
+app.post("/api/sessions/:id/handoff", async (req, res) => {
+  if (!tokenPresent(req)) return res.status(401).json({ error: "invalid or missing token" });
+  const { id } = req.params;
+  const s = sessions.get(id);
+  if (!isValidId(id) || !s || s.archived) return res.status(404).json({ error: "agent not found" });
+  const body = req.body || {};
+  const { to, launchCommand, model, effort, when, message } = body;
+  if (when === undefined) {
+    if (message !== undefined) return res.status(400).json({ error: "message is taken only with when: \"idle\"" });
+    const r = await performHandoff(s, { to, launchCommand, model, effort });
+    return res.status(r.status).json(r.json);
+  }
+  if (when !== "idle") return res.status(400).json({ error: "when must be \"idle\"" });
+  const v = validateOutboxEntry({ text: message?.text, requestId: message?.requestId });
+  if (!message || typeof message !== "object" || v.error) return res.status(400).json({ error: `message: ${v.error || "{text, requestId} required"}` });
+  const r = await queueHandoff(s, { to, launchCommand, model, effort }, v.entry);
+  res.status(r.status).json(r.json);
+});
+
+// A handoff that waits for the source's turn (POST …/handoff with when:"idle"):
+// the phone's "next message goes to Codex" sent while claude works. Kept on the
+// record as `handoffQueued` (persisted) and fired by the outbox dispatcher once
+// performHandoff no longer answers busy; its messages then follow the handoff
+// text in the peer's outbox, in order.
+function handoffQueuedOpts(q) {
+  return { to: q.to, ...(q.launchCommand ? { launchCommand: q.launchCommand } : {}), ...(q.model ? { model: q.model } : {}), ...(q.effort ? { effort: q.effort } : {}) };
+}
+// The messages into the peer's outbox, behind the handoff (handoffWaiting holds
+// them until the handoff text is at the head). An id already there is skipped.
+async function queueOnPeer(peer, messages) {
+  if (!Array.isArray(peer.outbox)) peer.outbox = [];
+  for (const m of messages) {
+    if (peer.outbox.some((e) => e.id === m.requestId)) continue;
+    const v = validateOutboxEntry({ text: m.text, requestId: m.requestId });
+    if (v.error || !outboxMakeRoom(peer.outbox)) { console.error(`[handoff] ${peer.id}: a queued message was not passed on: ${v.error || "the outbox is full"}`); continue; }
+    peer.outbox.push(v.entry);
+  }
+  if (!peer.outbox.length) delete peer.outbox;
+  await saveAgentLocked(peer);
+}
+function handoffQueuedReply(s, extra = {}) {
+  return { ok: true, queued: true, handoffQueued: handoffQueuedWire(s.handoffQueued), ...extra };
+}
+async function queueHandoff(s, opts, entry) {
+  const msg = { text: entry.text, requestId: entry.id, at: entry.at };
+  const q = s.handoffQueued;
+  if (q) {
+    if (q.to !== opts.to) return { status: 409, json: { error: `a handoff to ${HANDOFF_PROGRAM[q.to] || q.to} is already waiting — cancel it first` } };
+    const replay = q.messages.some((m) => m.requestId === msg.requestId);
+    if (!replay && q.messages.length >= OUTBOX_MAX) return { status: 429, json: { error: `${OUTBOX_MAX} messages already wait for this handoff` } };
+    if (!replay) q.messages.push(msg);
+    delete q.error; // a send on a handoff that failed at fire time is the retry
+    await saveAgentLocked(s);
+    return { status: 202, json: handoffQueuedReply(s, replay ? { replay: true } : {}) };
+  }
+  // Already fired: the message is in the peer's outbox.
+  const peer = s.handoff?.dir === "out" && isValidId(s.handoff.peer) ? sessions.get(s.handoff.peer) : null;
+  const there = peer && Array.isArray(peer.outbox) ? peer.outbox.find((e) => e.id === msg.requestId) : null;
+  if (there) return { status: 200, json: { ok: true, replay: true, peer: resolvedSession(peer), entry: there } };
+  const r = await performHandoff(s, opts);
+  if (r.busy) {
+    s.handoffQueued = { ...handoffQueuedOpts(opts), messages: [msg], at: new Date().toISOString() };
+    try { await saveAgentLocked(s); } catch (e) {
+      delete s.handoffQueued;
+      return { status: 500, json: { error: `could not save the record (${e.code || "error"}) — not queued` } };
+    }
+    console.log(`[handoff] ${s.id}: queued until the turn ends (→ ${opts.to})`);
+    return { status: 202, json: handoffQueuedReply(s) };
+  }
+  if (r.status !== 200) return r;
+  await queueOnPeer(r.peer, [msg]);
+  return { status: 200, json: { ...r.json, peer: resolvedSession(r.peer) } };
+}
+// One tick of the dispatcher: fire every queued handoff whose moment has come.
+const handoffFiring = new Set();
+const handoffCalm = new Map();
+const HANDOFF_CALM_TICKS = 3;
+function fireQueuedHandoffs() {
+  for (const s of sessions.values()) {
+    const q = s.handoffQueued;
+    if (!q) { handoffCalm.delete(s.id); continue; }
+    if (q.error || s.archived || handoffFiring.has(s.id) || handoffLocks.has(s.id)) continue;
+    // The state reads idle right after a boot until the detector's verdict
+    // lands: fire only after HANDOFF_CALM_TICKS ticks in a row read the pane
+    // out of a turn (a handoff fired mid-turn would park a working agent).
+    const calm = monitors.get(s.id)?.verdictSeen && s.state !== "working" && !staleSettled(s.id);
+    const n = calm ? (handoffCalm.get(s.id) || 0) + 1 : 0;
+    handoffCalm.set(s.id, n);
+    if (n < HANDOFF_CALM_TICKS) continue;
+    handoffFiring.add(s.id);
+    (async () => {
+      q.started = true;
+      const r = await performHandoff(s, handoffQueuedOpts(q));
+      if (r.busy) { delete q.started; return; }
+      if (r.status !== 200) {
+        delete q.started;
+        q.error = String(r.json?.error || "the handoff failed").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 300);
+        warnOnce(`handoff-queued:${s.id}`, `[handoff] ${s.id}: the queued handoff was not made — ${q.error}`);
+        await saveAgentLocked(s);
+        return;
+      }
+      // Messages sent while it fired came along (read after the await).
+      const messages = s.handoffQueued?.messages || q.messages;
+      delete s.handoffQueued;
+      await saveAgentLocked(s);
+      await queueOnPeer(r.peer, messages);
+      console.log(`[handoff] ${s.id}: queued handoff made, ${messages.length} message(s) passed on`);
+    })().catch((e) => console.error(`[handoff] ${s.id}: ${e.message}`)).finally(() => handoffFiring.delete(s.id));
+  }
+}
+app.delete("/api/sessions/:id/handoff/queued", async (req, res) => {
+  if (!tokenPresent(req)) return res.status(401).json({ error: "invalid or missing token" });
+  const s = sessions.get(req.params.id);
+  if (!isValidId(req.params.id) || !s || s.archived) return res.status(404).json({ error: "agent not found" });
+  const q = s.handoffQueued;
+  if (!q) return res.status(404).json({ error: "no handoff is waiting" });
+  if (q.started || handoffFiring.has(s.id)) return res.status(409).json({ error: "the handoff has started — it can no longer be cancelled" });
+  delete s.handoffQueued;
+  await saveAgentLocked(s);
+  res.json({ ok: true, texts: q.messages.map((m) => m.text) });
 });
 
 // Launch the peer if its pane is a shell, wait until its agent process is up
@@ -6784,6 +6911,8 @@ server.listen(PORT, HADRON_HOST, () => {
     }
     agent.tmuxSession = tmuxSessionName(id);
     // A `sending` entry at boot is the restart case: the paste may have landed.
+    const hq = safeHandoffQueued(agent.handoffQueued);
+    if (hq) agent.handoffQueued = hq; else delete agent.handoffQueued;
     const ob = safeOutbox(agent.outbox, { boot: true });
     if (ob.length) agent.outbox = ob; else delete agent.outbox;
     if (takeRecordedCwd(agent)) saveAgent(agent);

@@ -146,6 +146,10 @@ LOG="$1"; shift
 case "$LOG" in /*) printf 'ARGS %s\\n' "$*" >> "$LOG" ;; esac   # \`claude --help\` (a capability probe) is no launch
 printf '\\n❯ \\n'
 while IFS= read -r line; do
+  # WORK: a turn (a ticking spinner) until IDLE — typed with tmux send-keys, never logged.
+  if [ -n "$SPIN" ] && { [ "$line" = WORK ] || [ "$line" = IDLE ]; }; then kill "$SPIN" 2>/dev/null; wait "$SPIN" 2>/dev/null; SPIN=; fi
+  if [ "$line" = WORK ]; then ( i=1; while :; do printf '\\e[2J\\e[H\\n✻ Thinking… (%ss · 12 tokens)\\n\\n❯ \\n' "$i"; i=$((i+1)); sleep 0.3; done ) & SPIN=$!; continue; fi
+  if [ "$line" = IDLE ]; then printf '\\e[2J\\e[H\\n❯ \\n'; continue; fi
   printf '%s\\n' "$line" >> "$LOG"; printf '\\n❯ \\n'
 done
 `);
@@ -644,6 +648,78 @@ async function live() {
     await startServer("handoff-boot-5");
     ok(await until(() => read(XLOG).slice(XL2).includes(`ARGS -m gpt-5.6-sol resume ${rid}`), 20000), `codex relaunched as \`codex -m <model> resume <id>\` — the unlisted effort dropped (${JSON.stringify(read(XLOG).slice(XL2).split("\n").filter((l) => l.startsWith("ARGS ")).map((l) => l.replace(/[0-9a-f-]{36}/g, "<id>")))})`);
     ok(await until(() => serverLog.slice(SL2).includes(`[codex] ${xp}: gpt-5.6-sol no longer lists effort ultra`), 5000), "…with one warning naming the agent");
+  }
+
+  console.log("\n6g. a handoff queued until the turn ends (when: \"idle\")");
+  {
+    const er = await api("POST", "/api/sessions", { name: "echo", cwd: PROJ, launchCommand: "cc-fix", group: "Workers", task: "check the queue", autostart: true });
+    const eid = er.json?.id;
+    ok(er.status === 201 && await until(() => paneCmd(eid) === "claude", 15000), "a claude source echo");
+    const key = (k) => tmuxSafe(["send-keys", "-t", `=${paneOf(eid)}:`, k, "Enter"]);
+    const stateOf = async () => (await listed(eid))?.state;
+    ok(await until(() => read(LOG).includes("check the queue"), 15000), "…its task typed");
+    ok(await until(async () => ["idle", "done"].includes(await stateOf()), 15000), "…idle");
+    key("WORK");
+    ok(await until(async () => (await stateOf()) === "working", 10000), "…then working");
+    const q = (requestId, text, extra = {}) => handoff(eid, { to: "codex", when: "idle", message: { text, requestId }, ...extra });
+    const plain = await handoff(eid, { to: "codex" });
+    ok(plain.status === 409 && /middle of a turn/.test(plain.json?.error || ""), `without when the route is unchanged: working → 409 (${plain.status})`);
+    ok((await handoff(eid, { to: "codex", message: { text: "x", requestId: "hq-x" } })).status === 400, "a message without when → 400");
+    ok((await handoff(eid, { to: "codex", when: "later", message: { text: "x", requestId: "hq-x" } })).status === 400, "when: \"later\" → 400");
+    ok((await handoff(eid, { to: "codex", when: "idle", message: { text: "", requestId: "hq-x" } })).status === 400, "an empty message → 400");
+    ok((await api("POST", `/api/sessions/${eid}/handoff`, { to: "codex", when: "idle", message: { text: "x", requestId: "hq-x" } }, { "Content-Type": "application/json", Origin: BASE })).status === 401, "no token → 401");
+    const q1 = await q("hq-1", "first for codex");
+    ok(q1.status === 202 && q1.json?.queued === true && q1.json?.handoffQueued?.to === "codex", `queued while working → 202 (${q1.status} ${q1.json?.error || ""})`);
+    ok(!(await listed(`${eid}-codex`)) && onDisk(eid).handoffQueued?.messages?.length === 1 && !onDisk(eid).parked, "…nothing made: no peer, the source not parked, the queue on the record");
+    const q1b = await q("hq-1", "first for codex");
+    ok(q1b.status === 202 && q1b.json?.replay === true && onDisk(eid).handoffQueued.messages.length === 1, "the same requestId again → a replay, no second message");
+    const qc = await handoff(eid, { to: "cursor", launchCommand: "cur-fix", when: "idle", message: { text: "x", requestId: "hq-c" } });
+    ok(qc.status === 409, `a queued handoff to another program → 409 (${qc.status} ${qc.json?.error || ""})`);
+    const q2 = await q("hq-2", "second for codex");
+    ok(q2.status === 202 && onDisk(eid).handoffQueued.messages.map((m) => m.text).join("|") === "first for codex|second for codex", "another message → appended in order");
+    const wl = (await listed(eid))?.handoffQueued;
+    ok(wl?.messages?.length === 2 && wl.messages[0].chars === 15, "on the token list with its messages");
+    const open = (await (await fetch(`${BASE}/api/sessions`)).json()).find((x) => x.id === eid);
+    ok(open && !("handoffQueued" in open), "…and not on the open list");
+    const dq = await api("DELETE", `/api/sessions/${eid}/handoff/queued`);
+    ok(dq.status === 200 && JSON.stringify(dq.json?.texts) === JSON.stringify(["first for codex", "second for codex"]) && !onDisk(eid).handoffQueued, `DELETE …/handoff/queued cancels it and returns the texts (${dq.status})`);
+    ok((await api("DELETE", `/api/sessions/${eid}/handoff/queued`)).status === 404, "…again → 404");
+    ok((await api("DELETE", `/api/sessions/${eid}/handoff/queued`, undefined, { Origin: BASE })).status === 401, "DELETE without a token → 401");
+
+    // A handoff that cannot be made once the turn ends: the error is stored, not retried.
+    const SLb = serverLog.length;
+    const qb = await handoff(eid, { to: "codex", launchCommand: "cur-fix", when: "idle", message: { text: "bad launcher", requestId: "hq-b" } });
+    ok(qb.status === 202, `a handoff with a cursor launcher for codex, queued while working (${qb.status})`);
+    key("IDLE");
+    ok(await until(() => typeof onDisk(eid).handoffQueued?.error === "string", 25000), `the turn ends → the fire-time error is on the record (${JSON.stringify(onDisk(eid).handoffQueued)})`);
+    ok(await until(() => serverLog.slice(SLb).includes(`[handoff] ${eid}: the queued handoff was not made`), 3000), "…warned once by agent id");
+    ok(/queued handoff not made/.test((await doctorRow(eid)).message || "") && (await doctorRow(eid)).level !== "green", "…and a doctor note");
+    await sleep(2500);
+    ok(serverLog.slice(SLb).split("the queued handoff was not made").length === 2 && !(await listed(`${eid}-codex`)), "…not retried, nothing made");
+    const db = await api("DELETE", `/api/sessions/${eid}/handoff/queued`);
+    ok(db.status === 200 && db.json.texts[0] === "bad launcher", "cancelled with its text");
+
+    // Queued across a restart, then made once the turn ends: the peer gets the handoff, then the messages in order, once each.
+    key("WORK");
+    ok(await until(async () => (await stateOf()) === "working", 10000), "working again");
+    ok((await q("hq-3", "codex queued one")).status === 202, "queued");
+    { const g = new Promise((r) => server.once("exit", r)); server.kill("SIGTERM"); await g; }
+    await startServer("handoff-boot-6");
+    ok(onDisk(eid).handoffQueued?.messages?.[0]?.requestId === "hq-3" && (await listed(eid))?.handoffQueued?.messages?.length === 1, "a restart keeps the queued handoff");
+    ok(await until(async () => (await stateOf()) === "working", 10000), "…the source still working");
+    ok((await q("hq-4", "codex queued two")).status === 202, "a message after the restart appends");
+    const XL = read(XLOG).length;
+    key("IDLE");
+    ok(await until(() => !onDisk(eid).handoffQueued && onDisk(eid).handoff?.peer === `${eid}-codex`, 15000), `the turn ends → the handoff is made, the queue cleared (${JSON.stringify(onDisk(eid).handoff)})`);
+    ok(onDisk(eid).parked === true && onDisk(`${eid}-codex`).backend === "codex", "…source parked, a codex peer");
+    const xs = () => read(XLOG).slice(XL);
+    ok(await until(() => xs().includes("codex queued two"), 30000), "the messages reach codex");
+    const at = (t) => xs().indexOf(t);
+    ok(at("# Handoff from Claude Code") >= 0 && at("# Handoff from Claude Code") < at("codex queued one") && at("codex queued one") < at("codex queued two"), "…the handoff text first, then the messages in order");
+    await sleep(1500);
+    ok(xs().split("codex queued one").length === 2 && xs().split("codex queued two").length === 2 && xs().split("# Handoff from Claude Code").length === 2, "…each exactly once");
+    const rp = await q("hq-3", "codex queued one");
+    ok(rp.status === 200 && rp.json?.replay === true && rp.json?.peer?.id === `${eid}-codex`, `a replay after it fired → 200, nothing sent again (${rp.status} ${rp.json?.error || ""})`);
   }
 
   console.log("\n7. no leaks");

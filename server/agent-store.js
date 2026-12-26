@@ -3,6 +3,7 @@ import { join, dirname, basename } from "path";
 import { warnOnce } from "./log.js";
 import { isValidId } from "./tmux.js";
 import { CODEX_MODEL_ID_RE, CODEX_EFFORT_RE } from "./codex-models.js";
+import { safeHandoffQueued } from "./outbox.js";
 
 let AGENTS_DIR = null;
 let WORKSPACE_DIR = null;
@@ -311,6 +312,9 @@ export function saveAgent(agent) {
   if (h && typeof h === "object" && isValidId(h.peer) && (h.dir === "in" || h.dir === "out")) {
     data.handoff = { peer: h.peer, dir: h.dir, ...(typeof h.at === "string" ? { at: h.at } : {}), ...(typeof h.file === "string" ? { file: h.file } : {}), ...(typeof h.error === "string" ? { error: h.error.slice(0, 300) } : {}), ...(h.pending === true ? { pending: true } : {}) };
   }
+  // A handoff waiting for the turn to end (index.js queueHandoff) — absent unless queued.
+  const hq = safeHandoffQueued(agent.handoffQueued);
+  if (hq) data.handoffQueued = hq;
   if (autostartedAt) data.autostartedAt = autostartedAt;
   // An autostart task not typed yet (index.js autostartAgent) — absent once typed or once anything was sent.
   if (agent.autostartPending === true) data.autostartPending = true;

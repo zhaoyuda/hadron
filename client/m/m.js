@@ -177,6 +177,7 @@ async function pollSessions() {
     sessionsFrom = from; ok("s");
   } catch { fail("s"); }
   renderList();
+  followHandoffs();
   if (openId) { renderHandChip(); renderChrome(); syncPending(); renderCard(); maybeAck(); }
   modelSheetTick();
 }
@@ -583,28 +584,28 @@ function canStop(s) {
   const be = backendOf(s);
   return be === "pi" ? !!s.piControl?.connected : be === "claude" || be === "codex";
 }
-// Stop sits beside Send while a turn runs, text in the box or not.
+// With the box empty while a turn runs, Send is ■ Stop; a refusal is one line under the composer.
 let stopping = false;
+const whyNot = (r) => r?.data?.error || (r && !r.lost && r.status ? `HTTP ${r.status}` : "no answer from the server");
 function renderSendStop() {
-  $("stop").hidden = !canStop(sess(openId)); $("stop").disabled = stopping;
-  const atts = attsOf(openId), ready = atts.some((a) => a.state === "done");
-  $("send").hidden = !$("stop").hidden && !input.value.trim() && !ready;
-  $("send").disabled = (!input.value.trim() && !ready) || atts.some((a) => a.state === "up" || a.state === "failed") // an upload in flight, or a failed one not yet removed, holds Send
-    || handing?.agent === openId || stopSw === openId || handWaits(sess(openId)); // a handoff in flight, or a target waiting for the source's turn to end
+  const atts = attsOf(openId), ready = atts.some((a) => a.state === "done"), empty = !input.value.trim() && !ready;
+  const stop = empty && canStop(sess(openId)), b = $("send");
+  b.classList.toggle("stop", stop); b.setAttribute("aria-label", stop ? "Stop" : "Send");
+  b.disabled = stop ? stopping : empty || atts.some((a) => a.state === "up" || a.state === "failed"); // an upload in flight, or a failed one not yet removed, holds Send
   renderSendErr();
 }
-for (const id of ["send", "stop"]) $(id).addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard up
-$("send").addEventListener("click", () => { if (!composing) send(); }); // mid-composition the text is not committed: the tap is ignored
-$("stop").addEventListener("click", async () => {
-  if (stopping) return;
-  stopping = true; renderSendStop();
-  try {
-    const r = await api(`/api/sessions/${enc(openId)}/interrupt`, { method: "POST", body: {}, timeout: 15000 });
-    toast(r.ok ? "Stopping…" : r.data?.error || `Not stopped (HTTP ${r.status})`);
-  } catch { toast("Could not reach the server"); }
-  stopping = false; renderSendStop();
-  refreshNow();
-});
+$("send").addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard up
+$("send").addEventListener("click", () => { if ($("send").classList.contains("stop")) stopTurn(); else if (!composing) send(); }); // mid-composition the text is not committed: the tap is ignored
+async function stopTurn() {
+  if (stopping || !openId) return;
+  const agent = openId;
+  stopping = true; sendErr = null; renderSendStop();
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(agent)}/interrupt`, { method: "POST", body: {}, timeout: 15000 }); } catch {}
+  stopping = false;
+  if (!r?.ok) sendErr = { agent, text: `Not stopped — ${whyNot(r)}` };
+  renderSendStop(); refreshNow();
+}
 
 // Pending messages (this device). A message is POSTed once, from the composer;
 // nothing is ever sent again from a row. A row whose outcome is unclear is
@@ -676,7 +677,9 @@ function send() {
   const text = [input.value.replace(/\s+$/, ""), ...paths].filter((x) => x.trim()).join("\n"); // attached files as bare paths, one per line
   if (!text) return;
   sendErr = null;
-  const t = handTarget(sess(agent));
+  const s = sess(agent), q = s?.handoffQueued;
+  // a handoff already waiting takes the next messages too
+  const t = handTarget(s) || (q && !q.error ? { to: q.to, ...(q.model ? { model: q.model } : {}), ...(q.effort ? { effort: q.effort } : {}) } : null);
   if (t) { handSend(agent, t, text); return; }
   clearAtts(agent);
   const row = { id: newId(), text, at: new Date().toISOString(), state: "sending", ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : null, t: Date.now() };
@@ -689,17 +692,16 @@ function send() {
 // ── the pending handoff target (this device, per agent) ──
 // A model of another vendor picked in the sheet sends nothing: it becomes the
 // target of the agent's next message, {to, model?, effort?, label?}, kept in
-// localStorage. Send makes the handoff first (ONE POST /handoff), then hands the
-// typed text to the peer through its outbox and opens the peer's conversation.
+// localStorage. Send is ONE POST /handoff {…target, when: "idle", message}: the
+// server makes the handoff once the source's turn has ended (at once when it is
+// at rest) and queues the message on the peer; the view then moves to the peer.
 // A target is dropped once the agent runs its backend already, or the target
 // is no longer offered (handoffTo, codex's model list).
 const handKey = (id) => `hadron-m-handoff-${id}`;
-let handing = null; // { agent, text, to } — the handoff POST in flight
-let stopSw = null; // the agent being stopped for "Stop and switch"
-let sendErr = null; // { agent, text } — what the last send could not do
-// A handoff made from here, by peer id: the peer's progress line and its way out.
-//   { src, req, to, rowId, text }
-const flows = new Map();
+let sendErr = null; // { agent, text } — what the last send or stop could not do
+// Handoffs this device queued, by source agent: { t, since, stopErr, msgs }
+const handQ = new Map();
+const stopPromptMs = () => { try { const v = Number(localStorage.getItem("hadron-m-test-stop-prompt-ms")); return v > 0 ? v : 300000; } catch { return 300000; } };
 function handTarget(s) {
   if (!s) return null;
   const t = store.get(handKey(s.id));
@@ -713,7 +715,6 @@ function handTarget(s) {
 // "Codex · Astra · High" (the chip), "Astra · High" (the pill)
 const handParts = (t) => [t.label, t.effort && (EFF[t.effort] || cap(t.effort))].filter(Boolean);
 const handName = (t) => [PROG[t.to] || t.to, ...handParts(t)].join(" · ");
-const handWaits = (s) => !!s && s.state === "working" && !!handTarget(s);
 const handReq = (t) => ({ to: t.to, ...(t.model ? { model: t.model } : {}), ...(t.model && t.effort ? { effort: t.effort } : {}) });
 function setHand(id, t) {
   store.set(handKey(id), t || null);
@@ -730,25 +731,27 @@ function renderHandChip() {
   const lg = logo(t.to);
   c.append(...(lg ? [lg] : []), el("span", "hand-text", `Next message → ${handName(t)}`), x);
 }
-// The one status line over the composer: a handoff's progress, what a send could not do,
-// or why a pending target waits — with the buttons that apply.
+// The one status line over the composer: what a send or stop could not do, or a handoff's progress.
 function handLine() {
   const s = sess(openId);
   if (!s) return null;
-  if (handing?.agent === openId) return { text: `Handing off to ${PROG[handing.to] || handing.to}…` };
-  if (stopSw === openId) return { text: `Stopping ${PROG[backendOf(s)] || "the agent"}…` };
-  const f = flows.get(openId);
-  if (f) {
-    const row = rowsOf(openId).find((r) => r.id === f.rowId), h = s.handoff?.dir === "in" ? s.handoff : null;
-    const back = PROG[backendOf(sess(f.src) || {})] || "the agent";
-    if (h?.error) return { err: true, text: `${PROG[f.to] || f.to} did not start — ${h.error}`, acts: [["Retry", () => handRetry(openId)], [`Back to ${back}`, () => handBack(openId)]] };
-    if (row && (busy.has(row.id) || row.state === "sending" || row.state === "queued" || h?.pending)) return { text: `Starting ${PROG[f.to] || f.to}…` };
-    flows.delete(openId);
-  }
-  const t = handWaits(s) ? handTarget(s) : null;
-  if (sendErr?.agent === openId) return { err: true, text: sendErr.text, acts: t ? [["Stop and switch", () => stopAndSwitch(openId)]] : [] };
-  if (t) return { err: true, text: `${PROG[backendOf(s)] || "The agent"} is working — the switch to ${PROG[t.to] || t.to} waits for the turn to end`, acts: [["Stop and switch", () => stopAndSwitch(openId)]] };
-  return null;
+  if (sendErr?.agent === openId) return { err: true, text: sendErr.text };
+  const h = s.handoff;
+  if (h?.dir === "in" && h.pending && !h.error) return { text: `Starting ${PROG[backendOf(s)] || "the agent"}…` };
+  const q = s.handoffQueued;
+  if (!q || q.error) return null;
+  const to = PROG[q.to] || q.to, src = PROG[backendOf(s)] || "The agent";
+  if (q.started) return { text: `Handing off to ${to}…` };
+  const l = handQ.get(openId) || {}, since = l.since || Date.parse(q.at) || Date.now();
+  if (Date.now() - since < stopPromptMs()) return l.stopErr ? { err: true, text: l.stopErr } : { text: `Waiting for ${src} to finish…` };
+  const wait = () => { handQ.set(openId, { ...(handQ.get(openId) || {}), since: Date.now(), stopErr: null }); renderSendErr(); };
+  return { text: `${src} is still working. Stop it and switch now?`, acts: [["Stop and switch", () => stopForSwitch(openId)], ["Keep waiting", wait]] };
+}
+async function stopForSwitch(agent) {
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(agent)}/interrupt`, { method: "POST", body: {}, timeout: 15000 }); } catch {}
+  handQ.set(agent, { ...(handQ.get(agent) || {}), since: Date.now(), stopErr: r?.ok ? null : `Not stopped — ${whyNot(r)}` });
+  renderSendErr(); refreshNow();
 }
 function renderSendErr() {
   const e = $("send-err"), l = handLine(), sig = l ? `${l.err}|${l.text}|${(l.acts || []).map((a) => a[0])}` : "";
@@ -759,100 +762,73 @@ function renderSendErr() {
   e.appendChild(el("span", "se-text", l.text));
   for (const [name, go] of l.acts || []) { const b = el("button", "link", name); b.type = "button"; b.addEventListener("click", go); e.appendChild(b); }
 }
+setInterval(() => { if (openId) renderSendErr(); }, 500); // the stop prompt comes up on its own
 function putDraft(id, text) {
   let cur = ""; try { cur = (localStorage.getItem(draftKey(id)) || "").replace(/\s+$/, ""); } catch {}
-  if (cur.includes(text)) return;
+  if (!text || cur.includes(text)) return;
   const v = cur ? `${cur}\n\n${text}` : text;
   try { localStorage.setItem(draftKey(id), v); } catch {}
-  if (openId === id) { input.value = v; autosize(); }
+  if (openId === id) { input.value = v; autosize(); renderSendStop(); }
 }
 async function handSend(agent, t, text) {
-  const typed = input.value;
-  handing = { agent, text, to: t.to }; sendErr = null;
-  if (openId === agent) { input.value = ""; autosize(); renderPending(true); renderSendStop(); }
+  const typed = input.value.replace(/\s+$/, ""), requestId = newId();
+  clearAtts(agent);
+  if (openId === agent) { input.value = ""; autosize(); renderSendStop(); }
   try { localStorage.removeItem(draftKey(agent)); } catch {}
-  const req = handReq(t);
   let r = null;
-  try { r = await api(`/api/sessions/${enc(agent)}/handoff`, { method: "POST", body: req, timeout: 60000 }); } catch {}
-  handing = null;
-  const peer = r?.ok ? r.data?.peer : null;
-  if (!peer || typeof peer.id !== "string") {
-    // nothing changed on the server: the typed text, the attachments and the target stay
-    putDraft(agent, typed.replace(/\s+$/, ""));
-    sendErr = { agent, text: `Handoff not done — ${r?.data?.error || (r && !r.lost && r.status ? `HTTP ${r.status}` : "no answer from the server; check the agent list before trying again")}` };
-    if (openId === agent) { renderPending(); renderSendStop(); }
+  try { r = await api(`/api/sessions/${enc(agent)}/handoff`, { method: "POST", body: { ...handReq(t), when: "idle", message: { text, requestId } }, timeout: 60000 }); } catch {}
+  const s = sess(agent), peer = r?.ok ? r.data?.peer : null;
+  if (r?.ok && peer && typeof peer.id === "string") {
+    store.set(handKey(agent), null);
+    const i = sessions.findIndex((x) => x.id === peer.id); if (i >= 0) sessions[i] = peer; else sessions.push(peer);
+    toPeer(agent, peer.id, [{ requestId, text }]);
     return;
   }
-  // the handoff is made: the text belongs to the peer from here on
-  clearAtts(agent); store.set(handKey(agent), null);
-  const i = sessions.findIndex((x) => x.id === peer.id); if (i >= 0) sessions[i] = peer; else sessions.push(peer);
-  const row = { id: newId(), text, at: new Date().toISOString(), state: "sending", ord0: null, t: Date.now() };
-  rowsOf(peer.id).push(row); savePending(peer.id);
-  flows.set(peer.id, { src: agent, req, to: t.to, rowId: row.id, text });
-  if (openId === agent) { history.pushState({ id: peer.id, handFrom: agent }, "", `#${enc(peer.id)}`); openConv(peer.id, false); }
-  busy.add(row.id); if (openId === peer.id) renderPending(true);
-  let m = null;
-  try { m = await api(`/api/sessions/${enc(peer.id)}/message`, { method: "POST", body: { text, requestId: row.id, when: "auto", deviceId }, timeout: 20000 }); } catch {}
-  busy.delete(row.id);
-  const entry = m?.data?.entry;
-  if (!entry && m && !m.lost && m.data && m.status >= 400 && m.status < 500) {
-    // refused in full: the text goes to the peer's composer, no row
-    dropRow(peer.id, row); flows.delete(peer.id);
-    putDraft(peer.id, text);
-    sendErr = { agent: peer.id, text: `Not sent to ${PROG[t.to] || t.to} — ${m.data.error || `HTTP ${m.status}`}` };
+  if (r?.status === 202 && r.data?.handoffQueued) {
+    store.set(handKey(agent), null);
+    if (s) s.handoffQueued = r.data.handoffQueued;
+    const l = handQ.get(agent);
+    handQ.set(agent, { t, since: l?.since || Date.now(), stopErr: null });
   } else {
-    if (entry) applyEntry(row, entry); else setState(row, "uncertain", m && !m.ok ? `HTTP ${m.status}` : null);
-    row.t = Date.now(); savePending(peer.id);
+    // nothing was queued: the text (attached paths included) and the target stay
+    putDraft(agent, typed || text);
+    sendErr = { agent, text: `Handoff not done — ${whyNot(r)}` };
   }
-  if (openId === peer.id) { renderPending(); renderSendStop(); }
-  refreshNow();
+  if (openId === agent) { renderHandChip(); renderPill(); renderPending(); renderSendStop(); }
 }
-// The peer did not come up: the same handoff again (the server reuses the linked peer) ...
-async function handRetry(peerId) {
-  const f = flows.get(peerId); if (!f || handing) return;
-  handing = { agent: peerId, to: f.to }; renderSendStop();
-  let r = null;
-  try { r = await api(`/api/sessions/${enc(f.src)}/handoff`, { method: "POST", body: f.req, timeout: 60000 }); } catch {}
-  handing = null;
-  const peer = r?.ok ? r.data?.peer : null;
-  if (peer && peer.id === peerId) { const i = sessions.findIndex((x) => x.id === peerId); if (i >= 0) sessions[i] = peer; }
-  else toast(`Retry not done — ${r?.data?.error || (r?.status ? `HTTP ${r.status}` : "no answer from the server")}`);
-  renderSendStop(); refreshNow();
+// The handoff is made: our messages are the peer's queued rows (its outbox holds them), and the view moves there.
+function toPeer(src, peerId, msgs) {
+  handQ.delete(src);
+  for (const m of msgs) if (!rowsOf(peerId).some((r) => r.id === m.requestId)) rowsOf(peerId).push({ id: m.requestId, text: m.text, at: new Date().toISOString(), state: "queued", ord0: null, t: Date.now() });
+  savePending(peerId);
+  if (openId === src) { history.pushState({ id: peerId, handFrom: src }, "", `#${enc(peerId)}`); openConv(peerId, false); }
 }
-// ... or back to the agent handed from: unparked, our queued message taken off the peer, the text in its composer.
-async function handBack(peerId) {
-  const f = flows.get(peerId); if (!f) return;
+// Taken back (✕, or a handoff that failed on the server): the texts go to the composer, the target to the chip.
+async function takeBackHandoff(agent, err) {
+  const s = sess(agent), q = s?.handoffQueued; if (!q) return;
+  const l = handQ.get(agent);
+  handQ.delete(agent);
   let r = null;
-  try { r = await api(`/api/sessions/${enc(f.src)}`, { method: "PATCH", body: { parked: false }, timeout: 15000 }); } catch {}
-  if (!r?.ok) { toast(`Not done — ${r?.data?.error || (r?.status ? `HTTP ${r.status}` : "no answer from the server")}`); return; }
-  const row = rowsOf(peerId).find((x) => x.id === f.rowId);
-  if (row) {
-    if (row.state === "queued" || row.state === "sending") api(`/api/sessions/${enc(peerId)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 }).catch(() => {});
-    dropRow(peerId, row);
+  try { r = await api(`/api/sessions/${enc(agent)}/handoff/queued`, { method: "DELETE", timeout: 15000 }); } catch {}
+  if (!r?.ok) { if (l) handQ.set(agent, l); toast(`Not taken back — ${whyNot(r)}`); return; }
+  if (s.handoffQueued === q) s.handoffQueued = null;
+  const texts = Array.isArray(r.data?.texts) ? r.data.texts : q.messages.map((m) => m.text);
+  putDraft(agent, texts.join("\n\n"));
+  const label = l?.t?.label || (q.model && codexModels?.find((m) => m.id === q.model)?.label) || q.model;
+  store.set(handKey(agent), l?.t || { to: q.to, ...(q.model ? { model: q.model, label } : {}), ...(q.effort ? { effort: q.effort } : {}) });
+  sendErr = err ? { agent, text: `Handoff not done — ${err}` } : null;
+  if (openId === agent) { renderHandChip(); renderPill(); renderPending(); renderSendStop(); }
+}
+// Each poll: a handoff this device queued that the server made opens the peer;
+// one that failed there is taken back.
+function followHandoffs() {
+  for (const [src, l] of handQ) {
+    const s = sess(src); if (!s) continue;
+    const q = s.handoffQueued, h = s.handoff;
+    if (q?.messages) l.msgs = q.messages;
+    if (q?.error && !l.taking) { l.taking = true; takeBackHandoff(src, q.error); continue; }
+    if (!q && l.msgs && h?.dir === "out" && typeof h.peer === "string" && sess(h.peer) && (Date.parse(h.at) || 0) >= l.since - 5000) toPeer(src, h.peer, l.msgs);
   }
-  flows.delete(peerId);
-  const src = sess(f.src); if (src) src.parked = false;
-  putDraft(f.src, f.text);
-  // the peer was opened on top of the source: step back to it rather than stacking another entry
-  if (openId === peerId && history.state?.handFrom === f.src) history.back(); else openConv(f.src, true);
-}
-// Mid-turn with a target pending: stop the turn, wait for it to end, then the same send.
-async function stopAndSwitch(agent) {
-  if (stopSw || handing) return;
-  stopSw = agent; sendErr = null; renderSendStop();
-  const who = PROG[backendOf(sess(agent) || {})] || "the agent";
-  let r = null;
-  try { r = await api(`/api/sessions/${enc(agent)}/interrupt`, { method: "POST", body: {}, timeout: 15000 }); } catch {}
-  if (!r?.ok) {
-    stopSw = null; sendErr = { agent, text: `Not stopped — ${r?.data?.error || (r?.status ? `HTTP ${r.status}` : "no answer from the server")}` };
-    renderSendStop(); return;
-  }
-  const until = Date.now() + 15000;
-  while (Date.now() < until && sess(agent)?.state === "working") { refreshNow(); await new Promise((ok) => setTimeout(ok, 500)); }
-  stopSw = null;
-  if (sess(agent)?.state === "working") { sendErr = { agent, text: `${who} did not stop within 15 s — nothing was handed off` }; renderSendStop(); return; }
-  if (openId !== agent) { renderSendStop(); return; }
-  renderSendStop(); send();
 }
 // Only a refusal the server answered in full (a 4xx with its body) proves the
 // message was not taken; anything else — no answer, a body that broke off, a
@@ -922,7 +898,7 @@ function syncPending() {
   savePending(agent);
   renderPending();
 }
-const LABEL = { handing: "Waiting for the handoff", sending: "Sending…", queued: "Will send after this turn", handed: "Sent", failed: "Not delivered", uncertain: "Not sure this was sent" };
+const LABEL = { sending: "Sending…", queued: "Will send after this turn", handed: "Sent", failed: "Not delivered", uncertain: "Not sure this was sent" };
 function renderPending(follow) {
   const rows = openId ? rowsOf(openId) : [];
   const units = rows.map((r) => {
@@ -930,12 +906,23 @@ function renderPending(follow) {
     return { key: r.id, row: r, b, slow, sig: `${r.id}|${r.state}|${r.error}|${slow}|${b}|${r.stale}` };
   });
   // the message waiting on a handoff in flight (in memory: on a refusal it goes back to the composer)
-  if (handing?.agent === openId && handing.text) units.push({ key: "handing", row: { id: "handing", text: handing.text, state: "handing" }, b: false, slow: false, sig: `handing|${handing.text}` });
+  // messages waiting on a queued handoff (the server holds them until the switch)
+  const s = sess(openId), q = s?.handoffQueued;
+  if (q && !q.error && Array.isArray(q.messages)) {
+    const meta = `Switches to ${PROG[q.to] || q.to} when ${PROG[backendOf(s)] || "the agent"} finishes this turn`;
+    for (const m of q.messages) units.push({ key: `hq-${m.requestId}`, row: { id: m.requestId, text: m.text, state: "queued" }, hq: meta, b: false, slow: false, sig: `hq|${m.requestId}|${m.text}|${meta}` });
+  }
   const was = atBottom;
   const fr = reconcile($("pending"), units, pendNodes, (u) => {
     const r = u.row, w = el("div", `msg user pend st-${u.b ? "sending" : r.state}`);
     w.appendChild(el("div", "bubble", r.text));
     const meta = el("div", "pend-meta");
+    if (u.hq) {
+      const x = el("button", "hand-x", "✕"); x.type = "button"; x.setAttribute("aria-label", "Cancel the switch");
+      x.addEventListener("click", () => takeBackHandoff(openId, null));
+      meta.append(el("span", "", u.hq), x); w.appendChild(meta);
+      return w;
+    }
     let label = u.b ? "Sending…" : r.stale ? "Written for an earlier conversation" : u.slow ? "Sent · not in the conversation yet" : (LABEL[r.state] || r.state) + (r.error ? ` — ${r.error}` : "");
     if (!u.b && !r.stale && r.state === "uncertain") label += ". Check the conversation before sending it again";
     meta.appendChild(el("span", "", label));

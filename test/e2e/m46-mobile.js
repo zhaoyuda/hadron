@@ -25,7 +25,8 @@
  *     cut window says "Newer messages not loaded · Jump to latest", newer items are not taken in, a tap loads the tail); a page of only hidden items is empty and not acked
  *   - a new generation repaints; "no transcript yet" says so; a conversation that fails to
  *     load is not acked; a hung request does not stop the polling; Back frees the DOM
- *   - ■ stop beside ↑ while working → POST /interrupt → one Escape; disabled in flight, errors shown
+ *   - with the box empty while working Send is ■ (no separate button) → POST /interrupt → one Escape;
+ *     disabled in flight, a refusal "Not stopped — …"; text in the box makes it Send
  *   - the offline banner while /api fails, gone once it answers
  *   - a codex conversation (m38's rollout) paints
  *   - a hostile reply (<img onerror>, <script>, [x](javascript:)) renders inert
@@ -45,11 +46,13 @@
  *     the lazy handoff: a pick across vendors ("Use Sol · High", under the notice "Switches this agent to Codex with your next
  *     message…") sends nothing — it is a pending target kept per agent in localStorage (hadron-m-handoff-<id>): a chip above
  *     the composer "Next message → Codex · Sol · High ✕", the pill shows the target with its logo, the sheet reopens on it;
- *     ✕ or a pick of the agent's own vendor clears it with no request; a reload keeps it; while alpha works Send is disabled
- *     with the reason; Send → ONE POST /handoff {to, model, effort} (stubbed), then ONE outbox POST {when: "auto"} to the peer
- *     (stubbed) and the peer's conversation opens; a refused handoff keeps the text, the chip and sends no message ("Handoff
- *     not done — …"); a refused message after a handoff opens the peer with the text in its composer ("Not sent to Codex —
- *     …"); an empty list → "Codex model list unavailable" + plain Codex row → {to: "codex"}; a running codex peer (wire
+ *     ✕ or a pick of the agent's own vendor clears it with no request; a reload keeps it; Send is never disabled while alpha
+ *     works: ONE POST /handoff {to, model, effort, when "idle", message} (stubbed 202) → a pending row "Switches to Codex
+ *     when Claude finishes this turn ✕" (✕ → DELETE /handoff/queued, text and chip back), "Waiting for Claude to finish…",
+ *     after the wait "Stop it and switch now?" (Stop and switch → /interrupt, Keep waiting), "Handing off to Codex…" once
+ *     started; the fired handoff moves the view to the peer ("Starting Codex…", the message as its pending row), its
+ *     error is #hand-err; a refusal or handoffQueued.error keeps the text and the chip ("Handoff not done — …");
+ *     an empty list → "Codex model list unavailable" + plain Codex row → {to: "codex"}; a running codex peer (wire
  *     handoffPeers) is ONE row whose target sends no model; a codex agent says "Switch in its terminal" and its Claude row
  *     is a pending target too; a Pi agent (stubbed piControl)
  *     lists Pi's models and levels and posts /pi/setting, the provider shown only for a name two
@@ -390,25 +393,31 @@ try {
   // ── ■ stop ──
   tmux(["send-keys", "-t", tmuxOf("alpha"), "M33WORK", "Enter"]);
   r.ok(await until(async () => (await agentRec("alpha"))?.state === "working"), "the fixture shows a running turn");
-  const stop = page.locator("#stop");
-  r.ok(await until(async () => (await stop.isVisible()) && !(await page.locator("#send").isVisible())), "working + empty box: ■ in place of ↑");
+  const stop = page.locator("#send"), isStop = () => stop.evaluate((b) => b.classList.contains("stop") && b.getAttribute("aria-label") === "Stop");
+  r.ok(await page.locator("#stop").count() === 0, "one button: no separate #stop");
+  r.ok(await until(async () => (await stop.isVisible()) && await isStop()), "working + empty box: the send button is ■");
   r.ok(await rows.locator('.row[data-id="alpha"].st-work .row-state').textContent() === "Working", "…and the list marks alpha Working");
   await ta.type("x");
-  r.ok(await until(async () => (await page.locator("#send").isVisible()) && (await stop.isVisible())), "text in the box: ↑ beside ■");
+  r.ok(await until(async () => !(await isStop()) && (await stop.getAttribute("aria-label")) === "Send" && await stop.isEnabled()), "text in the box: the button is send again");
   await ta.fill("");
   await page.route("**/api/sessions/alpha/interrupt", async (route) => { await sleep(1500); return route.fulfill({ status: 409, json: { error: "no running turn (test)" } }); });
+  r.ok(await until(() => isStop(), 3000), "box emptied: ■ again");
   await stop.tap();
   r.ok(await until(() => stop.isDisabled(), 1000), "■ is disabled while its request is in flight");
-  r.ok(await until(async () => /no running turn \(test\)/.test(await page.locator("#toast").textContent()), 5000), "…a refusal shows the server's reason");
+  r.ok(await until(async () => (await page.locator("#send-err").textContent()) === "Not stopped — no running turn (test)", 5000), `…a refusal shows the server's reason in one line (${await page.locator("#send-err").textContent()})`);
   await page.unroute("**/api/sessions/alpha/interrupt");
   r.ok(await until(() => stop.isEnabled(), 3000), "…and ■ is back");
   const linesBefore = typed().length;
-  r.ok(await until(() => stop.isVisible(), 3000), "box emptied: ■ again");
+  let nInt = 0; const onInt = (q) => { if (q.method() === "POST" && q.url().includes("/alpha/interrupt")) nInt++; };
+  page.on("request", onInt);
   const stopped = page.waitForResponse((x) => x.url().includes("/interrupt"), { timeout: 10000 }).catch(() => null);
   await stop.tap();
   r.ok((await stopped)?.status() === 200, "■ → POST /interrupt 200");
   r.ok(await until(() => { tmux(["send-keys", "-t", tmuxOf("alpha"), "Enter"]); return typed().slice(linesBefore).some((l) => l.includes("\x1b")); }, 5000), "…one Escape reaches the pane");
   r.ok(await until(async () => (await agentRec("alpha"))?.state !== "working"), "the turn is over");
+  page.off("request", onInt);
+  r.ok(nInt === 1, `…exactly one /interrupt for one tap (${nInt})`);
+  r.ok(await until(async () => !(await isStop()), 5000), "turn over: no ■");
 
   // ── offline banner ──
   await page.route("**/api/**", (route) => route.abort());
@@ -618,7 +627,8 @@ try {
   const maxBefore = Math.max(...(await heldNums()));
   r.ok(await until(() => newer.isVisible(), 3000), "…the cut window ends in \"Newer messages not loaded · Jump to latest\"");
   const lastTop = () => page.locator("#items > *").last().evaluate((e) => Math.round(e.getBoundingClientRect().top));
-  const st0 = await lastTop();
+  let st0 = await lastTop(); // settled: the same position twice, 300 ms apart
+  for (let i = 0; i < 10; i++) { await sleep(300); const t = await lastTop(); if (t === st0) break; st0 = t; }
   N = 1600; // one more item written meanwhile
   await sleep(2500);
   const heldNow = await heldNums(), st1 = await lastTop();
@@ -869,15 +879,9 @@ try {
   r.ok(!reqs.slice(nMsg + 1).some((x) => x.p.endsWith("/message") && /\/(model|effort)/.test(x.b || "")), "no other /model or /effort was sent");
   await page.locator("#back").tap();
 
-  // ── lazy handoff: a pick across vendors is a pending target; Send makes the handoff, then the message goes to the peer (stubbed routes) ──
-  let hoAnswer = null, hoN = 0, cxFail = false;
-  const cxMsg = [];
-  await page.route("**/api/sessions/alpha/handoff", async (route) => { hoN++; await sleep(1200); return route.fulfill(hoAnswer); });
-  await page.route("**/api/sessions/cx/message", async (route) => {
-    const b = JSON.parse(route.request().postData()); cxMsg.push(b);
-    if (cxFail) return route.fulfill({ status: 409, json: { error: "test refusal" } });
-    return route.fulfill({ status: 200, json: { ok: true, entry: { id: b.requestId, text: b.text, at: now(), state: "handed", handedAt: now() } } });
-  });
+  // ── lazy handoff: a pick across vendors is a pending target; Send asks the server for the handoff with the message in it (stubbed routes) ──
+  let hoAnswer = null, hoN = 0;
+  await page.route("**/api/sessions/alpha/handoff", async (route) => { hoN++; await sleep(1200); return route.fulfill(typeof hoAnswer === "function" ? hoAnswer(JSON.parse(route.request().postData())) : hoAnswer); });
   await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
   const openCodex = async (model) => {
     await mpill.tap(); await until(() => sheet.isVisible(), 3000);
@@ -909,103 +913,96 @@ try {
   await sleep(300); await page.screenshot({ path: `${SHEET3}/sheet3-pending.png` });
   await page.reload(); await until(() => page.locator("#conv-screen").isVisible(), 5000);
   r.ok(await until(async () => await chip.isVisible() && (await chipText.textContent()) === "Next message → Codex · Sol · High" && (await page.locator("#input").inputValue()) === "hello codex", 5000), `a reload keeps the chip and the text (${await chip.innerText()} / ${await page.locator("#input").inputValue()} / ${lsBefore} → ${await page.evaluate(() => localStorage.getItem("hadron-m-handoff-alpha"))})`);
-  // alpha working: Send waits for the turn
-  wire = (j) => { for (const s of j) if (s.id === "alpha") s.state = "working"; return j; };
-  const seText = sendErr.locator(".se-text"), seBtn = (name) => sendErr.locator("button", { hasText: name });
-  r.ok(await until(async () => await page.locator("#send").isDisabled() && (await seText.textContent()) === "Claude is working — the switch to Codex waits for the turn to end" && await seBtn("Stop and switch").isVisible(), 6000), `while alpha works Send is disabled, with the reason and "Stop and switch" (${await sendErr.textContent()})`);
-  wire = (j) => j;
-  r.ok(await until(async () => !(await page.locator("#send").isDisabled()) && await sendErr.isHidden(), 6000), "…enabled again once the turn is over");
-  // a refused handoff: nothing sent, text and chip kept
-  hoAnswer = { status: 409, json: { error: "alpha is in the middle of a turn (test)" } };
-  await page.locator("#send").tap();
-  r.ok(await until(async () => (await seText.textContent()) === "Handing off to Codex…" && (await page.locator("#pending .pend .bubble").last().textContent()) === "hello codex" && (await page.locator("#input").inputValue()) === "", 1000), `while /handoff is in flight: "Handing off to Codex…" and the message as a pending row (${await sendErr.textContent()})`);
-  r.ok(await until(async () => (await sendErr.textContent()) === "Handoff not done — alpha is in the middle of a turn (test)", 5000), `a refused handoff says so (${await sendErr.textContent()})`);
-  r.ok(hos(nHo).length === 1 && hos(nHo)[0].p === "/api/sessions/alpha/handoff" && hos(nHo)[0].b === JSON.stringify({ to: "codex", model: "gpt-9.8-sol", effort: "high" }), `…exactly one POST /handoff {to: codex, model: gpt-9.8-sol, effort: high} (${hos(nHo).map((x) => x.b).join(" ")})`);
-  r.ok((await page.locator("#input").inputValue()) === "hello codex" && await chip.isVisible() && cxMsg.length === 0 && !reqs.slice(nHo).some((x) => x.p.endsWith("/message")) && new URL(page.url()).hash === "#alpha", `…the text and the chip stay, no message was sent, still on alpha (${JSON.stringify(await page.locator("#input").inputValue())} / ${await chip.isVisible()} / ${cxMsg.length} / ${page.url()})`);
-  // the handoff taken but the message refused: the peer opens with the text in its composer
-  hoAnswer = { status: 201, json: { ok: true, peer: await agentRec("cx"), created: false } };
-  cxFail = true;
-  await page.locator("#send").tap();
-  r.ok(await until(() => new URL(page.url()).hash === "#cx", 6000) && await until(async () => (await sendErr.textContent()) === "Not sent to Codex — test refusal", 4000) && (await page.locator("#input").inputValue()) === "hello codex", `a refused message after the handoff: on the peer, the text in its composer (${await sendErr.textContent()})`);
-  r.ok(cxMsg.length === 1 && hos(nHo).length === 2 && !reqs.slice(nHo).some((x) => x.p === "/api/sessions/alpha/message"), "…one message POST, to the peer, none to alpha");
-  await page.locator("#input").fill("");
-  await page.goBack(); await until(() => new URL(page.url()).hash === "#alpha", 3000);
-  r.ok(await chip.isHidden() && (await page.locator("#input").inputValue()) === "" && await page.evaluate(() => localStorage.getItem("hadron-m-handoff-alpha")) === null, "…the target is cleared on alpha, its composer empty");
-  // the full success: one handoff, one message to the peer, the peer's conversation
-  cxFail = false;
-  await openCodex("Astra"); await page.locator("#sheet-body .sh-go").tap(); await until(() => chip.isVisible(), 3000);
-  await page.locator("#input").fill("hello again");
-  const nOk = reqs.length, nCxMsg = cxMsg.length;
-  await page.locator("#send").tap();
-  r.ok(await until(() => new URL(page.url()).hash === "#cx", 6000), "Send with a target opens the peer's conversation");
-  r.ok(await until(() => cxMsg.length === nCxMsg + 1, 4000) && hos(nOk).length === 1 && hos(nOk)[0].b === JSON.stringify({ to: "codex", model: "gpt-9.9-astra", effort: "high" }), `…one POST /handoff, Astra at its default effort (${hos(nOk).map((x) => x.b).join(" ")})`);
-  const m1 = cxMsg[cxMsg.length - 1], hoOrder = reqs.slice(nOk).filter((x) => /\/(handoff|message)$/.test(x.p)).map((x) => x.p);
-  r.ok(m1.text === "hello again" && m1.when === "auto" && m1.requestId && hoOrder.join(" ") === "/api/sessions/alpha/handoff /api/sessions/cx/message", `…then one outbox POST to the peer (${hoOrder.join(" ")})`);
-  r.ok((await page.locator("#input").inputValue()) === "" && await chip.isHidden(), "…its composer empty, no chip on the peer");
-  await page.goBack();
-  r.ok(await until(() => new URL(page.url()).hash === "#alpha" && chip.isHidden(), 3000), "…Back returns to alpha, the target gone");
-  // the peer does not come up: "Starting Codex…" while our message waits behind the handoff, then the error with Retry / Back
-  let cxQueued = false, cxStartErr = null;
-  const cxDel = [];
-  await page.route("**/api/sessions/cx/outbox/*", (route) => { if (route.request().method() !== "DELETE") return route.continue(); cxDel.push(route.request().url()); return route.fulfill({ json: { ok: true, removed: "queued" } }); });
+  // alpha working: Send queues the switch — ONE POST /handoff {…, when: "idle", message}; nothing is stopped, nothing goes to the peer
+  let hq = null, alphaWorking = true, hqDel = 0, fired = null;
+  const ints = (from) => reqs.slice(from).filter((x) => x.p.endsWith("/interrupt"));
   wire = (j) => {
-    for (const s of j) if (s.id === "cx" && cxQueued) {
-      const b = cxMsg[cxMsg.length - 1];
-      s.outbox = [{ id: b.requestId, text: b.text, at: now(), state: "queued", deviceId: b.deviceId }];
-      s.handoff = { peer: "alpha", dir: "in", at: now(), pending: !cxStartErr, ...(cxStartErr ? { error: cxStartErr } : {}) };
+    for (const s of j) {
+      if (s.id === "alpha") { if (alphaWorking) s.state = "working"; if (hq) s.handoffQueued = hq; if (fired) Object.assign(s, { parked: true, handoff: { peer: "cx", dir: "out", at: now() } }); }
+      if (s.id === "cx" && fired) { s.outbox = fired.out; s.handoff = { peer: "alpha", dir: "in", at: now(), pending: fired.pending, ...(fired.error ? { error: fired.error } : {}) }; }
     }
     return j;
   };
-  await page.unroute("**/api/sessions/cx/message");
-  await page.route("**/api/sessions/cx/message", async (route) => {
-    const b = JSON.parse(route.request().postData()); cxMsg.push(b); cxQueued = true;
-    return route.fulfill({ status: 202, json: { ok: true, queued: true, entry: { id: b.requestId, text: b.text, at: now(), state: "queued", deviceId: b.deviceId } } });
-  });
-  hoAnswer = { status: 201, json: { ok: true, peer: await agentRec("cx"), created: false } };
-  await openCodex("Sol"); await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap(); await page.locator("#sheet-body .sh-go").tap(); await until(() => chip.isVisible(), 3000);
-  await page.locator("#input").fill("start please");
-  const nStart = reqs.length;
-  await page.locator("#send").tap();
-  r.ok(await until(() => new URL(page.url()).hash === "#cx", 6000) && await until(async () => (await seText.textContent()) === "Starting Codex…" && (await page.locator("#pending .pend .bubble").last().textContent()) === "start please", 6000), `the peer opens with "Starting Codex…" and the message as a pending row (${await sendErr.textContent()})`);
-  cxStartErr = "codex never came up (test)";
-  r.ok(await until(async () => (await seText.textContent()) === "Codex did not start — codex never came up (test)" && await seBtn("Retry").isVisible() && await seBtn("Back to Claude").isVisible(), 8000), `the peer's handoff.error: "Codex did not start — …" with Retry and Back to Claude (${await sendErr.textContent()})`);
-  await seBtn("Retry").tap();
-  r.ok(await until(() => hos(nStart).length === 2, 5000) && hos(nStart)[1].b === JSON.stringify({ to: "codex", model: "gpt-9.8-sol", effort: "high" }) && new URL(page.url()).hash === "#cx", `Retry → one more POST /handoff with the same body, still on the peer (${hos(nStart).map((x) => x.b).join(" ")})`);
-  const nBack = reqs.length;
-  await seBtn("Back to Claude").tap();
-  r.ok(await until(() => new URL(page.url()).hash === "#alpha", 5000) && await until(async () => (await page.locator("#input").inputValue()) === "start please", 3000) && await chip.isHidden(), `Back to Claude: on alpha, the text in its composer, no target (${await page.locator("#input").inputValue()})`);
-  const unpark = reqs.slice(nBack).filter((x) => x.m === "PATCH" && x.p === "/api/sessions/alpha");
-  r.ok(unpark.length === 1 && unpark[0].b === JSON.stringify({ parked: false }) && cxDel.length === 1 && cxDel[0].endsWith(`/outbox/${cxMsg[cxMsg.length - 1].requestId}`) && hos(nBack).length === 0, `…alpha unparked (PATCH {parked:false}), our queued message DELETEd on the peer, no handoff (${unpark.map((x) => x.b).join(" ")} / ${cxDel.length})`);
-  wire = (j) => j; cxQueued = false; cxStartErr = null;
-  await page.locator("#input").fill("");
-  await page.unroute("**/api/sessions/cx/message");
-  await page.route("**/api/sessions/cx/message", async (route) => {
-    const b = JSON.parse(route.request().postData()); cxMsg.push(b);
-    return route.fulfill({ status: 200, json: { ok: true, entry: { id: b.requestId, text: b.text, at: now(), state: "handed", handedAt: now() } } });
-  });
-  // Stop and switch: one /interrupt, then (once alpha left working) the handoff and the message to the peer; an interrupt refused → nothing more
-  let intAnswer = null, alphaWorking = true;
-  await page.route("**/api/sessions/alpha/interrupt", (route) => { if (intAnswer.status === 200) setTimeout(() => { alphaWorking = false; }, 1500); return route.fulfill(intAnswer); });
-  wire = (j) => { for (const s of j) if (s.id === "alpha" && alphaWorking) s.state = "working"; return j; };
-  await openCodex("Sol"); await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap(); await page.locator("#sheet-body .sh-go").tap(); await until(() => chip.isVisible(), 3000);
-  await page.locator("#input").fill("switch now");
-  await until(() => seBtn("Stop and switch").isVisible(), 6000);
-  intAnswer = { status: 409, json: { error: "no running turn (test)" } };
-  const nInt = reqs.length;
+  await page.route("**/api/sessions/alpha/handoff/queued", (route) => { hqDel++; const texts = hq ? hq.messages.map((m) => m.text) : []; hq = null; return route.fulfill({ json: { ok: true, texts } }); });
+  const queueAnswer = (b) => {
+    const m = { text: b.message.text, requestId: b.message.requestId, at: now(), chars: b.message.text.length };
+    hq = hq ? { ...hq, messages: [...hq.messages, m] } : { to: b.to, model: b.model, effort: b.effort, messages: [m], at: now() };
+    return { status: 202, json: { ok: true, queued: true, handoffQueued: hq } };
+  };
+  const seText = sendErr.locator(".se-text"), seBtn = (name) => sendErr.locator("button", { hasText: name }), sendBtn = page.locator("#send");
+  const pendLast = page.locator("#pending .pend").last();
+  await sleep(3500);
+  r.ok(await sendBtn.isEnabled() && (await sendBtn.getAttribute("aria-label")) === "Send" && await sendErr.isHidden(), `while alpha works, Send stays enabled with text in the box (${await sendErr.textContent()})`);
+  hoAnswer = queueAnswer;
+  const nQ = reqs.length;
+  await sendBtn.tap();
+  r.ok(await until(async () => (await seText.textContent()) === "Waiting for Claude to finish…" && (await pendLast.locator(".bubble").textContent()) === "hello codex" && (await pendLast.locator(".pend-meta").textContent()).startsWith("Switches to Codex when Claude finishes this turn"), 6000), `a queued switch: the row "Switches to Codex when Claude finishes this turn", the line "Waiting for Claude to finish…" (${await sendErr.textContent()} / ${await pendLast.textContent()})`);
+  const qb = hos(nQ).map((x) => JSON.parse(x.b));
+  r.ok(qb.length === 1 && qb[0].to === "codex" && qb[0].model === "gpt-9.8-sol" && qb[0].effort === "high" && qb[0].when === "idle" && qb[0].message?.text === "hello codex" && /^c-/.test(qb[0].message?.requestId || "") && Object.keys(qb[0]).join() === "to,model,effort,when,message", `…exactly one POST /handoff {to, model, effort, when: "idle", message} (${hos(nQ).map((x) => x.b).join(" ")})`);
+  r.ok(ints(nQ).length === 0 && !reqs.slice(nQ).some((x) => x.p.endsWith("/message")) && (await page.locator("#input").inputValue()) === "" && await chip.isHidden() && new URL(page.url()).hash === "#alpha", "…no /interrupt, no /message, the composer empty, no chip, still on alpha");
+  await sleep(300); await page.screenshot({ path: `${SHEET3}/sheet3-queued.png` });
+  // ✕ cancels: one DELETE /handoff/queued, the text back in the composer, the target back on the chip
+  await pendLast.locator("button.hand-x").tap();
+  r.ok(await until(async () => (await page.locator("#input").inputValue()) === "hello codex" && (await page.locator("#pending .pend").count()) === 0 && await sendErr.isHidden(), 5000) && hqDel === 1, `✕ → one DELETE /handoff/queued, the text back in the composer, the row gone (${hqDel} / ${await page.locator("#input").inputValue()})`);
+  r.ok(await until(async () => await chip.isVisible() && (await chipText.textContent()) === "Next message → Codex · Sol · High", 4000), "…and the target is on the chip again");
+  // a request failure: the text kept, one reason line, Send retries
+  hoAnswer = { status: 500, json: { error: "boom (test)" } };
+  const nF = reqs.length;
+  await sendBtn.tap();
+  r.ok(await until(async () => (await sendErr.textContent()) === "Handoff not done — boom (test)" && (await page.locator("#input").inputValue()) === "hello codex" && await chip.isVisible(), 6000) && await sendErr.locator("button").count() === 0, `a 5xx: "Handoff not done — boom (test)", the text and the chip kept, no buttons (${await sendErr.textContent()})`);
+  hoAnswer = queueAnswer;
+  await sendBtn.tap();
+  r.ok(await until(() => hos(nF).length === 2, 5000) && await until(async () => (await seText.textContent()) === "Waiting for Claude to finish…", 5000), "…Send again is the retry: a second POST, now queued");
+  // a fire-time error on the server (handoffQueued.error): the queue is taken back, the text in the composer, one reason line
+  hq = { ...hq, error: "no codex launcher (test)" };
+  r.ok(await until(async () => (await sendErr.textContent()) === "Handoff not done — no codex launcher (test)" && (await page.locator("#input").inputValue()) === "hello codex", 8000) && hqDel === 2, `handoffQueued.error: one DELETE, the text back, "Handoff not done — …" (${hqDel} / ${await sendErr.textContent()})`);
+  // the 5-min prompt (shortened by the test hook): Keep waiting hides it, Stop and switch sends one /interrupt
+  await page.evaluate(() => localStorage.setItem("hadron-m-test-stop-prompt-ms", "2000"));
+  await sendBtn.tap();
+  const PROMPT = "Claude is still working. Stop it and switch now?";
+  r.ok(await until(async () => (await seText.textContent()) === "Waiting for Claude to finish…", 5000) && await until(async () => (await seText.textContent()) === PROMPT && await seBtn("Stop and switch").isVisible() && await seBtn("Keep waiting").isVisible(), 8000), `after the wait: "${PROMPT}" with Stop and switch / Keep waiting (${await sendErr.textContent()})`);
+  await seBtn("Keep waiting").tap();
+  r.ok(await until(async () => (await seText.textContent()) === "Waiting for Claude to finish…", 2000), "Keep waiting: back to the waiting line");
+  r.ok(await until(async () => (await seText.textContent()) === PROMPT, 8000), "…and the prompt comes back after another wait");
+  let intAnswer = { status: 409, json: { error: "no running turn (test)" } };
+  await page.route("**/api/sessions/alpha/interrupt", (route) => route.fulfill(intAnswer));
+  const nI = reqs.length;
   await seBtn("Stop and switch").tap();
-  r.ok(await until(async () => (await seText.textContent()) === "Not stopped — no running turn (test)", 5000) && await page.locator("#send").isDisabled(), `an interrupt refused: "Not stopped — …", Send still disabled (${await sendErr.textContent()})`);
-  await sleep(800);
-  r.ok(reqs.slice(nInt).filter((x) => x.p.endsWith("/interrupt")).length === 1 && hos(nInt).length === 0 && new URL(page.url()).hash === "#alpha", "…one /interrupt, no handoff, still on alpha");
+  r.ok(await until(async () => (await sendErr.textContent()) === "Not stopped — no running turn (test)", 5000) && ints(nI).length === 1 && hos(nI).length === 0, `an interrupt refused: "Not stopped — …", one /interrupt, no handoff (${await sendErr.textContent()})`);
   intAnswer = { status: 200, json: { ok: true } };
-  r.ok(await seBtn("Stop and switch").isVisible(), "…the button stays to try again");
-  const nSw = reqs.length, nSwMsg = cxMsg.length;
+  r.ok(await until(async () => (await seText.textContent()) === PROMPT, 8000), "…the prompt again after the wait");
+  const nI2 = reqs.length;
   await seBtn("Stop and switch").tap();
-  r.ok(await until(() => new URL(page.url()).hash === "#cx", 20000) && await until(() => cxMsg.length === nSwMsg + 1, 5000), "Stop and switch → the peer's conversation once alpha stopped");
-  const swOrder = reqs.slice(nSw).filter((x) => /\/(interrupt|handoff|message)$/.test(x.p)).map((x) => x.p);
-  r.ok(swOrder.join(" ") === "/api/sessions/alpha/interrupt /api/sessions/alpha/handoff /api/sessions/cx/message" && cxMsg[cxMsg.length - 1].text === "switch now", `…one /interrupt, then /handoff, then the message to the peer (${swOrder.join(" ")})`);
-  await page.unroute("**/api/sessions/alpha/interrupt"); await page.unroute("**/api/sessions/cx/outbox/*");
-  wire = (j) => j;
+  r.ok(await until(() => ints(nI2).length === 1, 3000) && await until(async () => (await seText.textContent()) !== PROMPT, 3000), "Stop and switch → one /interrupt");
+  // the server fires the handoff once alpha left working: the poll shows the peer → the view moves there, "Starting Codex…"
+  const qm = hq.messages[hq.messages.length - 1];
+  alphaWorking = false; hq = { ...hq, started: true };
+  r.ok(await until(async () => (await seText.textContent()) === "Handing off to Codex…", 6000), `handoffQueued.started: "Handing off to Codex…" (${await sendErr.textContent()})`);
+  fired = { out: [{ id: qm.requestId, text: qm.text, at: now(), state: "queued" }], pending: true }; hq = null;
+  r.ok(await until(() => new URL(page.url()).hash === "#cx", 8000) && await until(async () => (await seText.textContent()) === "Starting Codex…" && (await pendLast.locator(".bubble").textContent()) === "hello codex", 6000), `the poll shows the handoff made: the peer's view, "Starting Codex…", our message as its pending row (${page.url()} / ${await sendErr.textContent()})`);
+  r.ok(hos(nI2).length === 0 && !reqs.slice(nI2).some((x) => x.p.endsWith("/message")), "…the client made no handoff and no message POST of its own");
+  // the peer fails: its conversation says so, no Retry / Back buttons
+  fired = { ...fired, pending: false, error: "codex never came up (test)" };
+  r.ok(await until(async () => (await page.locator("#hand-err").textContent()) === "Handoff not delivered — codex never came up (test)" && await page.locator("#hand-err").isVisible() && await sendErr.isHidden(), 8000) && await page.locator("#hand-err button").count() === 0, `the peer's handoff.error is its state: one line "Handoff not delivered — …", no buttons, no progress line (${await page.locator("#hand-err").textContent()} / ${await sendErr.textContent()})`);
+  fired = null; await page.unroute("**/api/sessions/alpha/interrupt"); await page.evaluate(() => localStorage.removeItem("hadron-m-test-stop-prompt-ms"));
   await page.goBack(); await until(() => new URL(page.url()).hash === "#alpha", 3000);
+  r.ok(await until(async () => await chip.isHidden() && await page.evaluate(() => localStorage.getItem("hadron-m-handoff-alpha")) === null, 3000), "back on alpha: the target is gone");
+  // alpha at rest: the handoff runs at once (200) — the server queued the message on the peer, the client opens it
+  wire = (j) => j;
+  await page.route("**/api/sessions/cx/outbox", (route) => route.fulfill({ json: { outbox: [] } }));
+  await openCodex("Astra"); await page.locator("#sheet-body .sh-go").tap(); await until(() => chip.isVisible(), 3000);
+  await page.locator("#input").fill("hello again");
+  const cxRec = await agentRec("cx");
+  hoAnswer = (b) => ({ status: 200, json: { ok: true, peer: cxRec, created: false, _b: b } });
+  const nOk = reqs.length;
+  await sendBtn.tap();
+  r.ok(await until(() => new URL(page.url()).hash === "#cx", 6000), "Send with a target and alpha at rest opens the peer's conversation");
+  const okb = hos(nOk).map((x) => JSON.parse(x.b));
+  r.ok(okb.length === 1 && okb[0].model === "gpt-9.9-astra" && okb[0].effort === "high" && okb[0].when === "idle" && okb[0].message?.text === "hello again" && !reqs.slice(nOk).some((x) => x.p.endsWith("/message")), `…one POST /handoff (Astra at its default effort, the message in it), no message POST (${hos(nOk).map((x) => x.b).join(" ")})`);
+  r.ok((await page.locator("#input").inputValue()) === "" && await chip.isHidden(), "…its composer empty, no chip on the peer");
+  await page.unroute("**/api/sessions/cx/outbox"); await page.unroute("**/api/sessions/alpha/handoff/queued");
+  await page.goBack(); await until(() => new URL(page.url()).hash === "#alpha", 3000);
+  r.ok(await until(() => chip.isHidden(), 3000), "…Back returns to alpha, the target gone");
   // codex's list unavailable: a dim line and a plain Codex row whose target sends no model
   codexList = [];
   await openCodex(null);
@@ -1016,12 +1013,11 @@ try {
   await page.locator("#input").fill("x");
   const nPlain = reqs.length;
   await page.locator("#send").tap();
-  r.ok(await until(() => hos(nPlain).length === 1, 4000) && hos(nPlain)[0].b === JSON.stringify({ to: "codex" }), `…which posts {to: codex} (${hos(nPlain).map((x) => x.b).join(" ")})`);
+  r.ok(await until(() => hos(nPlain).length === 1, 4000) && (() => { const b = JSON.parse(hos(nPlain)[0].b); return b.to === "codex" && !("model" in b) && !("effort" in b) && b.when === "idle"; })(), `…which posts {to: codex} with no model (${hos(nPlain).map((x) => x.b).join(" ")})`);
   await until(() => sendErr.isVisible(), 4000);
   await chipX.tap(); await page.locator("#input").fill("");
   codexList = CODEX_MODELS;
   await page.unroute("**/api/sessions/alpha/handoff");
-  await page.unroute("**/api/sessions/cx/message");
   // a Pi agent (beta rewritten on the wire) with Hadron's extension connected; "Astra" is offered by two providers
   let piModel = { provider: "openai", id: "gpt-6-astra" };
   wire = (j) => { for (const s of j) if (s.id === "beta") Object.assign(s, { backend: "pi", piControl: { connected: true, models: [{ provider: "anthropic", id: "claude-opus-5-5", name: "Opus 5.5" }, { provider: "openai", id: "gpt-6-astra", name: "Astra" }, { provider: "google", id: "gemini-4", name: "Gemini 4" }, { provider: "openrouter", id: "gpt-6-astra", name: "Astra" }], model: piModel, thinking: "medium", levels: ["off", "minimal", "low", "medium", "high", "xhigh"] } }); return j; };
@@ -1114,7 +1110,7 @@ try {
   r.ok((await texts(sheetRows)).join("|") === "Codex · Sol · High✓", `…checked when the sheet reopens (${(await texts(sheetRows)).join(" | ")})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await page.locator("#input").fill("to the running peer"); await page.locator("#send").tap();
-  r.ok(await until(() => liveHo !== null, 4000) && liveHo === JSON.stringify({ to: "codex" }), `…its POST /handoff carries no model (${liveHo})`);
+  r.ok(await until(() => liveHo !== null, 4000) && (() => { const b = JSON.parse(liveHo); return b.to === "codex" && !("model" in b) && !("effort" in b) && b.when === "idle" && b.message?.text === "to the running peer"; })(), `…its POST /handoff carries no model (${liveHo})`);
   await until(() => sendErr.isVisible(), 4000);
   await chipX.tap(); await page.locator("#input").fill("");
   await page.unroute("**/api/sessions/alpha/handoff");
@@ -1216,7 +1212,7 @@ try {
   let release; const gate = new Promise((res) => { release = res; });
   await page.route("**/api/sessions/alpha/upload", async (route) => { await gate; return route.continue(); });
   await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
-  const chips = page.locator("#chips .chip"), sendBtn = page.locator("#send");
+  const chips = page.locator("#chips .chip");
   const nUp = reqs.length;
   await page.setInputFiles("#file", [{ name: "shot.png", mimeType: "image/png", buffer: PNG }, { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hello\n") }]);
   r.ok(await until(async () => (await chips.count()) === 2 && (await page.locator("#chips .chip.up").count()) === 2, 3000), "two files picked → two greyed chips");
