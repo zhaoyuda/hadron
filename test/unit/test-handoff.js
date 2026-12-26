@@ -70,6 +70,15 @@ console.log("1. handoff text");
   const huge = handoffText({ source: { name: "a", cwd: "/x" }, from: "claude", to: "cursor", file: "/f.md", exchanges: Array.from({ length: 6 }, () => ({ user: "u".repeat(5000), reply: "r".repeat(5000) })), queued: Array.from({ length: 30 }, () => "q".repeat(3000)) });
   ok(huge.length <= HANDOFF_TEXT_MAX + 200 && huge.endsWith("the whole text is in /f.md]"), `clipped to HANDOFF_TEXT_MAX with a pointer to the file (${huge.length})`);
   ok(handoffText({ source: { name: "a", cwd: "/x" }, from: "claude", to: "cursor", exchanges: [{ user: "x".repeat(4000), reply: "y" }] }).includes("[… 2500 more chars]"), "a long prompt is clipped with a count");
+  // Queued messages: whole while the text fits; clipped (and said so, naming the file) only past the cap.
+  const qlong = "Q".repeat(5000);
+  const fits = handoffText({ source: { name: "a", cwd: "/x" }, from: "claude", to: "cursor", file: "/f.md", queued: [qlong] });
+  ok(fits.includes(qlong) && !/clipped/.test(fits), "a 5000-char queued message goes in whole while the text fits");
+  const qopts = { source: { name: "a", cwd: "/x" }, from: "claude", to: "cursor", file: "/f.md", queued: Array.from({ length: 8 }, (_, i) => `${i}`.repeat(4000)) };
+  const capped = handoffText(qopts);
+  ok(capped.length <= HANDOFF_TEXT_MAX && !capped.includes("0".repeat(4000)) && capped.includes("(Queued messages over 1500 chars are clipped here — they are whole in /f.md.)"), `past the cap each queued message is clipped and the text says so, naming the file (${capped.length})`);
+  const whole = handoffText({ ...qopts, whole: true });
+  ok(qopts.queued.every((q) => whole.includes(q)) && !/clipped/.test(whole), "whole: true (the saved file) holds every queued message unclipped");
 }
 
 console.log("\n2. exchanges, slug, peer ids");
@@ -446,6 +455,30 @@ async function live() {
     ok(await until(() => onDisk(id).runtime?.sessionId === sid && !onDisk(id).handoff?.pending, 8000), "the checkpoint still names the conversation; the handoff is no longer pending");
   }
 
+  console.log("\n6b3. a stale queued message stays on the source; a long one goes in whole");
+  {
+    ok(await until(async () => ["idle", "done"].includes((await listed(id))?.state), 15000), "alpha at rest");
+    await api("PATCH", `/api/sessions/${id}`, { state: "blocked" });
+    const st = await api("POST", `/api/sessions/${id}/message`, { text: "the stale one", requestId: "q-stale", when: "auto" });
+    ok(st.status === 202, `a message queued for the current conversation (${st.status})`);
+    // The operator pins another conversation: the queued message is stale now.
+    const sid2 = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+    const tdir = join(HOME, ".claude", "projects", claudeProjectDir(PROJ));
+    writeFileSync(join(tdir, `${sid2}.jsonl`), JSON.stringify({ type: "user", uuid: "u-2", sessionId: sid2, cwd: PROJ, message: { role: "user", content: "another conversation" } }) + "\n");
+    const ad = await api("POST", `/api/sessions/${id}/adopt`, { sessionId: sid2 });
+    ok(ad.status === 200, `another conversation adopted (${ad.status})`);
+    await api("PATCH", `/api/sessions/${id}`, { state: "blocked" });
+    const long = `long message ${"L".repeat(3000)}`;
+    const lq = await api("POST", `/api/sessions/${id}/message`, { text: long, requestId: "q-long", when: "auto" });
+    ok(lq.status === 202, `a 3000-char message queued (${lq.status})`);
+    const sh = await handoff(id, { to: "cursor" });
+    ok(sh.status === 200 && sh.json.moved === 1, `the handoff moves only the current message (${sh.status} ${sh.json?.error || sh.json?.moved})`);
+    const stext = sh.status === 200 ? read(join(WS, sh.json.file)) : "";
+    ok(stext.includes(long) && !stext.includes("the stale one"), "the file holds the long message whole and not the stale one");
+    const left = (onDisk(id).outbox || []).filter((e) => e.id.startsWith("q-"));
+    ok(left.length === 1 && left[0].id === "q-stale" && left[0].state === "queued", `the stale message is still queued on the source, the long one moved (${JSON.stringify(left.map((e) => `${e.id}:${e.state}`))})`);
+  }
+
   console.log("\n6c. Grok Build (cursor-agent's successor)");
   {
     const d = await api("POST", "/api/sessions", { name: "delta", cwd: PROJ, launchCommand: "cc-fix", group: "Workers", task: "grok port", autostart: true });
@@ -500,6 +533,11 @@ async function live() {
     // delta's cursor peer → codex: the codex peer delta made is its family's, taken (not a 409).
     const dc = `${did}-cursor`;
     ok(await until(async () => ["idle", "done"].includes((await listed(dc))?.state), 10000), "delta's cursor peer, idle");
+    // codex takes its model at launch: another model for the running codex peer → 409, nothing changes.
+    const before = [JSON.stringify(onDisk(xp)), JSON.stringify(onDisk(dc))];
+    const wm = await handoff(dc, { to: "codex", model: "gpt-6-astra" });
+    ok(wm.status === 409 && wm.json?.error === `${onDisk(xp).name} is already running Codex with gpt-5.6-sol — hand off without a model, or close it first`, `another model for the live codex peer → 409 (${wm.status} ${wm.json?.error})`);
+    ok(JSON.stringify(onDisk(xp)) === before[0] && JSON.stringify(onDisk(dc)) === before[1], "…neither record changed");
     const XLEN = read(XLOG).length;
     const cx = await handoff(dc, { to: "codex" });
     ok(cx.status === 200 && cx.json.peer?.id === xp && cx.json.created === false, `cursor → codex reuses ${xp}, linked to another of its family (${cx.status} ${cx.json?.error || cx.json?.peer?.id})`);

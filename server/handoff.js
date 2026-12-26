@@ -138,9 +138,21 @@ const SPEAKER = { claude: "Claude", cursor: "Cursor", codex: "Codex" };
 /**
  * The handoff prompt. `from`/`to` are "claude" | "cursor" | "codex"; `source` is the
  * agent record handing off; `changes` is gitChanges()'s result (or null);
- * `queued` the texts of messages that were waiting in its outbox.
+ * `queued` the texts of messages that were waiting in its outbox. The queued
+ * messages go in whole while the text fits HANDOFF_TEXT_MAX; past it each is
+ * clipped, the text says so and names `file`. `whole: true` = the text for the
+ * saved file: nothing clipped, no cap.
  */
-export function handoffText({ source, from, to, reason, exchanges = [], changes = null, queued = [], file = null, at = new Date().toISOString() }) {
+export function handoffText(opts) {
+  const all = buildHandoff(opts, false);
+  if (opts.whole || all.length <= HANDOFF_TEXT_MAX) return all;
+  return capHandoff(buildHandoff(opts, true), opts.file);
+}
+// A text over HANDOFF_TEXT_MAX cut there, with a pointer to the saved file.
+export function capHandoff(text, file) {
+  return text.length > HANDOFF_TEXT_MAX ? `${text.slice(0, HANDOFF_TEXT_MAX)}\n[… handoff clipped${file ? ` — the whole text is in ${file}` : ""}]` : text;
+}
+function buildHandoff({ source, from, to, reason, exchanges = [], changes = null, queued = [], file = null, at = new Date().toISOString() }, clipQueued) {
   const L = [];
   L.push(`# Handoff from ${BACKEND_NAME[from] || from} — agent "${source.name}"`);
   L.push("");
@@ -183,14 +195,16 @@ export function handoffText({ source, from, to, reason, exchanges = [], changes 
   if (queued.length) {
     L.push("");
     L.push("## Messages the user had queued for the previous agent (not yet delivered)");
-    for (const q of queued) { L.push(""); L.push(clip(q, EXCHANGE_TEXT_MAX)); }
+    for (const q of queued) { L.push(""); L.push(clipQueued ? clip(q, EXCHANGE_TEXT_MAX) : String(q ?? "").replace(/\r/g, "").trim()); }
+    if (clipQueued && queued.some((q) => String(q ?? "").replace(/\r/g, "").trim().length > EXCHANGE_TEXT_MAX)) {
+      L.push("");
+      L.push(`(Queued messages over ${EXCHANGE_TEXT_MAX} chars are clipped here${file ? ` — they are whole in ${file}` : ""}.)`);
+    }
   }
   L.push("");
   L.push("## What to do");
   L.push(`Look at the files and the changes above to see where the work stands, tell the user in a few lines what you found and what you will do next, then continue${queued.length ? " — starting with the queued messages" : ""}.`);
-  let out = stripControl(L.join("\n"));
-  if (out.length > HANDOFF_TEXT_MAX) out = `${out.slice(0, HANDOFF_TEXT_MAX)}\n[… handoff clipped${file ? ` — the whole text is in ${file}` : ""}]`;
-  return out;
+  return stripControl(L.join("\n"));
 }
 
 // The peer's id: <base>-cursor / <base>-codex for a handoff to those, the base

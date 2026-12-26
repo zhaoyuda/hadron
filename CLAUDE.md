@@ -1283,8 +1283,10 @@ npm test
 #                            launchCommand?, model?} (token): the handoff text is written mechanically (title naming the source
 #                            backend + agent, why it stopped, cwd, task, checkpoint, git changes with +/−, the last 6
 #                            exchanges — user prompt + the text blocks after it, tools/thinking left out — the queued
-#                            messages, "What to do"), control chars stripped, clipped to 24000 with a pointer to the
-#                            file; cursor exchanges from ~/.cursor/projects/<slug>/agent-transcripts/<chat>/<chat>.jsonl
+#                            messages, "What to do"), control chars stripped; a text over 24000 is clipped (queued messages
+#                            over 1500 chars cut, with a line saying they are whole in the file, then a trailer naming the
+#                            file) — under that every queued message goes whole; the .md file always holds the whole text;
+#                            cursor exchanges from ~/.cursor/projects/<slug>/agent-transcripts/<chat>/<chat>.jsonl
 #                            (newest written since the cursor agent's handoff-in / autostart, <user_query> unwrapped).
 #                            Live on a private tmux: claude fixture → cursor fixture: 401 / 400 (bad to, same backend,
 #                            launcher of the wrong kind) / 404 / 409 while working (no peer made) or while a message is
@@ -1292,7 +1294,8 @@ npm test
 #                            cursor launcher, else 409; .hadron/handoff/<id>-<stamp>.md 0600 in a 0700 dir; peer
 #                            <id>-cursor created in the same cwd with task/group/artifacts, linked both ways
 #                            (`handoff {peer, dir in|out, at, file, error?}` on the record + relatedAgents), source
-#                            parked with its queued outbox entries moved into the handoff; the peer's handoff is an
+#                            parked with its queued outbox entries moved into the handoff (6b3: a stale entry — written for an
+#                            earlier conversation — stays queued on the source, a 3000-char one is whole in the file); the peer's handoff is an
 #                            ordinary outbox entry queued only once its agent process is up (shell check, first verdict,
 #                            cursorProc; a just-launched claude at its ❯ prompt) — never arrives within
 #                            HADRON_HANDOFF_WAIT_MS → handoff.error + warnOnce; a second handoff reuses the linked peer;
@@ -1326,7 +1329,9 @@ npm test
 #                            a folder of its own), never while another codex agent, parked included, works in that folder); delta-cursor → codex reuses delta-codex;
 #                            `model` only with to "codex" (else 400) and shaped ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$ (else 400): the peer
 #                            is launched `<codex argv> -m <model>` (the fixture logs "ARGS -m gpt-5.6-sol") and keeps it as
-#                            `codexModel` on its record; 6e: a reboot relaunches `codex -m <model> resume <id>`; GET /api/workspace
+#                            `codexModel` on its record; a handoff with a `model` other than the reused codex peer's codexModel
+#                            while its program is up → 409 "<peer> is already running Codex with <model or its default model> —
+#                            hand off without a model, or close it first", neither record changed; 6e: a reboot relaunches `codex -m <model> resume <id>`; GET /api/workspace
 #                            (token) carries `codexModels` [{id, label}] — the config key of that name (validated, ≤ 20), default
 #                            Astra gpt-6-astra and Sol gpt-5.6-sol — the phone's model sheet lists them)
 #   + test-pi-state.js      (Pi backend — server/pi.js, @earendil-works/pi-coding-agent 1.8 launched `pi --tui-mode regular
@@ -2130,33 +2135,41 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            same item ids repaints; a conversation answering 500, empty, readable:false or complete:false is never acked (re-checked when the
 #                            ack would go), once it shows (complete, readable, non-empty) a 1-s dwell acks that attentionRev; a hung GET /api/sessions times out (8 s, body read included) and
 #                            polling goes on; 360×780 has no horizontal overflow; none of chat.js/markdown.js/tool-lines.js/
-#                            chat.css/app.js/style.css/xterm requested; one bottom sheet (#sheet) for everything below, opened
+#                            chat.css/app.js/style.css/xterm requested; an expanded tool row is wider than 200 px and its group
+#                            no flex row (the composer's button row is .cbar / .cbtn); a cursor agent's conversation area says
+#                            "Cursor's conversation can't be shown here yet — use the terminal"; one bottom sheet (#sheet) for everything below, opened
 #                            with a history entry: Back or a backdrop tap closes it and the next Back goes to the list; ⋮ =
-#                            exactly Session details (name, backend, state, folder, model, context, goal/next, group) /
-#                            Background tasks (shells, agents, queued messages) / Pin|Unpin (one PATCH {pinned}; pinned
+#                            exactly Session details (name, state, folder, goal/next, group, and a line each for background
+#                            shells, background agents and queued messages when there are any) / Pin|Unpin (one PATCH {pinned}; pinned
 #                            agents sort first with 📌); Files = pinned file artifacts + files.changed as <a href=/api/file?path=…
 #                            download>, "No files yet" when none (a shell agent); the context ring (#ctx, amber/red by the
 #                            wire's level) opens Usage: the context line + every /api/quota window (claude, codex, sources
 #                            with detail, sourceProblems as a line) with a thin bar and "resets HH:MM" / "resets Fri HH:MM",
-#                            quota fetched on open and every 60 s while open only (stubbed in the test); the model pill shows
+#                            quota fetched when a conversation opens and when the sheet opens, nothing periodic (stubbed in the
+#                            test); the model pill shows
 #                            the conversation's model · effort, a claude pick is ONE POST /message {text "/model <alias>" or
-#                            "/effort <level>", when "idle", requestId, deviceId} to that agent (typed once into the m33
+#                            "/effort <level>" (effort is one segmented row, the handoff rows on screen at 412×915), when "idle", requestId, deviceId} to that agent (typed once into the m33
 #                            fixture), "Switching…" until the wire shows it or 20 s; rows only where the desktop barBlock allows,
 #                            else the reason; Pi with piControl.connected → POST /pi/setting; codex / cursor show the
 #                            current model under "Switch in the terminal"; the sheet groups rows by vendor (a heading with the logo:
-#                            "Anthropic · this agent", "OpenAI", "Cursor") and lists each backend in the wire's handoffTo — codex
-#                            once per GET /api/workspace codexModels entry ("Codex · Astra" / "Codex · Sol", fetched once); such a
+#                            "Anthropic · this agent", "OpenAI") and lists codex from the wire's handoffTo (Cursor is never offered)
+#                            once per GET /api/workspace codexModels entry ("Codex · Astra" / "Codex · Sol", fetched once) — with a
+#                            live (unparked) codex peer linked, ONE row "Codex · <its model's label, or current>" whose POST
+#                            carries no model; such a
 #                            row opens a confirm step in the sheet ("Hand off to Codex · Sol?", what the peer gets, Cancel / Hand
 #                            off): nothing is sent before Hand off, then exactly ONE POST /handoff {to, model?} with both buttons
 #                            disabled in flight (route stubbed); a refusal shows the server's error in the sheet with the buttons
 #                            back; success replaces the sheet's history entry with the peer's conversation, Back returns to the
 #                            agent handed from; a member with handoff.dir "in" opens with "Continued from <Claude|Codex|Cursor>"
-#                            (#from, the source's logo) above its conversation, a tap opens the source, Back returns; "+" attaches files (input multiple): each uploads at once to /upload (png/jpeg/gif/webp
+#                            (#from, the source's logo) above its conversation, a tap opens the source, Back returns; the member's handoff.error is a
+#                            line under it "Handoff not delivered — <error>"; "+" attaches files (input multiple): each uploads at once to /upload (png/jpeg/gif/webp
 #                            with their type, else octet-stream + X-Upload-Ext), a greyed pulsing chip until done, Send disabled
 #                            while any is in flight, chips belong to the agent they were picked for (in memory only; an upload
 #                            finishing while another agent is open shows nothing there), Send appends the paths one per line;
 #                            an image over 12 MB is "Too large (N MB, limit 12 MB)" and never uploaded, a refused type shows the
-#                            server's 415 text, × removes, no retry; m46-{list,conversation,permission,composer,sheets,360}.png)
+#                            server's 415 text; a failed chip keeps its reason and holds Send (text typed too) until × removes it,
+#                            no retry; an upload with no answer for 60 s is failed "No answer from the server" with its request
+#                            aborted (the page's setTimeout(…, 60000) shortened in the test); m46-{list,conversation,permission,composer,sheets,360}.png)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

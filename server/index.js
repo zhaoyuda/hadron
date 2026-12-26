@@ -35,7 +35,7 @@ import { gitChanges, gitDiffFile } from "./changes.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { readQuota, readClaudeQuota, receiptPath as quotaReceiptPath } from "./quota.js";
 import { CursorRuntimeTracker, cursorIsUp, cursorStore, cursorTranscriptFor } from "./cursor-resume.js";
-import { handoffText, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, exchangesFromGrokExport, grokExport } from "./handoff.js";
+import { handoffText, capHandoff, exchangesFromItems, exchangesFromCursorTranscript, newestCursorTranscript, cursorProjectSlug, peerIdFor, handoffFamily, exchangesFromGrokExport, grokExport } from "./handoff.js";
 import { shellRunError, RUN_SHELL_NAME_RE, terminalOwner, promptRowOk, splitAtCell, watchStateOf, PASTE_WATCH_PERL, bashRunRc } from "./shell-run.js";
 import { validateCheckpoint, safeCheckpoint, verifyHookClaim, applyHookClaim } from "./checkpoint.js";
 import { createConversation, readConversation, backfillBefore, conversationWire, conversationIdFor, validateDraftPatch, safeDraft, draftEmpty, PAGE_MAX, PAGE_DEFAULT, MAX_LINE } from "./conversation.js";
@@ -4026,11 +4026,17 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   // target any more — a handoff for cursor must never be pasted into Pi.
   if (holder && !holder.archived && sessions.has(peerId) && backendOf(holder) !== to) return res.status(409).json({ error: `${peerId} now runs ${holder.backend || "another program"}, not ${HANDOFF_PROGRAM[to]} — close it or hand off from it first` });
   if (holder && !holder.archived && sessions.has(peerId) && (holder.state === "working" || staleSettled(peerId))) return res.status(409).json({ error: `${peerId} is in the middle of a turn — let it finish first` });
+  // codex takes its model at launch: a live codex peer cannot switch to another.
+  if (model !== undefined && holder && !holder.archived && sessions.has(peerId) && model !== holder.codexModel && !paneShellCheck(tmuxSessionName(peerId))()) {
+    return res.status(409).json({ error: `${holder.name || peerId} is already running Codex with ${holder.codexModel || "its default model"} — hand off without a model, or close it first` });
+  }
   if (handoffLocks.has(id) || handoffLocks.has(peerId) || handoffPending.has(peerId)) return res.status(409).json({ error: "a handoff for this agent is already in progress" });
   handoffLocks.add(id); handoffLocks.add(peerId);
   // The queued messages leave the source now, before anything awaits — the
   // dispatcher must not paste one into the source while the handoff is built.
-  const queuedEntries = (Array.isArray(s.outbox) ? s.outbox : []).filter((e) => e.state === "queued");
+  // A stale entry (written for an earlier conversation) stays on the source.
+  const curConv = currentConversationId(s);
+  const queuedEntries = (Array.isArray(s.outbox) ? s.outbox : []).filter((e) => e.state === "queued" && !outboxEntryStale(e, curConv));
   const outboxBefore = s.outbox;
   if (queuedEntries.length) { s.outbox = s.outbox.filter((e) => !queuedEntries.includes(e)); if (!s.outbox.length) delete s.outbox; }
   let committed = false;
@@ -4064,8 +4070,11 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, `${id}-${at.replace(/[:.]/g, "-")}.md`);
     const reason = s.state === "blocked" && s.blockReason ? s.blockReason : null;
-    const text = handoffText({ source: s, from, to, reason, exchanges, changes, queued: queuedEntries.map((e) => e.text), file, at });
-    writeFileSync(file, text + "\n", { mode: 0o600 });
+    // The file holds the whole handoff, queued messages unclipped; the text
+    // pasted into the peer is capped at HANDOFF_TEXT_MAX and points at it.
+    const hopts = { source: s, from, to, reason, exchanges, changes, queued: queuedEntries.map((e) => e.text), file, at };
+    const text = handoffText(hopts);
+    writeFileSync(file, handoffText({ ...hopts, whole: true }) + "\n", { mode: 0o600 });
 
     // The peer: a live one is unparked (and relaunched if its pane is a shell);
     // otherwise it is created — or its closed record revived, with a fresh
@@ -4194,7 +4203,7 @@ function resumeHandoffDeliveries() {
   for (const p of sessions.values()) {
     if (p.archived || !p.handoff?.pending || p.handoff.dir !== "in") continue;
     let text = null;
-    try { if (typeof p.handoff.file === "string" && p.handoff.file.startsWith(join(WORKSPACE, ".hadron", "handoff") + "/")) text = readFileSync(p.handoff.file, "utf-8").replace(/\n$/, ""); } catch {}
+    try { if (typeof p.handoff.file === "string" && p.handoff.file.startsWith(join(WORKSPACE, ".hadron", "handoff") + "/")) text = capHandoff(readFileSync(p.handoff.file, "utf-8").replace(/\n$/, ""), p.handoff.file); } catch {}
     if (!text) { handoffFailed(p, `the handoff file is gone — the handoff was not sent`); continue; }
     handoffDeliver(p.id, p.launchCommand || p.backend || "claude", text);
   }

@@ -512,7 +512,7 @@ function renderItems(quiet) {
     const empty = $("empty");
     c.unitCount = units.length; // meta / turn items draw nothing: a page of only those is empty
     empty.hidden = units.length > 0;
-    if (!units.length) empty.textContent = c.reason === "no transcript yet" ? `Waiting for ${NAME[backendOf(s || {})] || "the agent"}'s first turn` : c.reason ? "No conversation to show" : c.okAt || c.loaded ? "No messages yet" : "Loading…";
+    if (!units.length) empty.textContent = backendOf(s || {}) === "cursor" ? "Cursor's conversation can't be shown here yet — use the terminal" : c.reason === "no transcript yet" ? `Waiting for ${NAME[backendOf(s || {})] || "the agent"}'s first turn` : c.reason ? "No conversation to show" : c.okAt || c.loaded ? "No messages yet" : "Loading…";
     const last = units.length ? units[units.length - 1].key : null;
     if (follow) toBottom();
     else {
@@ -589,7 +589,7 @@ function renderSendStop() {
   $("stop").hidden = !canStop(sess(openId)); $("stop").disabled = stopping;
   const atts = attsOf(openId), ready = atts.some((a) => a.state === "done");
   $("send").hidden = !$("stop").hidden && !input.value.trim() && !ready;
-  $("send").disabled = (!input.value.trim() && !ready) || atts.some((a) => a.state === "up"); // an upload in flight holds Send
+  $("send").disabled = (!input.value.trim() && !ready) || atts.some((a) => a.state === "up" || a.state === "failed"); // an upload in flight, or a failed one not yet removed, holds Send
 }
 for (const id of ["send", "stop"]) $(id).addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard up
 $("send").addEventListener("click", () => { if (!composing) send(); }); // mid-composition the text is not committed: the tap is ignored
@@ -877,6 +877,7 @@ const atts = new Map(); // agentId → [{ id, name, ext, img, url, state: up|don
 const attsOf = (id) => atts.get(id) || [];
 const IMG_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const UPLOAD_MAX = 12 * 1024 * 1024;
+const UPLOAD_WAIT_MS = 60000;
 function clearAtts(agent) { for (const a of attsOf(agent)) if (a.url) URL.revokeObjectURL(a.url); atts.delete(agent); if (openId === agent) renderChips(); }
 $("attach").addEventListener("click", () => $("file").click());
 $("file").addEventListener("change", () => {
@@ -895,11 +896,13 @@ async function upload(agent, a, f) {
   const headers = { "content-type": a.img ? f.type : "application/octet-stream" };
   if (!a.img) headers["x-upload-ext"] = a.ext;
   if (TOKEN) headers["x-hadron-token"] = TOKEN;
+  const ac = new AbortController(), timer = setTimeout(() => ac.abort(), UPLOAD_WAIT_MS); // no answer in 60 s → failed, request aborted
   try {
-    const res = await fetch(`/api/sessions/${enc(agent)}/upload`, { method: "POST", headers, body: f });
+    const res = await fetch(`/api/sessions/${enc(agent)}/upload`, { method: "POST", headers, body: f, signal: ac.signal });
     let j = null; try { j = await res.json(); } catch {}
     if (res.ok && j?.path) { a.state = "done"; a.path = j.path; } else { a.state = "failed"; a.error = j?.error || `HTTP ${res.status}`; }
   } catch { a.state = "failed"; a.error = "No answer from the server"; }
+  clearTimeout(timer);
   if (openId === agent) { renderChips(); renderSendStop(); }
 }
 function renderChips() {
@@ -917,17 +920,17 @@ function renderChips() {
 }
 
 // ── bottom sheet: one at a time; it pushes a history entry so Back closes it ──
-let sheetOpen = false, sheetTimer = 0, sheetGen = 0;
+let sheetOpen = false, sheetGen = 0;
 function openSheet(title, render) {
   if (!sheetOpen) { history.pushState({ id: openId, sheet: true }, "", location.href); sheetOpen = true; }
-  clearInterval(sheetTimer); sheetTimer = 0; sheetGen++;
+  sheetGen++;
   $("sheet-title").textContent = title;
   const body = $("sheet-body"); body.replaceChildren(); render(body);
   $("sheet").hidden = false; $("sheet-back").hidden = false;
 }
 function closeSheet(quiet) {
   if (!sheetOpen) return;
-  sheetOpen = false; clearInterval(sheetTimer); sheetTimer = 0; sheetGen++;
+  sheetOpen = false; sheetGen++;
   $("sheet").hidden = true; $("sheet-back").hidden = true; $("sheet-body").replaceChildren();
   if (!quiet && history.state?.sheet) history.back();
 }
@@ -1029,7 +1032,13 @@ $("model").addEventListener("click", () => {
       for (const m of MODELS) pick(body, m.label, isModel(conv?.model, m), why, () => claudeSwitch(s.id, "model", m));
       body.appendChild(el("p", "sh-note", "Sends /model — claude also saves it as the default for new sessions."));
       body.appendChild(el("div", "sh-label", "Effort"));
-      for (const e of EFFORTS) pick(body, cap(e), conv?.effort === e, why, () => claudeSwitch(s.id, "effort", e));
+      const seg = el("div", "seg");
+      for (const e of EFFORTS) {
+        const bt = el("button", conv?.effort === e ? "on" : "", cap(e)); bt.type = "button"; bt.disabled = !!why;
+        bt.addEventListener("click", () => { closeSheet(); claudeSwitch(s.id, "effort", e); });
+        seg.appendChild(bt);
+      }
+      body.appendChild(seg);
       body.appendChild(el("p", "sh-note", "Sends /effort to this session."));
     } else {
       const cur = el("div", "sh-row sh-cur"); const m = el("span", "sh-main");
@@ -1041,15 +1050,17 @@ $("model").addEventListener("click", () => {
     if (be !== "codex" && to.includes("codex")) {
       vendorHead(body, "codex");
       const box = el("div"); body.appendChild(box);
+      // codex takes its model at launch: a running codex peer is handed to as it is.
+      const live = sessions.find((x) => backendOf(x) === "codex" && !x.archived && !x.parked && (s.handoff?.peer === x.id || x.handoff?.peer === s.id));
       const fill = (list) => {
         box.replaceChildren();
+        if (live) { const m = list.find((x) => x.id === live.codexModel); handRow(box, s, { to: "codex" }, `Codex · ${m?.label || live.codexModel || "current"}`, `${live.name || live.id} is running`); return; }
         if (!list.length) handRow(box, s, { to: "codex" }, "Codex", "codex's own default model");
         for (const x of list) handRow(box, s, { to: "codex", model: x.id }, `Codex · ${x.label || x.id}`, x.label ? x.id : "");
       };
       if (codexModels) fill(codexModels);
       else { box.appendChild(el("p", "sh-note", "Loading…")); const gen = sheetGen; loadCodexModels().then((l) => { if (gen === sheetGen) fill(l); }); }
     }
-    if (be !== "cursor" && to.includes("cursor")) { vendorHead(body, "cursor"); handRow(body, s, { to: "cursor" }, "Cursor"); }
   });
 });
 // The confirm step, inside the sheet. Hand off sends ONE POST; a refusal shows
@@ -1088,6 +1099,8 @@ function confirmHandoff(s, req, label) {
 // a tap opens the agent it came from (Back returns).
 function renderFrom(s) {
   const b = $("from"), h = s?.handoff, src = h?.dir === "in" && typeof h.peer === "string" ? sess(h.peer) : null;
+  const err = $("hand-err"), msg = h?.dir === "in" && typeof h.error === "string" && h.error ? `Handoff not delivered — ${h.error}` : "";
+  err.hidden = !msg; if (err.textContent !== msg) err.textContent = msg;
   b.hidden = !src;
   if (!src) return;
   const be = backendOf(src), sig = `${src.id}\n${be}`;
@@ -1111,7 +1124,9 @@ async function piSwitch(agent, body) {
   refreshNow();
 }
 
-// ── context ring + Usage sheet (quota fetched on open and every 60 s while open) ──
+// ── context ring + Usage sheet (quota fetched when the sheet or a conversation opens; nothing periodic) ──
+let quota = null;
+const loadQuota = () => getJson("/api/quota").then((d) => (quota = d), () => null);
 function renderRing(s) {
   const c = s?.context, b = $("ctx");
   b.hidden = typeof c?.pct !== "number"; if (b.hidden) return;
@@ -1139,8 +1154,7 @@ $("ctx").addEventListener("click", () => openSheet("Usage", (body) => {
   body.appendChild(el("div", "sh-label", "Context"));
   body.appendChild(el("div", "qrow", c ? `${Math.round(c.pct)}% used${c.tokens && c.window ? ` · ${kfmt(c.tokens)} of ${kfmt(c.window)} tokens` : ""}` : "Not known"));
   const q = el("div"); q.appendChild(el("p", "sh-note", "Loading…")); body.appendChild(q);
-  const gen = sheetGen, load = async () => {
-    let d = null; try { d = await getJson("/api/quota"); } catch {}
+  const gen = sheetGen, show = (d) => {
     if (gen !== sheetGen) return;
     q.replaceChildren();
     if (!d) { q.appendChild(el("p", "sh-note", "Quota not available")); return; }
@@ -1152,7 +1166,8 @@ $("ctx").addEventListener("click", () => openSheet("Usage", (body) => {
     for (const p of d.sourceProblems || []) q.appendChild(el("p", "sh-note", `${p.label || p.name}: ${p.stale ? "stale" : p.error || "unreadable"}`));
     if (!q.childNodes.length) q.appendChild(el("p", "sh-note", "No quota sources"));
   };
-  load(); sheetTimer = setInterval(load, 60000);
+  if (quota) show(quota);
+  loadQuota().then((d) => { if (d || !quota) show(d); });
 }));
 
 // ── Files sheet: pinned files + files this session changed; a tap downloads (the cookie covers the GET) ──
@@ -1174,33 +1189,24 @@ $("files").addEventListener("click", () => {
   });
 });
 
-// ── ⋮ menu: Session details, Background tasks, Pin / Unpin ──
+// ── ⋮ menu: Session details, Pin / Unpin ──
 $("more").addEventListener("click", () => {
   const s = sess(openId); if (!s) return;
   openSheet(s.name || s.id, (body) => {
     const item = (name, go) => { const r = shRow("button", name); r.addEventListener("click", go); body.appendChild(r); };
     item("Session details", detailsSheet);
-    item("Background tasks", backgroundSheet);
     item(s.pinned ? "Unpin" : "Pin", () => { closeSheet(); togglePin(s.id); });
   });
 });
 function detailsSheet() {
   const s = sess(openId); if (!s) return;
   openSheet("Session details", (b) => {
-    kv(b, "Name", s.name || s.id); kv(b, "Backend", NAME[backendOf(s)]); kv(b, "State", stateOf(s).label || s.state);
-    kv(b, "Folder", s.cwd); kv(b, "Model", pillText(s));
-    kv(b, "Context", typeof s.context?.pct === "number" ? `${Math.round(s.context.pct)}% used` : "");
+    kv(b, "Name", s.name || s.id); kv(b, "State", stateOf(s).label || s.state); kv(b, "Folder", s.cwd);
     kv(b, "Goal", s.checkpoint?.goal); kv(b, "Next", s.checkpoint?.next); kv(b, "Group", s.group);
-  });
-}
-function backgroundSheet() {
-  const s = sess(openId); if (!s) return;
-  openSheet("Background tasks", (b) => {
     const n = s.substatus?.count || 0, q = (s.outbox || []).filter((e) => e.state === "queued").length, plural = (k, w) => `${k} ${w}${k > 1 ? "s" : ""}`;
     if (n && s.substatus.type === "shell") b.appendChild(shRow("div", plural(n, "background shell")));
     if (n && s.substatus.type === "agents") b.appendChild(shRow("div", plural(n, "background agent")));
     if (q) b.appendChild(shRow("div", plural(q, "queued message")));
-    if (!b.childNodes.length) b.appendChild(el("p", "sh-note", "Nothing running in the background"));
   });
 }
 async function togglePin(id) {
@@ -1236,7 +1242,7 @@ function openConv(id, push) {
     renderChips();
   }
   $("list-screen").hidden = true; $("conv-screen").hidden = false;
-  if (fresh) { autosize(); refreshOutbox(id); } // measured once the screen is shown
+  if (fresh) { autosize(); refreshOutbox(id); loadQuota(); } // measured once the screen is shown
   renderChrome(); renderItems(); renderPending(); renderCard();
   refreshNow();
 }
