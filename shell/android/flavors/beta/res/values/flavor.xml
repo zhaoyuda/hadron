@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Flavor "beta": build.sh beta (see README.md). -->
+<resources>
+    <string name="app_name">Hadron β</string>
+    <string name="default_server">https://hadron-staging.yudaz.cc</string>
+    <color name="icon_bg">#f59e0b</color>
+</resources>

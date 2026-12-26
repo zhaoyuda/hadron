@@ -6,27 +6,46 @@ no Gradle: the SDK's own tools build it (aapt2 → javac → d8 → zipalign →
 
 ```bash
 pc-wake                       # the build runs on the Windows PC
-shell/android/build.sh        # → /home/ubuntu/gpu-staging/out/hadron-<version>.apk
+shell/android/build.sh prod   # → /home/ubuntu/gpu-staging/out/hadron-<version>.apk
+shell/android/build.sh beta   # → /home/ubuntu/gpu-staging/out/hadron-beta-<version>.apk
 ```
+
+## Two apps: prod and beta
+
+One source builds two apps that install side by side:
+
+| Flavor | Package | Label | Server address prefilled | Icon background |
+|---|---|---|---|---|
+| `prod` (default) | `dev.hadron.shell` | Hadron | `https://hadron.yudaz.cc` | #0d1117 |
+| `beta` | `dev.hadron.shell.beta` | Hadron β | `https://hadron-staging.yudaz.cc` | amber #f59e0b |
+
+The flavor's values live in `flavors/<flavor>/res/values/flavor.xml` (`app_name`,
+`default_server`, `icon_bg`) and are linked in beside `res/`. The beta package comes from
+aapt2 `--rename-manifest-package`; the Java package and the R class stay `dev.hadron.shell`
+in both (`--custom-package`), and the manifest names the activity fully qualified. Both
+apps carry the same versionCode / versionName and are signed with the same key.
 
 `build.sh` (on OCI) tars `AndroidManifest.xml`, `res/` and `src/`, copies them with
 `build.ps1` to `C:\src\hadron-android\` on the PC and runs `build.ps1` there with the
 shared toolchain only (`C:\dev-tools\jdk-17.0.14+7`, Android SDK build-tools 35.0.0,
 platform android-35; `core-lambda-stubs.jar` from build-tools lets javac compile
 lambdas, d8 desugars them). It prints the badging facts and copies the signed APK
-back. The signing key is a debug keystore made on the first build at
-`C:\src\hadron-android\keystore\debug.keystore` and kept there (the same key lets a
-new build install over the old one); it is not in git. That keystore exists only on the
+back. The signing key is the debug keystore at
+`C:\src\hadron-android\keystore\debug.keystore` (the same key lets a new build install
+over the old one); it is not in git, and `build.ps1` stops when it is missing instead of
+making a new one. That keystore exists only on the
 PC at `C:\src\hadron-android\keystore` — losing it means an uninstall before the next update.
 
-Version: `android:versionName` / `versionCode` in `AndroidManifest.xml`. Icon:
-`python3 shell/android/make-icon.py` regenerates the adaptive-icon foreground from
-`client/assets/icons/icon-512.png` (background = #0d1117).
+Version: `android:versionName` / `versionCode` in `AndroidManifest.xml` (raise
+`versionCode` on every release). Icon: `python3 shell/android/make-icon.py` regenerates
+the adaptive-icon foreground (shared by both flavors) from
+`client/assets/icons/icon-512.png`; the background is the flavor's `icon_bg` colour.
 
 ## First run and the server address
 
-The first launch asks for the server address, e.g. `https://host.example` (`/m` is
-added when no path is given). HTTPS only. Only `scheme://host[:port]/path` is loaded
+The first launch asks for the server address, with the flavor's default filled in and
+editable (`/m` is added when no path is given). An address already stored on the phone
+is shown in its place. HTTPS only. Only `scheme://host[:port]/path` is loaded
 and stored (SharedPreferences); a query or fragment typed with it is dropped. `GET /m`
 answers with the workspace token in the page (`window.HADRON_TOKEN`) and sets its
 HttpOnly session cookie for anyone the server's Host guard lets in, so on a tailnet
@@ -39,7 +58,7 @@ Host guard's 403) or a redirect off the page before it ever loaded, the server s
 comes back with the error and the stored address filled in: Connect retries it or takes
 a new one. If Android kills the page's renderer, a fresh WebView reopens the page; a
 second crash within 10 s shows the server screen instead. To start over: Android
-Settings → Apps → Hadron → Storage → Clear data. Nothing is backed up or moved to a new
+Settings → Apps → Hadron (or Hadron β) → Storage → Clear data. Nothing is backed up or moved to a new
 phone (`allowBackup="false"` + `dataExtractionRules`).
 
 Behaviour: back = page history back, then exit; the WebView navigates only to the

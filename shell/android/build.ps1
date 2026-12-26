@@ -4,7 +4,10 @@
 # only under C:\src\hadron-android\.
 #   src\        the sources build.sh uploaded (replaced on every build)
 #   out\        build outputs (replaced on every build)
-#   keystore\   debug.keystore, made on the first build and kept (same key = in-place updates)
+#   keystore\   debug.keystore, kept (same key = in-place updates); the build stops if it is missing
+# -Flavor prod|beta: the flavor's resources (src\flavors\<flavor>\res: label, default server
+# address, icon background) are linked in; beta gets the package dev.hadron.shell.beta.
+param([ValidateSet("prod", "beta")][string]$Flavor = "prod")
 $ErrorActionPreference = "Stop"
 $Root = "C:\src\hadron-android"
 $Sdk = "C:\dev-tools\android-sdk"
@@ -23,8 +26,11 @@ if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force "$Out\gen", "$Out\classes", "$Out\dex" | Out-Null
 
 Run "$Bt\aapt2.exe" @("compile", "--dir", "$Src\res", "-o", "$Out\res.zip")
-Run "$Bt\aapt2.exe" @("link", "-o", "$Out\unsigned.apk", "-I", $Jar, "--manifest", "$Src\AndroidManifest.xml",
-  "--java", "$Out\gen", "$Out\res.zip")
+Run "$Bt\aapt2.exe" @("compile", "--dir", "$Src\flavors\$Flavor\res", "-o", "$Out\flavor.zip")
+$link = @("link", "-o", "$Out\unsigned.apk", "-I", $Jar, "--manifest", "$Src\AndroidManifest.xml",
+  "--java", "$Out\gen", "--custom-package", "dev.hadron.shell", "$Out\res.zip", "$Out\flavor.zip")
+if ($Flavor -eq "beta") { $link += @("--rename-manifest-package", "dev.hadron.shell.beta") }
+Run "$Bt\aapt2.exe" $link
 
 $java = @(Get-ChildItem -Recurse -Filter *.java "$Src\src", "$Out\gen" | ForEach-Object { $_.FullName })
 Run "javac.exe" (@("-source", "8", "-target", "8", "-Xlint:-options", "-encoding", "UTF-8",
@@ -37,12 +43,8 @@ Push-Location "$Out\dex"
 try { Run "$Bt\aapt.exe" @("add", "$Out\unsigned.apk", "classes.dex") } finally { Pop-Location }
 Run "$Bt\zipalign.exe" @("-p", "-f", "4", "$Out\unsigned.apk", "$Out\aligned.apk")
 
-if (-not (Test-Path $Ks)) {
-  New-Item -ItemType Directory -Force (Split-Path $Ks) | Out-Null
-  Run "keytool.exe" @("-genkeypair", "-keystore", $Ks, "-storepass", "android", "-keypass", "android",
-    "-alias", "hadron-debug", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
-    "-dname", "CN=Hadron debug")
-}
+# The key is never made here: a new key would stop updates installing over the phone's app.
+if (-not (Test-Path $Ks)) { throw "signing key missing: $Ks (restore it from backup; do not make a new one)" }
 Run "$Bt\apksigner.bat" @("sign", "--ks", $Ks, "--ks-pass", "pass:android", "--ks-key-alias", "hadron-debug",
   "--out", "$Out\hadron.apk", "$Out\aligned.apk")
 Run "$Bt\apksigner.bat" @("verify", "$Out\hadron.apk")

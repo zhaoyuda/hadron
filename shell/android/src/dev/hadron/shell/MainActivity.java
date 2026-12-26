@@ -423,7 +423,8 @@ public class MainActivity extends Activity {
     private void showSetup(String error) {
         root.removeCallbacks(retry);
         loading = false;
-        if (server != null && urlField.getText().length() == 0) urlField.setText(server.toString());
+        if (urlField.getText().length() == 0)                     // stored address, else the flavor's default
+            urlField.setText(server != null ? server.toString() : getString(R.string.default_server));
         errorText.setText(error == null ? "" : error);
         errorText.setVisibility(error == null ? View.GONE : View.VISIBLE);
         setup.setVisibility(View.VISIBLE);
