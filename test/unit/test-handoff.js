@@ -23,7 +23,7 @@
  */
 import "./hadron-home.js";
 import { spawn, execFileSync } from "child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync, rmSync, statSync, utimesSync } from "fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync, readdirSync, rmSync, statSync, utimesSync } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -206,7 +206,8 @@ const XFIXTURE = join(FIX, "codex-fix");
 writeFileSync(XFIXTURE, `#!/usr/bin/env bash
 if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a codex bash "$0" "$@"; fi
 LOG="$1"; D="$2"; shift 2
-[ "$1" = "resume" ] && printf 'RESUME %s\\n' "$2" >> "$LOG"
+printf 'ARGS %s\\n' "$*" >> "$LOG"
+for a in "$@"; do [ -n "$RS" ] && { printf 'RESUME %s\\n' "$a" >> "$LOG"; break; }; [ "$a" = "resume" ] && RS=1; done
 paint() { printf '\\e[2J\\e[H'; cat "$D/$1.txt"; }
 R=""
 stty -echo; printf '\\e[?2004h'
@@ -295,6 +296,14 @@ async function live() {
   ok((await handoff(id, { to: "gemini" })).status === 400, "to: gemini → 400");
   ok((await handoff(id, { to: "codex", launchCommand: "cur-fix" })).status === 400, "codex with a cursor launcher → 400");
   ok((await handoff(id, { to: "claude" })).status === 400, "claude → claude → 400");
+  ok((await handoff(id, { to: "cursor", launchCommand: "cur-fix", model: "gpt-6-astra" })).status === 400, "a model with to: cursor → 400");
+  for (const bad of ["-rf", "gpt 6", "a;b", "", "x".repeat(65), 5]) ok((await handoff(id, { to: "codex", model: bad })).status === 400, `model ${JSON.stringify(bad).slice(0, 20)} → 400`);
+  ok(!existsSync(join(WS, ".hadron", "agents", `${id}-codex.json`)), "…no codex peer was made by a refused handoff");
+  {
+    const w = await api("GET", "/api/workspace");
+    ok(JSON.stringify(w.json?.codexModels) === JSON.stringify([{ id: "gpt-6-astra", label: "Astra" }, { id: "gpt-5.6-sol", label: "Sol" }]), `GET /api/workspace: codexModels defaults (${JSON.stringify(w.json?.codexModels)})`);
+    ok((await api("GET", "/api/workspace", undefined, { Origin: BASE })).status === 401, "…token-gated");
+  }
   ok((await handoff("nobody", { to: "cursor" })).status === 404, "unknown agent → 404");
   ok((await handoff(id, { to: "cursor", launchCommand: "cc-fix" })).status === 400, "a launcher of the wrong kind → 400");
   await api("PATCH", `/api/sessions/${id}`, { state: "working" });
@@ -470,12 +479,13 @@ async function live() {
     // delta is linked to its cursor peer: a handoff to codex makes a codex peer of its own.
     const did = (await listed("delta")) ? "delta" : (await api("GET", "/api/sessions")).json.find((s) => s.name === "delta")?.id;
     ok(await until(async () => ["idle", "done"].includes((await listed(did))?.state), 15000), "the claude source delta, idle");
-    const xh = await handoff(did, { to: "codex" });
+    const xh = await handoff(did, { to: "codex", model: "gpt-5.6-sol" });
     const xp = xh.json?.peer?.id;
     ok(xh.status === 200 && xp === `${did}-codex` && xh.json.created === true, `no launcher named, codex not installed → the workspace's codex launcher; a new peer ${did}-codex beside the cursor one (${xh.status} ${xh.json?.error || xp})`);
     const xpeer = onDisk(xp);
     ok(xpeer.backend === "codex" && xpeer.launchCommand === "cx-fix" && xpeer.handoff?.peer === did && onDisk(did).handoff?.peer === xp && onDisk(did).parked === true, "peer: codex backend, linked both ways, source parked");
     ok(await until(() => paneCmd(xp) === "codex", 15000), "codex runs in the peer's pane");
+    ok(await until(() => read(XLOG).includes("ARGS -m gpt-5.6-sol"), 5000) && onDisk(xp).codexModel === "gpt-5.6-sol", `codex was launched with -m <the model picked>, kept on the peer's record (${JSON.stringify(read(XLOG).split("\n").filter((l) => l.startsWith("ARGS ")))})`);
     ok(await until(() => read(XLOG).includes("# Handoff from Claude Code"), 20000) && await until(() => read(XLOG).includes("<ENTER>"), 5000), "the handoff reached codex's composer and was submitted");
     const xe = (await api("GET", `/api/sessions/${xp}/outbox`)).json?.outbox?.find((e) => /^handoff-/.test(e.id));
     ok(xe && !xe.idleOnly, "…as an ordinary outbox entry (codex takes input mid-turn)");
@@ -495,6 +505,24 @@ async function live() {
     ok(cx.status === 200 && cx.json.peer?.id === xp && cx.json.created === false, `cursor → codex reuses ${xp}, linked to another of its family (${cx.status} ${cx.json?.error || cx.json?.peer?.id})`);
     ok(onDisk(xp).handoff?.peer === dc && !onDisk(xp).parked && onDisk(dc).parked === true, "…now linked to the cursor agent, unparked; the cursor agent parked");
     ok(await until(() => read(XLOG).slice(XLEN).includes("# Handoff from Cursor"), 20000), "…and codex gets the cursor agent's handoff");
+  }
+
+  console.log("\n6e. reboot → codex resumes with the model it was launched with");
+  {
+    const xp = "delta-codex";
+    ok(onDisk(xp).codexModel === "gpt-5.6-sol", "a handoff without a model leaves the peer's model as it was");
+    // codex's session is never pinned in a shared folder: pin its rollout by hand.
+    const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)]);
+    const rollout = walk(join(HOME, ".codex", "sessions")).find((f) => /rollout-.*\.jsonl$/.test(f));
+    const rid = rollout && JSON.parse(readFileSync(rollout, "utf-8").split("\n")[0]).payload.id;
+    ok(UUID.test(String(rid)), "the fixture's rollout is there");
+    { const g = new Promise((r) => server.once("exit", r)); server.kill("SIGTERM"); await g; }
+    tmuxSafe(["kill-session", "-t", `=${paneOf(xp)}`]);
+    const rec = onDisk(xp);
+    writeFileSync(join(WS, ".hadron", "agents", `${xp}.json`), JSON.stringify({ ...rec, parked: false, runtime: { sessionId: rid, confidence: "manual", desiredRuntime: "codex", observedRuntime: "codex", lastObservedAt: new Date().toISOString(), transcriptSeen: true } }, null, 2));
+    const XL = read(XLOG).length;
+    await startServer("handoff-boot-4");
+    ok(await until(() => read(XLOG).slice(XL).includes(`ARGS -m gpt-5.6-sol resume ${rid}`), 20000), `codex relaunched as \`codex -m <model> resume <id>\` (${JSON.stringify(read(XLOG).slice(XL).split("\n").filter((l) => l.startsWith("ARGS ")).map((l) => l.replace(/[0-9a-f-]{36}/g, "<id>")))})`);
   }
 
   console.log("\n7. no leaks");

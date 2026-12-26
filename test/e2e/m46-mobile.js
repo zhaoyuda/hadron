@@ -32,7 +32,12 @@
  *   - bottom sheets (Back / backdrop close): ⋮ = Session details / Background tasks / Pin (PATCH,
  *     pinned first with a mark); Files = download links; the context ring opens Usage with
  *     the quota (stubbed /api/quota, fetched on open only); the model pill picks /model as ONE
- *     idle outbox entry for that agent, codex says switch in the terminal
+ *     idle outbox entry for that agent, codex says switch in the terminal; rows grouped by
+ *     vendor with logos, other vendors from handoffTo (codex once per codexModels entry) → a
+ *     confirm step → ONE POST /handoff {to, model} (stubbed), refusal text shown, success opens
+ *     the peer, Back returns
+ *   - vendor logos on list rows, the top bar and the model pill; a handoff family (stubbed wire)
+ *     is one row, a member needing attention keeps its own; "Continued from Claude" opens the source
  *   - "+" attachments: greyed while uploading (Send disabled), never attached to another agent,
  *     paths appended to the message one per line; 13 MB image / .exe fail with reasons
  *   - the page requests none of the desktop client's files
@@ -167,7 +172,7 @@ try {
   r.ok(await rows.locator('.row[data-id="carl"].st-need').count() === 1 && (await rowText("carl", ".row-state")) === "Needs input", "carl: needs input");
   r.ok(await rows.locator('.row[data-id="beta"].st-done').count() === 1 && (await rowText("beta", ".row-snip")) === "做完了，测试都过了。", "beta: done-unread with its last reply");
   r.ok((await rowText("dave", ".av")) === "$" && (await rowText("dave", ".row-snip")) === "shell", "dave: a shell agent, shell mark");
-  r.ok((await rowText("alpha", ".av")) === "C" && (await rowText("cx", ".av")) === "X" && await rows.locator('.row[data-id="alpha"].st-idle').count() === 1, "backend marks C / X, alpha idle");
+  r.ok(await rows.locator('.row[data-id="alpha"] .av svg.lg-claude').count() === 1 && await rows.locator('.row[data-id="cx"] .av svg.lg-codex').count() === 1 && await rows.locator('.row[data-id="alpha"].st-idle').count() === 1, "vendor logos: Claude on alpha, OpenAI on cx; alpha idle");
   r.ok((await rows.locator(".row").first().boundingBox()).height >= 44, "rows are at least 44 px tall");
   r.ok(await overflow(page), "list: no horizontal overflow at 412");
   await shot(page, "list");
@@ -177,6 +182,7 @@ try {
   const items = page.locator("#items");
   r.ok(await until(async () => (await items.locator(".msg.user").count()) === 7), "a tap opens the seeded conversation (7 prompts)");
   r.ok(new URL(page.url()).hash === "#alpha" && (await page.locator("#title").textContent()) === "Alpha", "URL /m#alpha, title Alpha");
+  r.ok(await page.locator("#title svg.lg-claude").count() === 1, "…the Claude logo before the name in the top bar");
   r.ok(await page.locator("#sub").isHidden(), "an idle agent has no second header line");
   const h = await page.evaluate(() => { document.documentElement.style.setProperty("--app-h", "500px"); const v = document.getElementById("conv-screen").getBoundingClientRect().height; document.documentElement.style.setProperty("--app-h", `${innerHeight}px`); return v; });
   r.ok(h === 500, `the screen follows --app-h (the visual viewport's height): ${h}`);
@@ -722,13 +728,25 @@ try {
   await page.unroute("**/api/sessions"); await page.unroute("**/api/quota");
 
   // ── model / effort picker (alpha runs the m33 fixture, not a real claude) ──
+  // handoffTo / handoff / parked are rewritten on the wire (the server's own come from the box's installed CLIs)
+  let wire = (j) => j;
+  await page.route("**/api/sessions", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const res = await route.fetch(), j = await res.json();
+    for (const s of j) { if (s.id === "alpha") s.handoffTo = ["codex", "cursor"]; if (s.id === "cx") s.handoffTo = ["claude"]; }
+    return route.fulfill({ response: res, json: wire(j) });
+  });
   const mpill = page.locator("#model");
   r.ok(await until(async () => /^Opus 5\.5/.test((await mpill.textContent()) || ""), 6000), `the pill shows the conversation's model (${await mpill.textContent()})`);
+  r.ok(await page.locator("#model svg.lg-claude").count() === 1, "…with the Claude logo before it");
   const ast = await until(async () => ["idle", "done"].includes((await agentRec("alpha")).state), 8000);
   r.ok(ast, `alpha at its prompt before the pick (${(await agentRec("alpha")).state})`);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  const mrows = (await sheetRows.allTextContents()).map((t) => t.trim());
-  r.ok(mrows.includes("Opus✓") && mrows.includes("Sonnet") && mrows.includes("XHigh") && mrows.length === 12, `rows: 7 models (Opus ✓) + 5 efforts (${mrows.join(", ")})`);
+  r.ok(await until(async () => (await sheetRows.count()) === 15, 4000), "the codex models arrive (GET /api/workspace)");
+  const mrows2 = (await sheetRows.allTextContents()).map((t) => t.trim());
+  r.ok(mrows2.includes("Opus✓") && mrows2.includes("Sonnet") && mrows2.includes("XHigh") && mrows2.slice(12).join("|") === "Codex · Astragpt-6-astra|Codex · Solgpt-5.6-sol|Cursor", `rows: 7 models (Opus ✓) + 5 efforts, then Codex · Astra / Sol and Cursor (${mrows2.join(", ")})`);
+  const vheads = (await page.locator("#sheet-body .sh-vendor").allTextContents()).map((t) => t.trim());
+  r.ok(vheads.join("|") === "Anthropic · this agent|OpenAI|Cursor" && await page.locator("#sheet-body .sh-vendor svg.logo").count() === 3, `one group per vendor, each with its logo (${vheads.join(" / ")})`);
   const nMsg = reqs.length;
   await sheetRows.filter({ hasText: /^Sonnet$/ }).tap();
   r.ok(await until(() => sheet.isHidden(), 3000) && /Switching…/.test(await mpill.textContent()), "a pick closes the sheet; the pill says Switching…");
@@ -741,9 +759,71 @@ try {
   await rows.locator('.row[data-id="cx"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
   r.ok(await until(async () => /gpt/.test((await mpill.textContent()) || ""), 6000), `codex: the pill shows its model (${await mpill.textContent()})`);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  r.ok(/Switch in the terminal/.test(await page.locator("#sheet-body").textContent()) && await sheetRows.count() === 0, "…the sheet says Switch in the terminal, no rows");
+  const cxRows = (await sheetRows.allTextContents()).map((t) => t.trim());
+  r.ok(/Switch in the terminal/.test(await page.locator("#sheet-body").textContent()) && cxRows.length === 2 && /gpt.*Current model$/.test(cxRows[0]) && cxRows[1] === "Claude", `…its own group says Switch in the terminal with the current model; Anthropic offers Claude (${cxRows.join(" | ")})`);
+  r.ok((await page.locator("#sheet-body .sh-vendor").allTextContents()).map((t) => t.trim()).join("|") === "OpenAI · this agent|Anthropic", "…groups OpenAI (this agent), Anthropic");
+  r.ok(await page.locator("#model svg.lg-codex").count() === 1 && await page.locator("#title svg.lg-codex").count() === 1, "…the OpenAI logo on the pill and the top bar");
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   r.ok(!reqs.slice(nMsg + 1).some((x) => x.p.endsWith("/message") && /\/(model|effort)/.test(x.b || "")), "no other /model or /effort was sent");
+  await page.locator("#back").tap();
+
+  // ── hand off from the sheet: confirm, ONE POST, refusal shown, success opens the peer (stubbed route) ──
+  let hoAnswer = null, hoN = 0;
+  await page.route("**/api/sessions/alpha/handoff", async (route) => { hoN++; await sleep(1200); return route.fulfill(hoAnswer); });
+  await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  await until(async () => (await sheetRows.count()) === 15, 4000);
+  const nHo = reqs.length;
+  hoAnswer = { status: 409, json: { error: "alpha is in the middle of a turn (test)" } };
+  await sheetRows.filter({ hasText: "Codex · Sol" }).tap();
+  r.ok((await page.locator("#sheet-title").textContent()) === "Hand off to Codex · Sol?" && /^Codex gets a summary of this session — task, recent messages, changed files — not the full history\.$/.test(await page.locator("#sheet-body .sh-text").textContent()), "another vendor's row opens the confirm step in the sheet");
+  r.ok(reqs.length === nHo, "…nothing is sent before Hand off");
+  const goBtn = page.locator("#sheet-body .sh-btn.primary"), noBtn = page.locator("#sheet-body .sh-btn:not(.primary)");
+  await goBtn.tap(); await goBtn.tap({ force: true }).catch(() => {});
+  r.ok(await goBtn.isDisabled() && await noBtn.isDisabled(), "…both buttons disabled while the POST is in flight");
+  r.ok(await until(async () => (await page.locator("#sheet-body .sh-err").textContent()) === "alpha is in the middle of a turn (test)", 4000), "a refusal shows the server's error in the sheet");
+  const hos = reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"));
+  r.ok(hos.length === 1 && hoN === 1 && hos[0].p === "/api/sessions/alpha/handoff" && hos[0].b === JSON.stringify({ to: "codex", model: "gpt-5.6-sol" }), `exactly one POST /handoff {to: codex, model: gpt-5.6-sol} (${hos.map((x) => x.b).join(" ")})`);
+  r.ok(await goBtn.isEnabled() && await sheet.isVisible() && new URL(page.url()).hash === "#alpha", "…the buttons come back, the sheet stays, nothing opened");
+  await noBtn.tap();
+  r.ok(await until(() => sheet.isHidden(), 3000) && new URL(page.url()).hash === "#alpha", "Cancel closes it on alpha");
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  await until(async () => (await sheetRows.count()) === 15, 4000);
+  hoAnswer = { status: 201, json: { ok: true, peer: await agentRec("cx"), created: false } };
+  await sheetRows.filter({ hasText: "Codex · Astra" }).tap(); await goBtn.tap();
+  r.ok(await until(() => new URL(page.url()).hash === "#cx" && sheet.isHidden(), 5000), "success opens the peer's conversation");
+  r.ok(reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff")).length === 2 && reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"))[1].b === JSON.stringify({ to: "codex", model: "gpt-6-astra" }), "…one more POST, model gpt-6-astra");
+  await page.goBack();
+  r.ok(await until(() => new URL(page.url()).hash === "#alpha" && sheet.isHidden(), 3000), "…Back returns to the agent handed from");
+  await page.unroute("**/api/sessions/alpha/handoff");
+  await page.locator("#back").tap();
+
+  // ── families: alpha → cx linked by handoff show as one row ──
+  const at0 = new Date(Date.now() - 60000).toISOString(), at1 = now();
+  const link = (alpha, cx) => { wire = (j) => { for (const s of j) { if (s.id === "alpha") Object.assign(s, { handoff: { peer: "cx", dir: "out", at: at0 }, attentionRev: 0, ackRev: 0, state: "idle" }, alpha); if (s.id === "cx") Object.assign(s, { handoff: { peer: "alpha", dir: "in", at: at1 } }, cx); } return j; }; };
+  const shown = async (id) => (await rows.locator(`.row[data-id="${id}"]`).count()) === 1;
+  link({ parked: true }, {});
+  r.ok(await until(async () => !(await shown("alpha")) && await shown("cx"), 8000), "a parked source and its peer: one row, the unparked peer");
+  r.ok(await rows.locator('.row[data-id="cx"] .av svg.lg-codex').count() === 1, "…carrying the working member's logo");
+  link({ parked: true, state: "blocked", blockReason: "Needs input" }, {});
+  r.ok(await until(async () => (await shown("alpha")) && await shown("cx"), 8000), "a member that needs attention keeps its own row");
+  link({ parked: true, attentionRev: 3, ackRev: 1, attentionAt: now() }, {});
+  r.ok(await until(async () => (await shown("alpha")) && await shown("cx"), 8000), "…an unread one too");
+  link({}, {});
+  r.ok(await until(async () => !(await shown("alpha")) && await shown("cx"), 8000), "both unparked: the one handed to last is the row");
+  link({}, { handoff: { peer: "alpha", dir: "in" } });
+  r.ok(await until(async () => (await shown("alpha")) && await shown("cx"), 8000), "…when that cannot be told, both show");
+  link({ parked: true }, {});
+  await until(async () => !(await shown("alpha")), 8000);
+  await rows.locator('.row[data-id="cx"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  const from = page.locator("#from");
+  r.ok(await until(() => from.isVisible(), 5000) && (await from.textContent()) === "Continued from Claude" && await from.locator("svg.lg-claude").count() === 1, `the peer's conversation starts with "Continued from Claude" (${await from.textContent()})`);
+  await from.tap();
+  r.ok(await until(async () => new URL(page.url()).hash === "#alpha" && (await page.locator("#title").textContent()) === "Alpha", 5000), "…a tap opens the source agent");
+  r.ok(await from.isHidden(), "…which has no divider (it handed out)");
+  await page.goBack();
+  r.ok(await until(async () => new URL(page.url()).hash === "#cx" && await from.isVisible(), 5000), "…Back returns to the peer");
+  await page.unroute("**/api/sessions");
   await page.locator("#back").tap();
 
   // ── attachments ──

@@ -271,3 +271,28 @@ button.sh-row:active, a.sh-row:active { background: var(--surface2); }
 .qbar span { display: block; height: 100%; background: var(--muted); }
 .qbar.warn span { background: var(--accent); }
 .qbar.bad span { background: var(--bad); }
+
+/* ── vendor marks: logo before the name, a thin accent per vendor ── */
+.logo { flex: none; width: 1em; height: 1em; display: inline-block; vertical-align: -0.14em; }
+.lg-claude { color: #d97757; }
+.lg-codex, .lg-cursor { color: var(--text); }
+.av .logo { width: 20px; height: 20px; }
+#title { display: flex; align-items: center; gap: 7px; }
+#title .logo { width: 17px; height: 17px; }
+.title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mpill { display: inline-flex; align-items: center; gap: 6px; border: 1px solid transparent; }
+.mpill .logo { width: 14px; height: 14px; }
+.mpill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mpill.be-claude { border-color: #d9775740; }
+.mpill.be-codex, .mpill.be-cursor { border-color: #ecebe840; }
+.sh-vendor { display: flex; align-items: center; gap: 7px; }
+.sh-vendor .logo { width: 15px; height: 15px; }
+.sh-cur { color: var(--text); }
+.sh-text { font-size: 15px; margin: 4px 0 12px; }
+.sh-err { color: var(--bad); font-size: 14px; margin: 0 0 10px; overflow-wrap: anywhere; }
+.sh-acts { display: flex; gap: 10px; justify-content: flex-end; }
+.sh-btn { min-height: 44px; padding: 0 20px; border-radius: 22px; background: var(--surface2); font-weight: 600; }
+.sh-btn.primary { background: var(--accent); color: var(--bg); }
+.from { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 44px; margin: 0 0 8px; color: var(--muted); font-size: 13px; }
+.from .logo { width: 14px; height: 14px; }
+.from-rule { flex: 1; height: 1px; background: var(--line); }

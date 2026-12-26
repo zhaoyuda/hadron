@@ -648,6 +648,11 @@ async function launchLine(id, launcher) {
     const chat = randomUUID();
     cmdLine += launcherDialect(launcher.argv) === "grok" ? ` --no-alt-screen --session-id ${chat}` : ` --resume ${chat}`;
     runtimeTrackers.get(id)?.recordSpawnedSession(chat);
+  } else if (launcher.kind === "codex") {
+    // The model a handoff picked (POST /handoff {model}), validated there and on
+    // the record — passed as codex's -m.
+    const model = sessions.get(id)?.codexModel;
+    if (CODEX_MODEL_RE.test(String(model || ""))) cmdLine += ` -m ${shellQuoteArgv([model])}`;
   } else if (launcher.kind === "pi") {
     // Regular TUI mode draws inline (transcript in the scrollback, no alternate
     // screen); --session-id creates the cwd's session with this id, or opens it.
@@ -1526,12 +1531,31 @@ function withLanding(config) {
   return config;
 }
 
+// The codex models the phone's model sheet offers for a handoff to codex:
+// workspace config `codexModels` ([{id, label?}], ≤ 20, ids as CODEX_MODEL_RE),
+// read only. Invalid entries are skipped; none valid → the defaults.
+const CODEX_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const CODEX_MODELS_DEFAULT = [{ id: "gpt-6-astra", label: "Astra" }, { id: "gpt-5.6-sol", label: "Sol" }];
+function codexModelsFrom(v) {
+  const out = [];
+  if (Array.isArray(v)) {
+    for (const m of v) {
+      if (out.length >= 20) break;
+      if (!m || typeof m !== "object" || !CODEX_MODEL_RE.test(String(m.id)) || out.some((o) => o.id === m.id)) continue;
+      const label = typeof m.label === "string" ? m.label.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, "").trim().slice(0, 40) : "";
+      out.push(label ? { id: m.id, label } : { id: m.id });
+    }
+  }
+  return out.length ? out : CODEX_MODELS_DEFAULT.map((m) => ({ ...m }));
+}
+
 app.get("/api/workspace", (req, res) => {
   const configPath = join(getWorkspaceDir(), ".hadron", "config.json");
   try {
     const config = JSON.parse(readFileSync(configPath, "utf-8"));
     if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("not an object");
     config.cwd = getWorkspaceDir();
+    config.codexModels = codexModelsFrom(config.codexModels);
     res.json(withLanding(config));
   } catch {
     // Missing: the defaults. Does not parse: the defaults plus configProblem
@@ -1539,6 +1563,7 @@ app.get("/api/workspace", (req, res) => {
     // page skips its automatic saves (each would be refused) and says so once.
     const body = { name: basename(getWorkspaceDir()) || "workspace", cwd: getWorkspaceDir() };
     if (workspaceConfigProblem()) body.configProblem = true;
+    body.codexModels = codexModelsFrom(undefined);
     res.json(withLanding(body));
   }
 });
@@ -3972,8 +3997,10 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
   const { id } = req.params;
   const s = sessions.get(id);
   if (!isValidId(id) || !s || s.archived) return res.status(404).json({ error: "agent not found" });
-  const { to, launchCommand } = req.body || {};
+  const { to, launchCommand, model } = req.body || {};
   if (!HANDOFF_BACKENDS.includes(to)) return res.status(400).json({ error: "to must be \"claude\", \"cursor\" or \"codex\"" });
+  if (model !== undefined && to !== "codex") return res.status(400).json({ error: "model is taken only with to: \"codex\"" });
+  if (model !== undefined && (typeof model !== "string" || !CODEX_MODEL_RE.test(model))) return res.status(400).json({ error: "model must be 1-64 letters, digits, . _ : - (starting with a letter or digit)" });
   const from = backendOf(s);
   if (!from) return res.status(409).json({ error: "only a claude, cursor or codex agent can hand off" });
   if (from === to) return res.status(400).json({ error: `this agent already runs ${to}` });
@@ -4061,6 +4088,9 @@ app.post("/api/sessions/:id/handoff", async (req, res) => {
     link(peer, s, "in");
     peer.handoff.pending = true;
     delete peer.parked;
+    // The codex model picked for this handoff: on the peer's record, passed as
+    // -m at its launch and at every resume (launchLine, resumeScreenAgent).
+    if (model !== undefined) peer.codexModel = model;
     s.parked = true;
     committed = true;
     await saveAgentLocked(s);
@@ -5990,7 +6020,9 @@ function resumeScreenAgent(sessionId, session, { release = null } = {}) {
   const argv = pi ? piLauncherArgv(session) : codex ? codexLauncherArgv(session) : cursorLauncherArgv(session);
   // Grok Build resumes inline like it was launched (launchLine); Pi resumes
   // with the flags it was launched with (--session-id opens the cwd's session).
-  const launchArgv = pi ? [...argv, ...PI_LAUNCH_FLAGS, "-e", PI_EXTENSION] : store.dialect === "grok" ? [...argv, "--no-alt-screen"] : argv;
+  // codex resumes with the model it was launched with (`codex -m <model> resume <id>`).
+  const codexModel = codex && CODEX_MODEL_RE.test(String(session.codexModel || "")) ? session.codexModel : null;
+  const launchArgv = pi ? [...argv, ...PI_LAUNCH_FLAGS, "-e", PI_EXTENSION] : store.dialect === "grok" ? [...argv, "--no-alt-screen"] : codexModel ? [...argv, "-m", codexModel] : argv;
   const cursor = { fileExists: store.exists, isUp: (cmd) => isUp(cmd, session), where: store.where, runtime, ...(pi ? { program: "Pi", resumeFlag: "--session-id" } : codex ? { program: "codex", resumeFlag: "resume" } : {}) };
   // Held for the whole resume — and only when one will happen (a new agent's
   // autostart checks the same lock): a pending handoff delivery

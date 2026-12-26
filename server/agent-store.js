@@ -301,6 +301,8 @@ export function saveAgent(agent) {
     for (const k of ["claude", "cursor", "pi", "codex"]) if (typeof agent.launchersByKind[k] === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(agent.launchersByKind[k])) lk[k] = agent.launchersByKind[k];
     if (Object.keys(lk).length) data.launchersByKind = lk;
   }
+  // The codex model a handoff to codex picked (index.js launchLine / resumeScreenAgent pass it as -m).
+  if (typeof agent.codexModel === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(agent.codexModel)) data.codexModel = agent.codexModel;
   // The claude ⇄ cursor handoff link (server/handoff.js): the peer agent, which
   // way the work went, when, and the handoff file — absent unless handed off.
   const h = agent.handoff;

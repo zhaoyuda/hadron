@@ -130,6 +130,25 @@ function backendOf(s) {
 }
 const MARK = { claude: "C", codex: "X", cursor: "R", pi: "π", shell: "$" };
 const NAME = { claude: "claude", codex: "codex", cursor: "cursor", pi: "pi", shell: "shell" };
+// ── vendor marks: the paths of the desktop quota widget's logos (client/app.js
+// QUOTA_LOGO, Simple Icons — the marks belong to their owners and name the
+// vendor nominatively), the Claude sparkle in clay, the OpenAI knot in the text
+// colour; Cursor gets a plain cube outline. Pi and shell agents have none.
+const LOGO_D = {
+  claude: "m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z",
+  codex: "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z",
+};
+const PROG = { claude: "Claude", codex: "Codex", cursor: "Cursor" };
+const VENDOR = { claude: "Anthropic", codex: "OpenAI", cursor: "Cursor" };
+function logo(be) {
+  if (!PROG[be]) return null;
+  const NS = "http://www.w3.org/2000/svg", svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("aria-hidden", "true"); svg.setAttribute("class", `logo lg-${be}`);
+  const p = document.createElementNS(NS, "path");
+  if (LOGO_D[be]) { p.setAttribute("fill", "currentColor"); p.setAttribute("d", LOGO_D[be]); }
+  else { p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor"); p.setAttribute("stroke-width", "2"); p.setAttribute("stroke-linejoin", "round"); p.setAttribute("d", "M12 2.5 20.5 7.25v9.5L12 21.5 3.5 16.75v-9.5zM3.5 7.25 12 12l8.5-4.75M12 12v9.5"); }
+  svg.appendChild(p); return svg;
+}
 function needsMe(s) {
   if (!((s.attentionRev || 0) > (s.ackRev || 0))) return false;
   const t = Date.parse(s.attentionAt || "");
@@ -175,8 +194,39 @@ function snippet(s) {
   const t = s.transcript?.lastReply?.text || "";
   return t.replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>|]/g, "").replace(/\s+/g, " ").trim().slice(0, 160);
 }
+// Agents linked by handoff (alpha ↔ alpha-cursor ↔ alpha-codex) are one row:
+// the unparked member — of several unparked, the one handed to last
+// (handoff.dir "in", latest handoff.at); none or a tie shows them all. A member
+// that needs attention (blocked or unread) always keeps its own row.
+function familyHidden(list) {
+  const byId = new Map(list.map((s) => [s.id, s])), up = new Map();
+  const root = (id) => { while (up.has(id)) id = up.get(id); return id; };
+  for (const s of list) {
+    const p = s.handoff?.peer;
+    if (typeof p === "string" && byId.has(p) && root(p) !== root(s.id)) up.set(root(s.id), root(p));
+  }
+  const fam = new Map();
+  for (const s of list) { const r = root(s.id); if (!fam.has(r)) fam.set(r, []); fam.get(r).push(s); }
+  const hidden = new Set();
+  for (const ms of fam.values()) {
+    if (ms.length < 2) continue;
+    let pool = ms.filter((m) => !m.parked);
+    if (!pool.length) pool = ms;
+    let shown = pool.length === 1 ? pool[0] : null;
+    if (!shown) {
+      const at = (m) => (m.handoff?.dir === "in" ? Date.parse(m.handoff.at || "") || 0 : 0);
+      const best = Math.max(...pool.map(at));
+      const top = pool.filter((m) => at(m) === best);
+      if (best > 0 && top.length === 1) shown = top[0];
+    }
+    if (!shown) continue;
+    for (const m of ms) if (m !== shown && m.state !== "blocked" && !needsMe(m)) hidden.add(m.id);
+  }
+  return hidden;
+}
 function renderList() {
-  const list = [...sessions].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || rank(a) - rank(b) || lastAt(b) - lastAt(a));
+  const hidden = familyHidden(sessions);
+  const list = sessions.filter((s) => !hidden.has(s.id)).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || rank(a) - rank(b) || lastAt(b) - lastAt(a));
   const units = list.map((s) => {
     const st = stateOf(s), be = backendOf(s);
     const d = { name: s.name || s.id, be, st, snip: snippet(s), when: ago(s.transcript?.lastActivityAt), parked: !!s.parked, pinned: !!s.pinned };
@@ -192,7 +242,9 @@ function renderList() {
     if (d.st.label) l2.appendChild(el("span", "row-state", d.st.label));
     l2.appendChild(el("span", "row-snip", d.snip));
     body.append(l1, l2);
-    row.append(el("span", "av", MARK[d.be]), body);
+    const av = el("span", `av av-${d.be}`), lg = logo(d.be);
+    if (lg) av.appendChild(lg); else av.textContent = MARK[d.be];
+    row.append(av, body);
     if (d.st.cls !== "idle") row.appendChild(el("span", "dot"));
     return row;
   });
@@ -501,7 +553,12 @@ $("earlier").addEventListener("click", async () => {
 // ── header ──
 function renderChrome() {
   const s = sess(openId);
-  $("title").textContent = s ? s.name || s.id : openId;
+  const t = $("title"), name = s ? s.name || s.id : openId, be = s ? backendOf(s) : "", tsig = `${be}\n${name}`;
+  if (t._sig !== tsig) {
+    t._sig = tsig; t.className = be ? `be-${be}` : "";
+    const lg = logo(be); t.replaceChildren(...(lg ? [lg] : []), el("span", "title-text", name));
+  }
+  renderFrom(s);
   const st = s ? stateOf(s) : { label: "", cls: "idle" }, sub = $("sub");
   sub.hidden = !st.label;
   sub.textContent = st.label; sub.className = `st-${st.cls}`;
@@ -920,18 +977,52 @@ let switching = null; // { agent, kind, want, at } — "Switching…" until the 
 function renderPill() {
   const s = sess(openId), b = $("model"), w = switching;
   if (w && w.agent === openId && conv?.id === openId && (Date.now() - w.at > 20000 || (w.kind === "model" ? isModel(conv.model, w.want) : conv.effort === w.want))) switching = null;
-  const t = !s ? "" : switching?.agent === openId ? "Switching…" : pillText(s);
-  b.hidden = !t; b.textContent = t;
+  const t = !s ? "" : switching?.agent === openId ? "Switching…" : pillText(s), be = s ? backendOf(s) : "", sig = `${be}\n${t}`;
+  b.hidden = !t;
+  if (b._sig !== sig) { b._sig = sig; b.className = `mpill be-${be}`; const lg = logo(be); b.replaceChildren(...(lg ? [lg] : []), el("span", "mpill-text", t)); }
 }
 function pick(body, name, on, why, go, dim) {
   const r = shRow("button", name, dim); if (on) r.appendChild(el("span", "sh-check", "✓"));
   r.disabled = !!why; r.addEventListener("click", () => { closeSheet(); go(); });
   body.appendChild(r);
 }
+// The sheet is one group per vendor: the agent's own (claude: /model + /effort;
+// codex / cursor: its model, switched in the terminal), then every backend the
+// server would hand it to (handoffTo) — OpenAI lists the workspace's codex
+// models (GET /api/workspace, fetched once when first needed). A row of another
+// vendor opens a confirm step; Hand off is one POST /handoff.
+let codexModels = null;
+async function loadCodexModels() {
+  if (codexModels) return codexModels;
+  try { const d = await getJson("/api/workspace"); codexModels = (Array.isArray(d.codexModels) ? d.codexModels : []).filter((m) => m && typeof m.id === "string"); }
+  catch { return []; }
+  return codexModels;
+}
+function vendorHead(body, be, own) {
+  const h = el("div", `sh-label sh-vendor be-${be}`), lg = logo(be);
+  if (lg) h.appendChild(lg);
+  h.appendChild(el("span", null, own ? `${VENDOR[be]} · this agent` : VENDOR[be]));
+  body.appendChild(h);
+}
+function handRow(body, s, req, label, dim) {
+  const r = shRow("button", label, dim);
+  r.addEventListener("click", () => confirmHandoff(s, req, label));
+  body.appendChild(r);
+}
 $("model").addEventListener("click", () => {
   const s = sess(openId); if (!s) return;
   openSheet("Model", (body) => {
     const why = switchBlock(s), be = backendOf(s), p = s.piControl;
+    if (be === "pi") {
+      if (why) body.appendChild(el("p", "sh-note", why));
+      if (why) return;
+      body.appendChild(el("div", "sh-label", "Model"));
+      for (const m of p.models || []) pick(body, m.name || m.id, m.provider === p.model?.provider && m.id === p.model?.id, "", () => piSwitch(s.id, { model: { provider: m.provider, id: m.id } }), m.provider);
+      body.appendChild(el("div", "sh-label", "Thinking"));
+      for (const l of p.levels || []) pick(body, cap(l), p.thinking === l, "", () => piSwitch(s.id, { thinking: l }));
+      return;
+    }
+    vendorHead(body, be, true);
     if (why) body.appendChild(el("p", "sh-note", why));
     if (be === "claude") {
       body.appendChild(el("div", "sh-label", "Model"));
@@ -940,14 +1031,72 @@ $("model").addEventListener("click", () => {
       body.appendChild(el("div", "sh-label", "Effort"));
       for (const e of EFFORTS) pick(body, cap(e), conv?.effort === e, why, () => claudeSwitch(s.id, "effort", e));
       body.appendChild(el("p", "sh-note", "Sends /effort to this session."));
-    } else if (be === "pi" && !why) {
-      body.appendChild(el("div", "sh-label", "Model"));
-      for (const m of p.models || []) pick(body, m.name || m.id, m.provider === p.model?.provider && m.id === p.model?.id, "", () => piSwitch(s.id, { model: { provider: m.provider, id: m.id } }), m.provider);
-      body.appendChild(el("div", "sh-label", "Thinking"));
-      for (const l of p.levels || []) pick(body, cap(l), p.thinking === l, "", () => piSwitch(s.id, { thinking: l }));
+    } else {
+      const cur = el("div", "sh-row sh-cur"); const m = el("span", "sh-main");
+      m.append(el("span", "sh-name", pillText(s) || "Model not known yet"), el("span", "sh-dim", "Current model"));
+      cur.appendChild(m); body.appendChild(cur);
     }
+    const to = Array.isArray(s.handoffTo) ? s.handoffTo : [];
+    if (be !== "claude" && to.includes("claude")) { vendorHead(body, "claude"); handRow(body, s, { to: "claude" }, "Claude"); }
+    if (be !== "codex" && to.includes("codex")) {
+      vendorHead(body, "codex");
+      const box = el("div"); body.appendChild(box);
+      const fill = (list) => {
+        box.replaceChildren();
+        if (!list.length) handRow(box, s, { to: "codex" }, "Codex", "codex's own default model");
+        for (const x of list) handRow(box, s, { to: "codex", model: x.id }, `Codex · ${x.label || x.id}`, x.label ? x.id : "");
+      };
+      if (codexModels) fill(codexModels);
+      else { box.appendChild(el("p", "sh-note", "Loading…")); const gen = sheetGen; loadCodexModels().then((l) => { if (gen === sheetGen) fill(l); }); }
+    }
+    if (be !== "cursor" && to.includes("cursor")) { vendorHead(body, "cursor"); handRow(body, s, { to: "cursor" }, "Cursor"); }
   });
 });
+// The confirm step, inside the sheet. Hand off sends ONE POST; a refusal shows
+// the server's words and leaves both buttons to try again or cancel; success
+// replaces the sheet's history entry with the peer's conversation (Back goes
+// to the agent handed from).
+function confirmHandoff(s, req, label) {
+  const prog = PROG[req.to] || req.to;
+  openSheet(`Hand off to ${label}?`, (body) => {
+    body.appendChild(el("p", "sh-text", `${prog} gets a summary of this session — task, recent messages, changed files — not the full history.`));
+    const err = el("p", "sh-err"); err.hidden = true;
+    const acts = el("div", "sh-acts"), go = el("button", "sh-btn primary", "Hand off"), no = el("button", "sh-btn", "Cancel");
+    go.type = no.type = "button";
+    no.addEventListener("click", () => closeSheet());
+    go.addEventListener("click", async () => {
+      if (go.disabled) return;
+      go.disabled = no.disabled = true; err.hidden = true;
+      const gen = sheetGen; let r = null;
+      try { r = await api(`/api/sessions/${enc(s.id)}/handoff`, { method: "POST", body: req, timeout: 60000 }); } catch {}
+      if (gen !== sheetGen) return;
+      const peer = r?.ok ? r.data?.peer : null;
+      if (peer && typeof peer.id === "string") {
+        if (!sess(peer.id)) sessions.push(peer);
+        closeSheet(true);
+        history.replaceState({ id: peer.id }, "", `#${enc(peer.id)}`);
+        openConv(peer.id, false);
+        return;
+      }
+      err.textContent = r?.data?.error || (r ? `Handoff not done (HTTP ${r.status})` : "No answer from the server — check the agent list before trying again");
+      err.hidden = false; go.disabled = no.disabled = false;
+    });
+    acts.append(no, go); body.append(err, acts);
+  });
+}
+// "Continued from <vendor>" above the conversation of an agent handed to:
+// a tap opens the agent it came from (Back returns).
+function renderFrom(s) {
+  const b = $("from"), h = s?.handoff, src = h?.dir === "in" && typeof h.peer === "string" ? sess(h.peer) : null;
+  b.hidden = !src;
+  if (!src) return;
+  const be = backendOf(src), sig = `${src.id}\n${be}`;
+  if (b._sig === sig) return;
+  b._sig = sig; b.dataset.id = src.id;
+  const lg = logo(be);
+  b.replaceChildren(el("span", "from-rule"), ...(lg ? [lg] : []), el("span", "from-text", `Continued from ${PROG[be] || src.name || src.id}`), el("span", "from-rule"));
+}
+$("from").addEventListener("click", () => { const id = $("from").dataset.id; if (id) openConv(id, true); });
 async function claudeSwitch(agent, kind, v) {
   switching = { agent, kind, want: v, at: Date.now() }; renderPill();
   let r = null;

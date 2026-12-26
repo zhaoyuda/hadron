@@ -1280,7 +1280,7 @@ npm test
 #                            wrapper remembered, draft dropped and logged, read idle at the composer; a `sleep`, and claude
 #                            in a split, change nothing; a process named claude → back to claude on the wrapper, idle at ❯)
 #   + test-handoff.js       (handoff between backends, C3 — server/handoff.js + POST /api/sessions/:id/handoff {to,
-#                            launchCommand?} (token): the handoff text is written mechanically (title naming the source
+#                            launchCommand?, model?} (token): the handoff text is written mechanically (title naming the source
 #                            backend + agent, why it stopped, cwd, task, checkpoint, git changes with +/−, the last 6
 #                            exchanges — user prompt + the text blocks after it, tools/thinking left out — the queued
 #                            messages, "What to do"), control chars stripped, clipped to 24000 with a pointer to the
@@ -1323,7 +1323,12 @@ npm test
 #                            outbox entry; the way back carries the rollout's exchanges (tools left out) — the rollout
 #                            the checkpoint names (that one or nothing), else the newest interactive rollout of the folder
 #                            since the handoff in / autostart (none without a start time — codex has no id before a turn in
-#                            a folder of its own), never while another codex agent, parked included, works in that folder); delta-cursor → codex reuses delta-codex)
+#                            a folder of its own), never while another codex agent, parked included, works in that folder); delta-cursor → codex reuses delta-codex;
+#                            `model` only with to "codex" (else 400) and shaped ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$ (else 400): the peer
+#                            is launched `<codex argv> -m <model>` (the fixture logs "ARGS -m gpt-5.6-sol") and keeps it as
+#                            `codexModel` on its record; 6e: a reboot relaunches `codex -m <model> resume <id>`; GET /api/workspace
+#                            (token) carries `codexModels` [{id, label}] — the config key of that name (validated, ≤ 20), default
+#                            Astra gpt-6-astra and Sol gpt-5.6-sol — the phone's model sheet lists them)
 #   + test-pi-state.js      (Pi backend — server/pi.js, @earendil-works/pi-coding-agent 1.8 launched `pi --tui-mode regular
 #                            -e <checkout>/extensions/pi/hadron.ts --session-id <Hadron's uuid>` (the same --session-id opens it
 #                            again on resume; Pi reuses the cursor machinery: CursorRuntimeTracker runtime "pi", performResume,
@@ -1415,7 +1420,7 @@ npm test
 #                            in the same folder never does; every day dir is walked
 #                            (a resumed session appends to the file under its START date), session_meta cached per file; codexStore → CursorRuntimeTracker runtime "codex": no id at launch, the
 #                            folder's newest cli rollout after a working turn → correlated, decideResume(codex) resumes it as
-#                            `<launcher argv> resume <id>`, never as cursor; 3 shell polls → clean-exit tombstone. Server side
+#                            `<launcher argv> [-m <codexModel>] resume <id>` (-m when the record carries the model picked at handoff), never as cursor; 3 shell polls → clean-exit tombstone. Server side
 #                            outside the suite: /interrupt on a codex agent sends Escape under the pane lock only when a fresh read
 #                            is working with "esc to interrupt" (409 otherwise); when:idle → 400; handoff to/from codex: test-handoff 6d.
 #                            Chat view (fixtures/codex/rollout-chat.jsonl, synthetic): conversation.js dialect "codex" (codexRecords) reads
@@ -2085,9 +2090,12 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #   + test/e2e/m46-mobile.js (phone client /m — client/m/{index.html,m.js,m.css,marked.min.js}, standalone: marked served from /m
 #                            (every outside request is aborted in the test and must not happen; markdown must really parse), its own
 #                            sanitizer over an inert <template> (no script/iframe/style/form, no on*, no javascript:/data: URLs; past
-#                            a node/depth budget plain text), no desktop JS/CSS. 412×915 dpr 3 touch: the list (backend mark
-#                            C/X/R/π/$, state, last reply, blocked → done-unread → working → idle, polled every 3 s; orange only for
-#                            blocked, done-unread a neutral dot); a tap opens /m#<id>: user bubbles, assistant markdown, thinking
+#                            a node/depth budget plain text), no desktop JS/CSS. 412×915 dpr 3 touch: the list (vendor logo — Claude /
+#                            OpenAI / a Cursor cube as inline SVG; π / $ as text for Pi and shell —, state, last reply, blocked → done-unread → working → idle, polled every 3 s; orange only for
+#                            blocked, done-unread a neutral dot; agents linked by `handoff.peer` are one row: the only unparked
+#                            member, else of several unparked the latest dir "in" handoff.at, else every member shows; a blocked or
+#                            unread member always has its own row; the row carries that member's logo); the vendor logo also
+#                            sits before the name in the top bar (#title) and before the model on the pill (#model); a tap opens /m#<id>: user bubbles, assistant markdown, thinking
 #                            hidden, a run of tool calls ONE row "3 tool calls · 1 failed" → rows with the whole argument → a row's
 #                            full result (14 px, scrolls; server-cut flagged); the header's sub line only for Working / Needs input /
 #                            Done; the app height follows --app-h (visualViewport); follows the tail, "↓ New" pill (44 px) when
@@ -2134,8 +2142,16 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            the conversation's model · effort, a claude pick is ONE POST /message {text "/model <alias>" or
 #                            "/effort <level>", when "idle", requestId, deviceId} to that agent (typed once into the m33
 #                            fixture), "Switching…" until the wire shows it or 20 s; rows only where the desktop barBlock allows,
-#                            else the reason; Pi with piControl.connected → POST /pi/setting; codex / cursor "Switch in the
-#                            terminal"; "+" attaches files (input multiple): each uploads at once to /upload (png/jpeg/gif/webp
+#                            else the reason; Pi with piControl.connected → POST /pi/setting; codex / cursor show the
+#                            current model under "Switch in the terminal"; the sheet groups rows by vendor (a heading with the logo:
+#                            "Anthropic · this agent", "OpenAI", "Cursor") and lists each backend in the wire's handoffTo — codex
+#                            once per GET /api/workspace codexModels entry ("Codex · Astra" / "Codex · Sol", fetched once); such a
+#                            row opens a confirm step in the sheet ("Hand off to Codex · Sol?", what the peer gets, Cancel / Hand
+#                            off): nothing is sent before Hand off, then exactly ONE POST /handoff {to, model?} with both buttons
+#                            disabled in flight (route stubbed); a refusal shows the server's error in the sheet with the buttons
+#                            back; success replaces the sheet's history entry with the peer's conversation, Back returns to the
+#                            agent handed from; a member with handoff.dir "in" opens with "Continued from <Claude|Codex|Cursor>"
+#                            (#from, the source's logo) above its conversation, a tap opens the source, Back returns; "+" attaches files (input multiple): each uploads at once to /upload (png/jpeg/gif/webp
 #                            with their type, else octet-stream + X-Upload-Ext), a greyed pulsing chip until done, Send disabled
 #                            while any is in flight, chips belong to the agent they were picked for (in memory only; an upload
 #                            finishing while another agent is open shows nothing there), Send appends the paths one per line;
