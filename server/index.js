@@ -23,7 +23,7 @@ import { syncSkills } from "./skills.js";
 import { collectProvenance } from "./provenance.js";
 import { transcriptPath, readTranscriptSummary, transcriptWire, CONTEXT_WINDOW, readTranscriptFiles, filesWire, FILES_CHUNK_BYTES, FILES_MAX_LINE, FILES_CORE } from "./transcript.js";
 import { warnOnce, initServerLog, serverLogStatus } from "./log.js";
-import { readCodexModels, readCodexDefaults, codexLaunchFlags, CODEX_MODEL_ID_RE } from "./codex-models.js";
+import { readCodexModels, orderCodexModels, readCodexDefaults, codexLaunchFlags, CODEX_MODEL_ID_RE } from "./codex-models.js";
 import { canonicalRealpath, under, judge, hardDenied, refusalText, linkDenied, pinVerdict, outsideRoot, identityDenied, identities, pinRoots, homeRule, cwdGrants, spawnCwdShape, openRegular, readRegular, FILE_READ_MAX } from "./file-jail.js";
 import { liveDialog } from "./composer.js";
 import { detectCursorState, resolveCursorAgent, cursorPasteHold, launcherDialect } from "./cursor-state.js";
@@ -1535,7 +1535,8 @@ function withLanding(config) {
 }
 
 // The codex models the phone's model sheet offers for a handoff to codex: codex's
-// own list (server/codex-models.js — models_cache.json under CODEX_HOME).
+// own list (server/codex-models.js — models_cache.json under CODEX_HOME), the
+// newest Astra and the newest Sol first (orderCodexModels).
 // codexDefaults: the user's own top-level model / model_reasoning_effort from
 // codex's config.toml (readCodexDefaults — nothing else from the file).
 
@@ -1545,7 +1546,7 @@ app.get("/api/workspace", (req, res) => {
     const config = JSON.parse(readFileSync(configPath, "utf-8"));
     if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("not an object");
     config.cwd = getWorkspaceDir();
-    config.codexModels = readCodexModels();
+    config.codexModels = orderCodexModels(readCodexModels());
     config.codexDefaults = readCodexDefaults();
     res.json(withLanding(config));
   } catch {
@@ -1554,7 +1555,7 @@ app.get("/api/workspace", (req, res) => {
     // page skips its automatic saves (each would be refused) and says so once.
     const body = { name: basename(getWorkspaceDir()) || "workspace", cwd: getWorkspaceDir() };
     if (workspaceConfigProblem()) body.configProblem = true;
-    body.codexModels = readCodexModels();
+    body.codexModels = orderCodexModels(readCodexModels());
     body.codexDefaults = readCodexDefaults();
     res.json(withLanding(body));
   }
@@ -2905,7 +2906,7 @@ app.post("/api/sessions/:id/message", async (req, res) => {
     // for the prompt) goes first: the new entry queues behind it.
     const ahead = outboxHeldBehind(s, entry, s.outbox, (e) => outboxEntryStale(e, curConv));
     s.outbox.push(entry);
-    if (when !== "now" && (ahead || !outboxEntryReady(s, monitors.get(s.id)?.verdictSeen, entry) || (entry.idleOnly && (outboxRecentlyHanded(s.outbox) || staleSettled(s.id))))) {
+    if (handoffWaiting(s) || when !== "now" && (ahead || !outboxEntryReady(s, monitors.get(s.id)?.verdictSeen, entry) || (entry.idleOnly && (outboxRecentlyHanded(s.outbox) || staleSettled(s.id))))) {
       // Not persisted = not queued: a 500 must not be followed by a delivery.
       try { await saveAgentLocked(s); } catch (e) {
         s.outbox.splice(s.outbox.indexOf(entry), 1);
@@ -3296,7 +3297,7 @@ function startOutboxDispatcher() {
         saveAgentLocked(s).catch((e) => console.error(`[outbox] ${s.id}: could not save: ${e.message}`));
         if (!s.outbox) continue;
       }
-      if (s.outbox.some((e) => e.state === "sending")) continue;
+      if (s.outbox.some((e) => e.state === "sending") || handoffWaiting(s)) continue;
       const cur = currentConversationId(s);
       const queued = s.outbox.filter((e) => e.state === "queued" && !outboxEntryStale(e, cur));
       let next = queued[0];
@@ -3344,6 +3345,7 @@ app.post("/api/sessions/:id/outbox/:entryId/send", async (req, res) => {
   if (!entry) return res.status(404).json({ error: "no such outbox entry" });
   if (entry.state !== "queued") return res.status(409).json({ error: `this message is ${entry.state}, not queued`, entry });
   if (outboxEntryStale(entry, currentConversationId(s))) return res.status(409).json({ error: "this message was written for an earlier conversation — take it back into the composer first", entry: { ...entry, stale: true } });
+  if (handoffWaiting(s)) return res.status(202).json({ ok: true, queued: true, entry, error: "the handoff to this agent has not arrived yet — it is still queued and goes after it" });
   entry.state = "sending";
   const done = await withPaneLock(id, () => deliverOutboxEntry(s, entry, { sendNow: true }));
   const why = outboxHoldWhy.get(done);
@@ -3966,6 +3968,10 @@ function handoffTargets(from) {
   return handoffAvail.list.filter((to) => to !== from);
 }
 // A handoff that did not arrive: on the record (doctor row) and once in the log.
+// A peer whose handoff has not been queued yet (its program is still starting):
+// every message to it waits, so the handoff text is always the first thing it
+// reads (the phone sends the message typed with a handoff right after it).
+const handoffWaiting = (s) => s?.handoff?.pending === true && s.handoff.dir === "in";
 function handoffFailed(p, msg) {
   p.handoff = { ...p.handoff, error: msg.slice(0, 300) };
   delete p.handoff.pending;

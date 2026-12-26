@@ -36,15 +36,24 @@
  *     context ring opens Usage with the quota (stubbed /api/quota, fetched only when the
  *     sheet opens, nothing periodic; a failure says "Couldn't load usage — <reason>")
  *   - the model sheet: groups Anthropic / OpenAI / Google / Pi with logos, one open at a time, the
- *     agent's vendor open by default; two or three models + "More models" (in place, that opening
- *     only); no description nodes; a claude pick is ONE idle outbox entry; the effort row follows
- *     the highlighted codex model (stubbed codexModels: 7 levels / 5 levels, default preselected) →
- *     confirm → ONE POST /handoff {to: "codex", model, effort} (stubbed), refusal shown, success
- *     opens the peer, Back returns; an empty list → "Codex model list unavailable" + plain Codex
- *     row; a running codex peer (wire handoffPeers) is ONE row that sends no model; a codex agent
- *     says "Switch in its terminal"; Google "Not available yet"; a Pi agent (stubbed piControl)
+ *     agent's vendor open by default; Google, and Pi on an agent that is not Pi, are dimmed headers
+ *     (aria-disabled, no chevron, a tap opens nothing); Claude rows carry the version ("Fable 5.2",
+ *     the current row's from the recorded id: "Opus 5.5"), no 1M rows, Haiku behind "More models";
+ *     codex's first two rows are the wire's order (the server puts the newest Astra and Sol first);
+ *     "More models" expands in place, that opening only; no description nodes; a claude pick is ONE idle outbox entry; the effort row follows
+ *     the highlighted codex model (stubbed codexModels gpt-9.9-astra 7 levels / gpt-9.8-sol 5 levels, default preselected);
+ *     the lazy handoff: a pick across vendors ("Use Sol · High", under the notice "Switches this agent to Codex with your next
+ *     message…") sends nothing — it is a pending target kept per agent in localStorage (hadron-m-handoff-<id>): a chip above
+ *     the composer "Next message → Codex · Sol · High ✕", the pill shows the target with its logo, the sheet reopens on it;
+ *     ✕ or a pick of the agent's own vendor clears it with no request; a reload keeps it; while alpha works Send is disabled
+ *     with the reason; Send → ONE POST /handoff {to, model, effort} (stubbed), then ONE outbox POST {when: "auto"} to the peer
+ *     (stubbed) and the peer's conversation opens; a refused handoff keeps the text, the chip and sends no message ("Handoff
+ *     not done — …"); a refused message after a handoff opens the peer with the text in its composer ("Not sent to Codex —
+ *     …"); an empty list → "Codex model list unavailable" + plain Codex row → {to: "codex"}; a running codex peer (wire
+ *     handoffPeers) is ONE row whose target sends no model; a codex agent says "Switch in its terminal" and its Claude row
+ *     is a pending target too; a Pi agent (stubbed piControl)
  *     lists Pi's models and levels and posts /pi/setting, the provider shown only for a name two
- *     providers share; 7 levels fit one row at 360 px, a 10-level model's row scrolls sideways
+ *     providers share; 7 levels fit one row at 360 px, a 10-level model's (gpt-0.1-testwide, behind More models) row scrolls sideways
  *     and every level can be tapped
  *   - the sheet follows the polls while open (redrawn only when what it shows changed, the open
  *     group, highlight and effort kept): a claude turn starting/ending disables/enables the rows
@@ -66,8 +75,8 @@
  *   - the page requests none of the desktop client's files
  * marked is served from /m (no outside request is made). Screenshots: m46-list,
  * m46-conversation, m46-permission, m46-composer, m46-360 (360×780), sheet-anthropic and
- * sheet-openai (360×780); sheet2-anthropic and sheet2-openai (412×915) go to $M46_SHEET2
- * (default: the screenshots folder).
+ * sheet-openai (360×780); sheet3-anthropic, sheet3-openai and sheet3-pending (412×915) go to
+ * $M46_SHEET3 (default: the screenshots folder).
  *
  * Run: node test/e2e/m46-mobile.js
  */
@@ -155,7 +164,7 @@ const keys = () => (existsSync(LOG34) ? readFileSync(LOG34, "utf-8") : "").split
 const tmuxOf = (id) => `hadron-${env.wsName}-${id}`;
 const tmux = (args) => env.tmux(args).trim();
 const SHOTS = process.env.M46_SHOTS || screenshotDir();
-const SHEET2 = process.env.M46_SHEET2 || SHOTS; // the 412 × 915 model-sheet screenshots (sheet2-*.png)
+const SHEET3 = process.env.M46_SHEET3 || SHOTS; // the 412 × 915 model-sheet screenshots (sheet3-*.png)
 const shot = (page, name) => page.screenshot({ path: join(SHOTS, `m46-${name}.png`) });
 const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
 
@@ -764,9 +773,9 @@ try {
   // installed CLIs); codex's model list on GET /api/workspace is stubbed: one 7-level model, one 5-level, a third
   // behind "More models"
   const CODEX_MODELS = [
-    { id: "gpt-6-astra", label: "Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persist"], defaultEffort: "high" },
-    { id: "gpt-5.6-sol", label: "Sol", efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "medium" },
-    { id: "gpt-5.5-mini", label: "Mini", efforts: ["low", "medium", "high"], defaultEffort: "low" },
+    { id: "gpt-9.9-astra", label: "Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persist"], defaultEffort: "high" },
+    { id: "gpt-9.8-sol", label: "Sol", efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "medium" },
+    { id: "gpt-9.7-luna", label: "Luna", efforts: ["low", "medium", "high"], defaultEffort: "low" },
   ];
   // codexDefaults (the server reads ~/.codex/config.toml) is stubbed too; wsDelays holds an answer back (the
   // list and defaults are taken when the request arrives, so a held answer is the older one)
@@ -799,16 +808,18 @@ try {
   const ast = await until(async () => ["idle", "done"].includes((await agentRec("alpha")).state), 8000);
   r.ok(ast, `alpha at its prompt before the pick (${(await agentRec("alpha")).state})`);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  r.ok((await texts(gheads)).join("|") === "Anthropic›|OpenAI›|Google›|Pi›" && await gheads.locator("svg.lg-claude").count() === 1 && await gheads.locator("svg.lg-codex").count() === 1, `four groups, Anthropic and OpenAI with their logos (${(await texts(gheads)).join(" / ")})`);
+  r.ok((await texts(gheads)).join("|") === "Anthropic›|OpenAI›|Google|Pi" && await gheads.locator("svg.lg-claude").count() === 1 && await gheads.locator("svg.lg-codex").count() === 1, `four groups, Anthropic and OpenAI with their logos, Google and Pi without a chevron (${(await texts(gheads)).join(" / ")})`);
+  r.ok(await head("google").getAttribute("aria-disabled") === "true" && await head("pi").getAttribute("aria-disabled") === "true" && await head("google").getAttribute("aria-expanded") === null && await head("anthropic").getAttribute("aria-disabled") === null && await head("google").evaluate((h) => +getComputedStyle(h).opacity < 0.8), "…Google and Pi (not a Pi agent) are dimmed placeholders, aria-disabled");
   r.ok((await openHeads.count()) === 1 && await head("anthropic").getAttribute("aria-expanded") === "true", "a claude agent: Anthropic is the one group open");
-  r.ok((await texts(sheetRows)).join("|") === "Fable|Opus✓|Sonnet|More models›", `Anthropic: Fable, Opus ✓, Sonnet, More models (${(await texts(sheetRows)).join(", ")})`);
+  r.ok((await texts(sheetRows)).join("|") === "Fable 5.2|Opus 5.5✓|Sonnet 5.6|More models›", `Anthropic: the versions, the current row named from the recorded id (claude-opus-5-5), More models (${(await texts(sheetRows)).join(", ")})`);
   r.ok(await page.locator("#sheet-body .sh-dim").count() === 0, "no description text under any model name");
+  await sleep(300); await page.screenshot({ path: `${SHEET3}/sheet3-anthropic.png` });
   const rowHs = await sheetRows.evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().height)));
   r.ok(rowHs.every((h) => h >= 44 && h < 60), `single-line rows of at least 44 px (${rowHs.join(",")})`);
   const effTops = await effBtns.evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().top)));
   r.ok((await texts(effBtns)).join("|") === "Low|Med|High|XHigh|Max" && new Set(effTops).size === 1, `claude's effort: one segmented row (${(await texts(effBtns)).join(" ")})`);
   await sheetRows.filter({ hasText: "More models" }).tap();
-  r.ok((await texts(sheetRows)).join("|") === "Fable|Opus✓|Sonnet|Fable · 1M|Opus · 1M|Sonnet · 1M|Haiku", `More models expands in place (${(await texts(sheetRows)).join(", ")})`);
+  r.ok((await texts(sheetRows)).join("|") === "Fable 5.2|Opus 5.5✓|Sonnet 5.6|Haiku 5.5", `More models expands in place, Haiku its only row (${(await texts(sheetRows)).join(", ")})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
   r.ok((await sheetRows.count()) === 4, "…for that opening only: the next one shows the first three again");
@@ -821,19 +832,18 @@ try {
   const e7 = await texts(effBtns), e7tops = await effBtns.evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().top)));
   r.ok(e7.join("|") === "Low|Med|High|XHigh|Max|Ultra|Persist" && new Set(e7tops).size === 1, `Astra highlighted: its 7 levels in one row (${e7.join(" ")})`);
   r.ok((await texts(page.locator("#sheet-body .sh-effort button.on"))).join() === "High" && (await texts(sheetRows))[0] === "Astra✓", "…its default (High) preselected, the row checked");
+  await sleep(300); await page.screenshot({ path: `${SHEET3}/sheet3-openai.png` });
   await sheetRows.filter({ hasText: "Sol" }).tap();
   r.ok((await texts(effBtns)).join("|") === "Low|Med|High|XHigh|Max" && (await texts(page.locator("#sheet-body .sh-effort button.on"))).join() === "Med", `Sol: the effort row follows it — 5 levels, Med preselected (${(await texts(effBtns)).join(" ")})`);
   await sheetRows.filter({ hasText: "More models" }).tap();
-  r.ok((await texts(sheetRows)).join("|") === "Astra|Sol✓|Mini", "…More models adds Mini");
-  await head("google").tap();
-  r.ok((await openHeads.count()) === 1 && (await gbody.textContent()) === "Not available yet" && (await sheetRows.count()) === 0, "Google: a dim \"Not available yet\", OpenAI closed");
-  await head("pi").tap();
-  r.ok((await openHeads.count()) === 1 && (await gbody.textContent()) === "Open a Pi agent to switch its model", "Pi on a claude agent: \"Open a Pi agent to switch its model\"");
-  await head("pi").tap();
+  r.ok((await texts(sheetRows)).join("|") === "Astra|Sol✓|Luna", "…More models adds Luna");
+  await head("google").tap({ force: true }); await head("pi").tap({ force: true }); await sleep(200);
+  r.ok((await openHeads.count()) === 1 && await head("openai").getAttribute("aria-expanded") === "true" && (await gbody.count()) === 1 && (await texts(sheetRows)).join("|") === "Astra|Sol✓|Luna", "a tap on Google or Pi does nothing: OpenAI stays open as it was");
+  await head("openai").tap();
   r.ok((await openHeads.count()) === 0 && (await gbody.count()) === 0, "…tapping the open group closes it");
   await head("anthropic").tap();
   const nMsg = reqs.length;
-  await sheetRows.filter({ hasText: /^Sonnet$/ }).tap();
+  await sheetRows.filter({ hasText: /^Sonnet 5\.6$/ }).tap();
   r.ok(await until(() => sheet.isHidden(), 3000) && /Switching…/.test(await mpill.textContent()), "a pick closes the sheet; the pill says Switching…");
   await sleep(800);
   const picks = reqs.slice(nMsg).filter((x) => x.p.endsWith("/message"));
@@ -847,55 +857,171 @@ try {
   r.ok(await head("openai").getAttribute("aria-expanded") === "true" && (await openHeads.count()) === 1, "a codex agent: OpenAI is the group open");
   r.ok(/^gpt/.test((await page.locator("#sheet-body .sh-cur").textContent()) || "") && /Switch in its terminal/.test(await gbody.textContent()) && (await page.locator("#sheet-body .sh-gbody button").count()) === 0, `…its current model and "Switch in its terminal", nothing to pick (${await gbody.textContent()})`);
   await head("anthropic").tap();
-  r.ok((await texts(sheetRows)).join("|") === "Claude", `…Anthropic offers the handoff to Claude (${(await texts(sheetRows)).join(" | ")})`);
+  r.ok((await texts(sheetRows)).join("|") === "Claude" && (await gbody.textContent()).startsWith("Switches this agent to Claude with your next message. A handoff carries the context over and takes a while."), `…Anthropic offers the handoff to Claude, with the notice (${(await gbody.textContent())})`);
   r.ok(await page.locator("#model svg.lg-codex").count() === 1 && await page.locator("#title svg.lg-codex").count() === 1, "…the OpenAI logo on the pill and the top bar");
-  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  const nCx = reqs.length, chip = page.locator("#hand-chip"), chipText = page.locator("#hand-chip .hand-text"), chipX = page.locator("#hand-chip .hand-x");
+  // (an ack, and the DELETE that tidies an earlier delivered outbox row, are not sends)
+  const sentSince = (from) => reqs.slice(from).filter((x) => !(x.m === "PATCH" && /ackRev/.test(x.b || "")) && !(x.m === "DELETE" && /\/outbox\//.test(x.p)));
+  await sheetRows.filter({ hasText: "Claude" }).tap();
+  r.ok(await until(() => sheet.isHidden(), 3000) && await until(() => chip.isVisible(), 3000) && (await chipText.textContent()) === "Next message → Claude" && (await mpill.textContent()) === "Claude" && await page.locator("#model svg.lg-claude").count() === 1, `the Claude row: the sheet closes, a pending target — chip and pill (${await chipText.textContent()} / ${await mpill.textContent()})`);
+  await chipX.tap();
+  r.ok(await until(() => chip.isHidden(), 3000) && /gpt/.test(await mpill.textContent()) && sentSince(nCx).length === 0, `…✕ clears it, nothing was sent (${sentSince(nCx).map((x) => x.p).join(" ")})`);
   r.ok(!reqs.slice(nMsg + 1).some((x) => x.p.endsWith("/message") && /\/(model|effort)/.test(x.b || "")), "no other /model or /effort was sent");
   await page.locator("#back").tap();
 
-  // ── hand off from the sheet: model + effort, confirm, ONE POST, refusal shown, success opens the peer (stubbed route) ──
-  let hoAnswer = null, hoN = 0;
+  // ── lazy handoff: a pick across vendors is a pending target; Send makes the handoff, then the message goes to the peer (stubbed routes) ──
+  let hoAnswer = null, hoN = 0, cxFail = false;
+  const cxMsg = [];
   await page.route("**/api/sessions/alpha/handoff", async (route) => { hoN++; await sleep(1200); return route.fulfill(hoAnswer); });
+  await page.route("**/api/sessions/cx/message", async (route) => {
+    const b = JSON.parse(route.request().postData()); cxMsg.push(b);
+    if (cxFail) return route.fulfill({ status: 409, json: { error: "test refusal" } });
+    return route.fulfill({ status: 200, json: { ok: true, entry: { id: b.requestId, text: b.text, at: now(), state: "handed", handedAt: now() } } });
+  });
   await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
   const openCodex = async (model) => {
     await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-    await head("openai").tap(); await until(async () => (await sheetRows.count()) >= 2, 4000);
+    if (await head("openai").getAttribute("aria-expanded") !== "true") await head("openai").tap();
+    await until(async () => (await sheetRows.count()) >= 1, 4000);
     if (model) await sheetRows.filter({ hasText: model }).tap();
   };
+  const sendErr = page.locator("#send-err"), hos = (from) => reqs.slice(from).filter((x) => x.p.endsWith("/handoff"));
+  const nHo = reqs.length;
   await openCodex("Sol");
   await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap();
-  const nHo = reqs.length;
-  hoAnswer = { status: 409, json: { error: "alpha is in the middle of a turn (test)" } };
+  r.ok((await gbody.textContent()).startsWith("Switches this agent to Codex with your next message. A handoff carries the context over and takes a while.") && (await page.locator("#sheet-body .sh-go").textContent()) === "Use Sol · High", `a highlighted codex model + effort: the notice and "Use Sol · High" (${await page.locator("#sheet-body .sh-go").textContent()})`);
   await page.locator("#sheet-body .sh-go").tap();
-  r.ok((await page.locator("#sheet-title").textContent()) === "Hand off to Codex · Sol · High?" && /^Codex gets a summary of this session — task, recent messages, changed files — not the full history\.$/.test(await page.locator("#sheet-body .sh-text").textContent()), `a highlighted codex model + effort opens the confirm step (${await page.locator("#sheet-title").textContent()})`);
-  r.ok(reqs.length === nHo, "…nothing is sent before Hand off");
-  const goBtn = page.locator("#sheet-body .sh-btn.primary"), noBtn = page.locator("#sheet-body .sh-btn:not(.primary)");
-  await goBtn.tap(); await goBtn.tap({ force: true }).catch(() => {});
-  r.ok(await goBtn.isDisabled() && await noBtn.isDisabled(), "…both buttons disabled while the POST is in flight");
-  r.ok(await until(async () => (await page.locator("#sheet-body .sh-err").textContent()) === "alpha is in the middle of a turn (test)", 4000), "a refusal shows the server's error in the sheet");
-  const hos = reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"));
-  r.ok(hos.length === 1 && hoN === 1 && hos[0].p === "/api/sessions/alpha/handoff" && hos[0].b === JSON.stringify({ to: "codex", model: "gpt-5.6-sol", effort: "high" }), `exactly one POST /handoff {to: codex, model: gpt-5.6-sol, effort: high} (${hos.map((x) => x.b).join(" ")})`);
-  r.ok(await goBtn.isEnabled() && await sheet.isVisible() && new URL(page.url()).hash === "#alpha", "…the buttons come back, the sheet stays, nothing opened");
-  await noBtn.tap();
-  r.ok(await until(() => sheet.isHidden(), 3000) && new URL(page.url()).hash === "#alpha", "Cancel closes it on alpha");
-  await openCodex("Astra");
+  r.ok(await until(() => sheet.isHidden(), 3000) && await until(() => chip.isVisible(), 3000) && (await chipText.textContent()) === "Next message → Codex · Sol · High" && await chip.locator("svg.lg-codex").count() === 1, `…the sheet closes, the chip names the target (${await chipText.textContent()})`);
+  r.ok((await mpill.textContent()) === "Sol · High" && await page.locator("#model svg.lg-codex").count() === 1, `…the pill shows the target with the OpenAI logo (${await mpill.textContent()})`);
+  await sleep(800);
+  r.ok(sentSince(nHo).length === 0 && hoN === 0, `…and nothing but GETs was sent (${sentSince(nHo).map((x) => x.p).join(" ")})`);
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  r.ok(await head("openai").getAttribute("aria-expanded") === "true" && (await texts(sheetRows)).join("|") === "Astra|Sol✓|More models›" && (await texts(page.locator("#sheet-body .sh-effort button.on"))).join() === "High", `the sheet reopens on the target: OpenAI, Sol checked, High (${(await texts(sheetRows)).join(", ")})`);
+  await head("anthropic").tap();
+  await sheetRows.filter({ hasText: "Fable 5.2" }).tap();
+  r.ok(await until(() => sheet.isHidden(), 3000) && await until(() => chip.isHidden(), 3000) && !/Sol/.test(await mpill.textContent()) && await page.locator("#model svg.lg-claude").count() === 1, `a Claude row clears the target (${await mpill.textContent()})`);
+  await sleep(800);
+  r.ok(sentSince(nHo).length === 0, `…still nothing sent, no /model either (${sentSince(nHo).map((x) => x.p + " " + x.b).join(" ")})`);
+  await openCodex("Sol"); await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap(); await page.locator("#sheet-body .sh-go").tap();
+  r.ok(await until(() => chip.isVisible(), 3000), "a codex target again");
+  await page.locator("#input").fill("hello codex");
+  const lsBefore = await page.evaluate(() => localStorage.getItem("hadron-m-handoff-alpha"));
+  await sleep(300); await page.screenshot({ path: `${SHEET3}/sheet3-pending.png` });
+  await page.reload(); await until(() => page.locator("#conv-screen").isVisible(), 5000);
+  r.ok(await until(async () => await chip.isVisible() && (await chipText.textContent()) === "Next message → Codex · Sol · High" && (await page.locator("#input").inputValue()) === "hello codex", 5000), `a reload keeps the chip and the text (${await chip.innerText()} / ${await page.locator("#input").inputValue()} / ${lsBefore} → ${await page.evaluate(() => localStorage.getItem("hadron-m-handoff-alpha"))})`);
+  // alpha working: Send waits for the turn
+  wire = (j) => { for (const s of j) if (s.id === "alpha") s.state = "working"; return j; };
+  const seText = sendErr.locator(".se-text"), seBtn = (name) => sendErr.locator("button", { hasText: name });
+  r.ok(await until(async () => await page.locator("#send").isDisabled() && (await seText.textContent()) === "Claude is working — the switch to Codex waits for the turn to end" && await seBtn("Stop and switch").isVisible(), 6000), `while alpha works Send is disabled, with the reason and "Stop and switch" (${await sendErr.textContent()})`);
+  wire = (j) => j;
+  r.ok(await until(async () => !(await page.locator("#send").isDisabled()) && await sendErr.isHidden(), 6000), "…enabled again once the turn is over");
+  // a refused handoff: nothing sent, text and chip kept
+  hoAnswer = { status: 409, json: { error: "alpha is in the middle of a turn (test)" } };
+  await page.locator("#send").tap();
+  r.ok(await until(async () => (await seText.textContent()) === "Handing off to Codex…" && (await page.locator("#pending .pend .bubble").last().textContent()) === "hello codex" && (await page.locator("#input").inputValue()) === "", 1000), `while /handoff is in flight: "Handing off to Codex…" and the message as a pending row (${await sendErr.textContent()})`);
+  r.ok(await until(async () => (await sendErr.textContent()) === "Handoff not done — alpha is in the middle of a turn (test)", 5000), `a refused handoff says so (${await sendErr.textContent()})`);
+  r.ok(hos(nHo).length === 1 && hos(nHo)[0].p === "/api/sessions/alpha/handoff" && hos(nHo)[0].b === JSON.stringify({ to: "codex", model: "gpt-9.8-sol", effort: "high" }), `…exactly one POST /handoff {to: codex, model: gpt-9.8-sol, effort: high} (${hos(nHo).map((x) => x.b).join(" ")})`);
+  r.ok((await page.locator("#input").inputValue()) === "hello codex" && await chip.isVisible() && cxMsg.length === 0 && !reqs.slice(nHo).some((x) => x.p.endsWith("/message")) && new URL(page.url()).hash === "#alpha", `…the text and the chip stay, no message was sent, still on alpha (${JSON.stringify(await page.locator("#input").inputValue())} / ${await chip.isVisible()} / ${cxMsg.length} / ${page.url()})`);
+  // the handoff taken but the message refused: the peer opens with the text in its composer
   hoAnswer = { status: 201, json: { ok: true, peer: await agentRec("cx"), created: false } };
-  await page.locator("#sheet-body .sh-go").tap(); await goBtn.tap();
-  r.ok(await until(() => new URL(page.url()).hash === "#cx" && sheet.isHidden(), 5000), "success opens the peer's conversation");
-  const hos2 = reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"));
-  r.ok(hos2.length === 2 && hos2[1].b === JSON.stringify({ to: "codex", model: "gpt-6-astra", effort: "high" }), `…one more POST, Astra at its default effort (${hos2[1]?.b})`);
+  cxFail = true;
+  await page.locator("#send").tap();
+  r.ok(await until(() => new URL(page.url()).hash === "#cx", 6000) && await until(async () => (await sendErr.textContent()) === "Not sent to Codex — test refusal", 4000) && (await page.locator("#input").inputValue()) === "hello codex", `a refused message after the handoff: on the peer, the text in its composer (${await sendErr.textContent()})`);
+  r.ok(cxMsg.length === 1 && hos(nHo).length === 2 && !reqs.slice(nHo).some((x) => x.p === "/api/sessions/alpha/message"), "…one message POST, to the peer, none to alpha");
+  await page.locator("#input").fill("");
+  await page.goBack(); await until(() => new URL(page.url()).hash === "#alpha", 3000);
+  r.ok(await chip.isHidden() && (await page.locator("#input").inputValue()) === "" && await page.evaluate(() => localStorage.getItem("hadron-m-handoff-alpha")) === null, "…the target is cleared on alpha, its composer empty");
+  // the full success: one handoff, one message to the peer, the peer's conversation
+  cxFail = false;
+  await openCodex("Astra"); await page.locator("#sheet-body .sh-go").tap(); await until(() => chip.isVisible(), 3000);
+  await page.locator("#input").fill("hello again");
+  const nOk = reqs.length, nCxMsg = cxMsg.length;
+  await page.locator("#send").tap();
+  r.ok(await until(() => new URL(page.url()).hash === "#cx", 6000), "Send with a target opens the peer's conversation");
+  r.ok(await until(() => cxMsg.length === nCxMsg + 1, 4000) && hos(nOk).length === 1 && hos(nOk)[0].b === JSON.stringify({ to: "codex", model: "gpt-9.9-astra", effort: "high" }), `…one POST /handoff, Astra at its default effort (${hos(nOk).map((x) => x.b).join(" ")})`);
+  const m1 = cxMsg[cxMsg.length - 1], hoOrder = reqs.slice(nOk).filter((x) => /\/(handoff|message)$/.test(x.p)).map((x) => x.p);
+  r.ok(m1.text === "hello again" && m1.when === "auto" && m1.requestId && hoOrder.join(" ") === "/api/sessions/alpha/handoff /api/sessions/cx/message", `…then one outbox POST to the peer (${hoOrder.join(" ")})`);
+  r.ok((await page.locator("#input").inputValue()) === "" && await chip.isHidden(), "…its composer empty, no chip on the peer");
   await page.goBack();
-  r.ok(await until(() => new URL(page.url()).hash === "#alpha" && sheet.isHidden(), 3000), "…Back returns to the agent handed from");
-  // codex's list unavailable: a dim line and a plain Codex row that sends no model
+  r.ok(await until(() => new URL(page.url()).hash === "#alpha" && chip.isHidden(), 3000), "…Back returns to alpha, the target gone");
+  // the peer does not come up: "Starting Codex…" while our message waits behind the handoff, then the error with Retry / Back
+  let cxQueued = false, cxStartErr = null;
+  const cxDel = [];
+  await page.route("**/api/sessions/cx/outbox/*", (route) => { if (route.request().method() !== "DELETE") return route.continue(); cxDel.push(route.request().url()); return route.fulfill({ json: { ok: true, removed: "queued" } }); });
+  wire = (j) => {
+    for (const s of j) if (s.id === "cx" && cxQueued) {
+      const b = cxMsg[cxMsg.length - 1];
+      s.outbox = [{ id: b.requestId, text: b.text, at: now(), state: "queued", deviceId: b.deviceId }];
+      s.handoff = { peer: "alpha", dir: "in", at: now(), pending: !cxStartErr, ...(cxStartErr ? { error: cxStartErr } : {}) };
+    }
+    return j;
+  };
+  await page.unroute("**/api/sessions/cx/message");
+  await page.route("**/api/sessions/cx/message", async (route) => {
+    const b = JSON.parse(route.request().postData()); cxMsg.push(b); cxQueued = true;
+    return route.fulfill({ status: 202, json: { ok: true, queued: true, entry: { id: b.requestId, text: b.text, at: now(), state: "queued", deviceId: b.deviceId } } });
+  });
+  hoAnswer = { status: 201, json: { ok: true, peer: await agentRec("cx"), created: false } };
+  await openCodex("Sol"); await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap(); await page.locator("#sheet-body .sh-go").tap(); await until(() => chip.isVisible(), 3000);
+  await page.locator("#input").fill("start please");
+  const nStart = reqs.length;
+  await page.locator("#send").tap();
+  r.ok(await until(() => new URL(page.url()).hash === "#cx", 6000) && await until(async () => (await seText.textContent()) === "Starting Codex…" && (await page.locator("#pending .pend .bubble").last().textContent()) === "start please", 6000), `the peer opens with "Starting Codex…" and the message as a pending row (${await sendErr.textContent()})`);
+  cxStartErr = "codex never came up (test)";
+  r.ok(await until(async () => (await seText.textContent()) === "Codex did not start — codex never came up (test)" && await seBtn("Retry").isVisible() && await seBtn("Back to Claude").isVisible(), 8000), `the peer's handoff.error: "Codex did not start — …" with Retry and Back to Claude (${await sendErr.textContent()})`);
+  await seBtn("Retry").tap();
+  r.ok(await until(() => hos(nStart).length === 2, 5000) && hos(nStart)[1].b === JSON.stringify({ to: "codex", model: "gpt-9.8-sol", effort: "high" }) && new URL(page.url()).hash === "#cx", `Retry → one more POST /handoff with the same body, still on the peer (${hos(nStart).map((x) => x.b).join(" ")})`);
+  const nBack = reqs.length;
+  await seBtn("Back to Claude").tap();
+  r.ok(await until(() => new URL(page.url()).hash === "#alpha", 5000) && await until(async () => (await page.locator("#input").inputValue()) === "start please", 3000) && await chip.isHidden(), `Back to Claude: on alpha, the text in its composer, no target (${await page.locator("#input").inputValue()})`);
+  const unpark = reqs.slice(nBack).filter((x) => x.m === "PATCH" && x.p === "/api/sessions/alpha");
+  r.ok(unpark.length === 1 && unpark[0].b === JSON.stringify({ parked: false }) && cxDel.length === 1 && cxDel[0].endsWith(`/outbox/${cxMsg[cxMsg.length - 1].requestId}`) && hos(nBack).length === 0, `…alpha unparked (PATCH {parked:false}), our queued message DELETEd on the peer, no handoff (${unpark.map((x) => x.b).join(" ")} / ${cxDel.length})`);
+  wire = (j) => j; cxQueued = false; cxStartErr = null;
+  await page.locator("#input").fill("");
+  await page.unroute("**/api/sessions/cx/message");
+  await page.route("**/api/sessions/cx/message", async (route) => {
+    const b = JSON.parse(route.request().postData()); cxMsg.push(b);
+    return route.fulfill({ status: 200, json: { ok: true, entry: { id: b.requestId, text: b.text, at: now(), state: "handed", handedAt: now() } } });
+  });
+  // Stop and switch: one /interrupt, then (once alpha left working) the handoff and the message to the peer; an interrupt refused → nothing more
+  let intAnswer = null, alphaWorking = true;
+  await page.route("**/api/sessions/alpha/interrupt", (route) => { if (intAnswer.status === 200) setTimeout(() => { alphaWorking = false; }, 1500); return route.fulfill(intAnswer); });
+  wire = (j) => { for (const s of j) if (s.id === "alpha" && alphaWorking) s.state = "working"; return j; };
+  await openCodex("Sol"); await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap(); await page.locator("#sheet-body .sh-go").tap(); await until(() => chip.isVisible(), 3000);
+  await page.locator("#input").fill("switch now");
+  await until(() => seBtn("Stop and switch").isVisible(), 6000);
+  intAnswer = { status: 409, json: { error: "no running turn (test)" } };
+  const nInt = reqs.length;
+  await seBtn("Stop and switch").tap();
+  r.ok(await until(async () => (await seText.textContent()) === "Not stopped — no running turn (test)", 5000) && await page.locator("#send").isDisabled(), `an interrupt refused: "Not stopped — …", Send still disabled (${await sendErr.textContent()})`);
+  await sleep(800);
+  r.ok(reqs.slice(nInt).filter((x) => x.p.endsWith("/interrupt")).length === 1 && hos(nInt).length === 0 && new URL(page.url()).hash === "#alpha", "…one /interrupt, no handoff, still on alpha");
+  intAnswer = { status: 200, json: { ok: true } };
+  r.ok(await seBtn("Stop and switch").isVisible(), "…the button stays to try again");
+  const nSw = reqs.length, nSwMsg = cxMsg.length;
+  await seBtn("Stop and switch").tap();
+  r.ok(await until(() => new URL(page.url()).hash === "#cx", 20000) && await until(() => cxMsg.length === nSwMsg + 1, 5000), "Stop and switch → the peer's conversation once alpha stopped");
+  const swOrder = reqs.slice(nSw).filter((x) => /\/(interrupt|handoff|message)$/.test(x.p)).map((x) => x.p);
+  r.ok(swOrder.join(" ") === "/api/sessions/alpha/interrupt /api/sessions/alpha/handoff /api/sessions/cx/message" && cxMsg[cxMsg.length - 1].text === "switch now", `…one /interrupt, then /handoff, then the message to the peer (${swOrder.join(" ")})`);
+  await page.unroute("**/api/sessions/alpha/interrupt"); await page.unroute("**/api/sessions/cx/outbox/*");
+  wire = (j) => j;
+  await page.goBack(); await until(() => new URL(page.url()).hash === "#alpha", 3000);
+  // codex's list unavailable: a dim line and a plain Codex row whose target sends no model
   codexList = [];
   await openCodex(null);
-  r.ok(await until(async () => /^Codex model list unavailable/.test((await gbody.textContent()) || ""), 4000) && (await texts(sheetRows)).join("|") === "Codex", `an empty codex list: "Codex model list unavailable" + a plain Codex row (${await gbody.textContent()})`);
+  r.ok(await until(async () => /Codex model list unavailable/.test((await gbody.textContent()) || ""), 4000) && (await texts(sheetRows)).join("|") === "Codex", `an empty codex list: "Codex model list unavailable" + a plain Codex row (${await gbody.textContent()})`);
   hoAnswer = { status: 409, json: { error: "test" } };
-  await sheetRows.filter({ hasText: "Codex" }).tap(); await goBtn.tap();
-  r.ok(await until(() => reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff")).length === 3, 4000) && reqs.slice(nHo).filter((x) => x.p.endsWith("/handoff"))[2].b === JSON.stringify({ to: "codex" }), "…which posts {to: codex}");
-  await noBtn.tap(); await until(() => sheet.isHidden(), 3000);
+  await sheetRows.filter({ hasText: "Codex" }).tap();
+  r.ok(await until(() => chip.isVisible(), 3000) && (await chipText.textContent()) === "Next message → Codex", `…a target "Codex" (${await chipText.textContent()})`);
+  await page.locator("#input").fill("x");
+  const nPlain = reqs.length;
+  await page.locator("#send").tap();
+  r.ok(await until(() => hos(nPlain).length === 1, 4000) && hos(nPlain)[0].b === JSON.stringify({ to: "codex" }), `…which posts {to: codex} (${hos(nPlain).map((x) => x.b).join(" ")})`);
+  await until(() => sendErr.isVisible(), 4000);
+  await chipX.tap(); await page.locator("#input").fill("");
   codexList = CODEX_MODELS;
   await page.unroute("**/api/sessions/alpha/handoff");
+  await page.unroute("**/api/sessions/cx/message");
   // a Pi agent (beta rewritten on the wire) with Hadron's extension connected; "Astra" is offered by two providers
   let piModel = { provider: "openai", id: "gpt-6-astra" };
   wire = (j) => { for (const s of j) if (s.id === "beta") Object.assign(s, { backend: "pi", piControl: { connected: true, models: [{ provider: "anthropic", id: "claude-opus-5-5", name: "Opus 5.5" }, { provider: "openai", id: "gpt-6-astra", name: "Astra" }, { provider: "google", id: "gemini-4", name: "Gemini 4" }, { provider: "openrouter", id: "gpt-6-astra", name: "Astra" }], model: piModel, thinking: "medium", levels: ["off", "minimal", "low", "medium", "high", "xhigh"] } }); return j; };
@@ -975,17 +1101,23 @@ try {
   r.ok(await until(async () => (await texts(sheetRows)).join("|") === "Astra|Sol|More models›", 4000), `a codex peer that is not running: the model rows (${(await texts(sheetRows)).join(" | ")})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await page.goBack(); await until(async () => new URL(page.url()).hash === "#cx", 5000);
-  link({ parked: true, handoffPeers: [{ backend: "codex", id: "cx", running: true, model: "gpt-5.6-sol", effort: "high" }] }, { parked: true });
+  link({ parked: true, handoffPeers: [{ backend: "codex", id: "cx", running: true, model: "gpt-9.8-sol", effort: "high" }] }, { parked: true });
   let liveHo = null;
   await page.route("**/api/sessions/alpha/handoff", (route) => { liveHo = route.request().postData(); return route.fulfill({ status: 409, json: { error: "test" } }); });
   await from.tap(); await until(async () => new URL(page.url()).hash === "#alpha", 5000);
   await openCodex(null);
   await sleep(1000);
   r.ok((await texts(sheetRows)).join("|") === "Codex · Sol · High" && (await effBtns.count()) === 0, `a running codex peer (parked on the record) is one row with its model and effort (${(await texts(sheetRows)).join(" | ")})`);
-  await sheetRows.filter({ hasText: "Codex · Sol" }).tap(); await goBtn.tap();
-  r.ok(await until(() => liveHo !== null, 4000) && liveHo === JSON.stringify({ to: "codex" }), `…its POST /handoff carries no model (${liveHo})`);
-  await page.unroute("**/api/sessions/alpha/handoff");
+  await sheetRows.filter({ hasText: "Codex · Sol" }).tap();
+  r.ok(await until(() => sheet.isHidden(), 3000) && await until(() => chip.isVisible(), 3000) && (await chipText.textContent()) === "Next message → Codex · Sol · High" && liveHo === null, `…a tap makes it the target, naming its model and effort (${await chipText.textContent()})`);
+  await openCodex(null);
+  r.ok((await texts(sheetRows)).join("|") === "Codex · Sol · High✓", `…checked when the sheet reopens (${(await texts(sheetRows)).join(" | ")})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await page.locator("#input").fill("to the running peer"); await page.locator("#send").tap();
+  r.ok(await until(() => liveHo !== null, 4000) && liveHo === JSON.stringify({ to: "codex" }), `…its POST /handoff carries no model (${liveHo})`);
+  await until(() => sendErr.isVisible(), 4000);
+  await chipX.tap(); await page.locator("#input").fill("");
+  await page.unroute("**/api/sessions/alpha/handoff");
 
   // ── the sheet follows the polls; a selection under "More models" shows; codex effort preselection ──
   let alphaPatch = {}, convPatch = null;
@@ -1004,23 +1136,22 @@ try {
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
   r.ok((await effBtns.count()) === 5 && (await onBtn.count()) === 0, "claude's effort not known: no level marked");
   convPatch = { model: "claude-haiku-4-5", effort: "xhigh" };
-  r.ok(await rowsAre("Fable|Opus|Sonnet|Haiku✓|More models›") && await until(async () => (await texts(onBtn)).join() === "XHigh", 3000), `the open sheet follows the conversation: Haiku (behind More models) shows checked, XHigh marked (${(await texts(sheetRows)).join(", ")} / ${(await texts(onBtn)).join()})`);
+  r.ok(await rowsAre("Fable 5.2|Opus 5.6|Sonnet 5.6|Haiku 4.5✓|More models›") && await until(async () => (await texts(onBtn)).join() === "XHigh", 3000), `the open sheet follows the conversation: Haiku (behind More models) shows checked, XHigh marked (${(await texts(sheetRows)).join(", ")} / ${(await texts(onBtn)).join()})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  r.ok((await texts(sheetRows)).join("|") === "Fable|Opus|Sonnet|Haiku✓|More models›" && (await texts(onBtn)).join() === "XHigh", `…and so when the sheet opens (${(await texts(sheetRows)).join(", ")})`);
-  await sleep(300); await page.screenshot({ path: `${SHEET2}/sheet2-anthropic.png` });
+  r.ok((await texts(sheetRows)).join("|") === "Fable 5.2|Opus 5.6|Sonnet 5.6|Haiku 4.5✓|More models›" && (await texts(onBtn)).join() === "XHigh", `…and so when the sheet opens (${(await texts(sheetRows)).join(", ")})`);
   await sheetRows.filter({ hasText: "More models" }).tap();
-  r.ok((await texts(sheetRows)).join("|") === "Fable|Opus|Sonnet|Fable · 1M|Opus · 1M|Sonnet · 1M|Haiku✓", `…More models lists it once, in its place (${(await texts(sheetRows)).join(", ")})`);
+  r.ok((await texts(sheetRows)).join("|") === "Fable 5.2|Opus 5.6|Sonnet 5.6|Haiku 4.5✓", `…More models lists it once, named from the recorded id, in its place (${(await texts(sheetRows)).join(", ")})`);
   alphaPatch = { state: "working" };
   r.ok(await until(async () => (await shNote.count()) === 1 && (await shNote.textContent()) === "Claude is working — switch once the turn is over", 5000), `alpha starts a turn while the sheet is open: the sheet says so (${await gbody.textContent()})`);
-  r.ok((await sheetRows.count()) === 7 && (await sheetRows.evaluateAll((bs) => bs.every((b) => b.disabled))) && await head("anthropic").getAttribute("aria-expanded") === "true", "…rows disabled, More models still expanded, Anthropic still open");
+  r.ok((await sheetRows.count()) === 4 && (await sheetRows.evaluateAll((bs) => bs.every((b) => b.disabled))) && await head("anthropic").getAttribute("aria-expanded") === "true", "…rows disabled, More models still expanded, Anthropic still open");
   alphaPatch = {};
   r.ok(await until(async () => (await shNote.count()) === 0 && !(await sheetRows.first().isDisabled()), 5000), "…and the turn's end takes the note away");
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   convPatch = { model: "claude-opus-5-5[1m]", effort: "high" };
-  await until(async () => (await mpill.textContent()) === "Opus 5.5 (1M context) · High", 6000);
+  await until(async () => (await mpill.textContent()) === "Opus 5.5 · High", 6000);
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
-  r.ok((await texts(sheetRows)).join("|") === "Fable|Opus|Sonnet|Opus · 1M✓|More models›" && (await texts(onBtn)).join() === "High", `a [1m] model shows checked when the sheet opens, its effort marked (${(await texts(sheetRows)).join(", ")} / ${(await texts(onBtn)).join()})`);
+  r.ok((await texts(sheetRows)).join("|") === "Fable 5.2|Opus 5.5✓|Sonnet 5.6|More models›" && (await texts(onBtn)).join() === "High", `a [1m] model checks its family's row (no 1M rows; pill "Opus 5.5 · High") when the sheet opens, its effort marked (${(await texts(sheetRows)).join(", ")} / ${(await texts(onBtn)).join()})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   convPatch = null;
   // codex: re-tapping the highlighted model keeps the effort; a redraw keeps highlight and effort
@@ -1034,18 +1165,18 @@ try {
   await markBody(); alphaPatch = { handoffPeers: [{ backend: "codex", id: "cx", running: false, model: null }] };
   await until(redrawn, 5000);
   await sheetRows.filter({ hasText: "Astra" }).tap();
-  alphaPatch = { handoffPeers: [{ backend: "codex", id: "cx", running: true, model: "gpt-5.6-sol", effort: "high" }] };
+  alphaPatch = { handoffPeers: [{ backend: "codex", id: "cx", running: true, model: "gpt-9.8-sol", effort: "high" }] };
   r.ok(await rowsAre("Codex · Sol · High") && (await effBtns.count()) === 0, `a codex peer starts running while the sheet is open: one row (${(await texts(sheetRows)).join(" | ")})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   // preselection: config.toml's model and effort (stubbed codexDefaults), then a peer's stored effort
-  alphaPatch = {}; codexDefs = { model: "gpt-5.5-mini", effort: "xhigh" };
+  alphaPatch = {}; codexDefs = { model: "gpt-9.7-luna", effort: "xhigh" };
   await sleep(1500);
   await openCodex(null);
-  r.ok(await rowsAre("Astra|Sol|Mini✓|More models›") && (await texts(onBtn)).join() === "Low", `config.toml's model (behind More models) shows highlighted; it has no xhigh, so its default Low (${(await texts(sheetRows)).join(", ")} / ${(await texts(onBtn)).join()})`);
+  r.ok(await rowsAre("Astra|Sol|Luna✓|More models›") && (await texts(onBtn)).join() === "Low", `config.toml's model (behind More models) shows highlighted; it has no xhigh, so its default Low (${(await texts(sheetRows)).join(", ")} / ${(await texts(onBtn)).join()})`);
   await sheetRows.filter({ hasText: "Sol" }).tap();
   r.ok((await texts(onBtn)).join() === "XHigh", `…Sol takes config.toml's xhigh over its default (${(await texts(onBtn)).join()})`);
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
-  alphaPatch = { handoffPeers: [{ backend: "codex", id: "cx", running: false, model: "gpt-5.6-sol", effort: "max" }] };
+  alphaPatch = { handoffPeers: [{ backend: "codex", id: "cx", running: false, model: "gpt-9.8-sol", effort: "max" }] };
   await sleep(1500);
   await openCodex(null);
   r.ok(await rowsAre("Astra|Sol✓|More models›") && (await texts(onBtn)).join() === "Max", `a stopped codex peer's stored model and effort come first (${(await texts(sheetRows)).join(", ")} / ${(await texts(onBtn)).join()})`);
@@ -1062,8 +1193,8 @@ try {
   r.ok((await texts(onBtn)).join() === "Persist", "a level of the list shown so far is chosen");
   r.ok(await until(async () => (await texts(effBtns)).join("|") === "Low|Med|High" && (await texts(onBtn)).join() === "Med", 5000), `the fresher list lacks it: the model's default is marked (${(await texts(effBtns)).join(" ")} / ${(await texts(onBtn)).join()})`);
   await page.locator("#sheet-body .sh-go").tap();
-  r.ok((await page.locator("#sheet-title").textContent()) === "Hand off to Codex · Astra · Med?", `…and is what the handoff would send (${await page.locator("#sheet-title").textContent()})`);
-  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  r.ok(await until(() => chip.isVisible(), 3000) && (await chipText.textContent()) === "Next message → Codex · Astra · Med", `…and is what the target holds (${await chipText.textContent()})`);
+  await chipX.tap(); await until(() => chip.isHidden(), 3000);
   // an older /api/workspace answer never replaces a newer one
   codexList = [{ id: "gpt-old", label: "Old", efforts: ["low"], defaultEffort: "low" }]; wsDelays = [3000];
   await mpill.tap(); await until(() => sheet.isVisible(), 3000); await head("openai").tap();
@@ -1174,11 +1305,11 @@ try {
   await sleep(200); await page.screenshot({ path: `${SHOTS}/sheet-openai.png` });
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   // a 10-level model: the row scrolls sideways, every level can be tapped
-  const WIDE = { id: "gpt-wide", label: "Wide", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persist", "deep", "deeper", "deepest"], defaultEffort: "high" };
-  codexList = [...CODEX_MODELS, WIDE]; codexDefs = { model: "gpt-wide", effort: null };
+  const WIDE = { id: "gpt-0.1-testwide", label: "GPT-0.1 Testwide", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persist", "deep", "deeper", "deepest"], defaultEffort: "high" };
+  codexList = [...CODEX_MODELS, WIDE]; codexDefs = { model: "gpt-0.1-testwide", effort: null };
   await mpill.tap(); await until(() => sheet.isVisible(), 3000);
   await head("openai").tap();
-  r.ok(await rowsAre("Astra|Sol|Wide✓|More models›") && (await effBtns.count()) === 10, `360 px: a 10-level model, highlighted from config.toml (${(await texts(sheetRows)).join(", ")})`);
+  r.ok(await rowsAre("Astra|Sol|GPT-0.1 Testwide✓|More models›") && (await effBtns.count()) === 10, `360 px: a 10-level model, highlighted from config.toml (${(await texts(sheetRows)).join(", ")})`);
   const seg10 = page.locator("#sheet-body .sh-effort");
   const sx = await seg10.evaluate((x) => ({ ox: getComputedStyle(x).overflowX, sw: x.scrollWidth, cw: x.clientWidth }));
   const t10 = await effBtns.evaluateAll((bs) => bs.map((b) => Math.round(b.getBoundingClientRect().top)));
@@ -1189,7 +1320,6 @@ try {
   await page.setViewportSize({ width: 412, height: 915 }); await sleep(300);
   await seg10.evaluate((x) => { x.scrollLeft = 0; });
   await page.locator('#sheet-body .sh-effort button[data-e="high"]').tap(); await seg10.evaluate((x) => { x.scrollLeft = 0; }); await sleep(200);
-  await page.screenshot({ path: `${SHEET2}/sheet2-openai.png` });
   await page.setViewportSize({ width: 360, height: 780 });
   await page.goBack(); await until(() => sheet.isHidden(), 3000);
   codexList = CODEX_MODELS; codexDefs = NODEF;

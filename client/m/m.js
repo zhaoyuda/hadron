@@ -177,7 +177,7 @@ async function pollSessions() {
     sessionsFrom = from; ok("s");
   } catch { fail("s"); }
   renderList();
-  if (openId) { renderChrome(); syncPending(); renderCard(); maybeAck(); }
+  if (openId) { renderHandChip(); renderChrome(); syncPending(); renderCard(); maybeAck(); }
   modelSheetTick();
 }
 function ok(k) { health[k] = 0; lastOk = Date.now(); if (!health.s && !health.c) authLost = false; renderOffline(); }
@@ -589,7 +589,9 @@ function renderSendStop() {
   $("stop").hidden = !canStop(sess(openId)); $("stop").disabled = stopping;
   const atts = attsOf(openId), ready = atts.some((a) => a.state === "done");
   $("send").hidden = !$("stop").hidden && !input.value.trim() && !ready;
-  $("send").disabled = (!input.value.trim() && !ready) || atts.some((a) => a.state === "up" || a.state === "failed"); // an upload in flight, or a failed one not yet removed, holds Send
+  $("send").disabled = (!input.value.trim() && !ready) || atts.some((a) => a.state === "up" || a.state === "failed") // an upload in flight, or a failed one not yet removed, holds Send
+    || handing?.agent === openId || stopSw === openId || handWaits(sess(openId)); // a handoff in flight, or a target waiting for the source's turn to end
+  renderSendErr();
 }
 for (const id of ["send", "stop"]) $(id).addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard up
 $("send").addEventListener("click", () => { if (!composing) send(); }); // mid-composition the text is not committed: the tap is ignored
@@ -673,6 +675,9 @@ function send() {
   const agent = openId, paths = attsOf(agent).filter((a) => a.state === "done").map((a) => a.path);
   const text = [input.value.replace(/\s+$/, ""), ...paths].filter((x) => x.trim()).join("\n"); // attached files as bare paths, one per line
   if (!text) return;
+  sendErr = null;
+  const t = handTarget(sess(agent));
+  if (t) { handSend(agent, t, text); return; }
   clearAtts(agent);
   const row = { id: newId(), text, at: new Date().toISOString(), state: "sending", ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : null, t: Date.now() };
   rowsOf(agent).push(row); savePending(agent); // kept before the composer is cleared
@@ -680,6 +685,174 @@ function send() {
   try { localStorage.removeItem(draftKey(agent)); } catch {}
   renderSendStop();
   post(agent, row);
+}
+// ── the pending handoff target (this device, per agent) ──
+// A model of another vendor picked in the sheet sends nothing: it becomes the
+// target of the agent's next message, {to, model?, effort?, label?}, kept in
+// localStorage. Send makes the handoff first (ONE POST /handoff), then hands the
+// typed text to the peer through its outbox and opens the peer's conversation.
+// A target is dropped once the agent runs its backend already, or the target
+// is no longer offered (handoffTo, codex's model list).
+const handKey = (id) => `hadron-m-handoff-${id}`;
+let handing = null; // { agent, text, to } — the handoff POST in flight
+let stopSw = null; // the agent being stopped for "Stop and switch"
+let sendErr = null; // { agent, text } — what the last send could not do
+// A handoff made from here, by peer id: the peer's progress line and its way out.
+//   { src, req, to, rowId, text }
+const flows = new Map();
+function handTarget(s) {
+  if (!s) return null;
+  const t = store.get(handKey(s.id));
+  if (!t || typeof t !== "object" || typeof t.to !== "string") return null;
+  const ms = codexModels;
+  const gone = backendOf(s) === t.to || (Array.isArray(s.handoffTo) && !s.handoffTo.includes(t.to))
+    || (t.model && Array.isArray(ms) && ms.length && !ms.some((m) => m.id === t.model));
+  if (gone) { store.set(handKey(s.id), null); return null; }
+  return t;
+}
+// "Codex · Astra · High" (the chip), "Astra · High" (the pill)
+const handParts = (t) => [t.label, t.effort && (EFF[t.effort] || cap(t.effort))].filter(Boolean);
+const handName = (t) => [PROG[t.to] || t.to, ...handParts(t)].join(" · ");
+const handWaits = (s) => !!s && s.state === "working" && !!handTarget(s);
+const handReq = (t) => ({ to: t.to, ...(t.model ? { model: t.model } : {}), ...(t.model && t.effort ? { effort: t.effort } : {}) });
+function setHand(id, t) {
+  store.set(handKey(id), t || null);
+  if (id === openId) { sendErr = null; renderHandChip(); renderPill(); renderSendStop(); }
+}
+function renderHandChip() {
+  const c = $("hand-chip"), t = handTarget(sess(openId)), sig = t ? JSON.stringify(t) : "";
+  c.hidden = !t;
+  if (c._sig === sig) return;
+  c._sig = sig; c.replaceChildren();
+  if (!t) return;
+  const x = el("button", "hand-x", "✕"); x.type = "button"; x.setAttribute("aria-label", "Keep this agent");
+  x.addEventListener("click", () => setHand(openId, null));
+  const lg = logo(t.to);
+  c.append(...(lg ? [lg] : []), el("span", "hand-text", `Next message → ${handName(t)}`), x);
+}
+// The one status line over the composer: a handoff's progress, what a send could not do,
+// or why a pending target waits — with the buttons that apply.
+function handLine() {
+  const s = sess(openId);
+  if (!s) return null;
+  if (handing?.agent === openId) return { text: `Handing off to ${PROG[handing.to] || handing.to}…` };
+  if (stopSw === openId) return { text: `Stopping ${PROG[backendOf(s)] || "the agent"}…` };
+  const f = flows.get(openId);
+  if (f) {
+    const row = rowsOf(openId).find((r) => r.id === f.rowId), h = s.handoff?.dir === "in" ? s.handoff : null;
+    const back = PROG[backendOf(sess(f.src) || {})] || "the agent";
+    if (h?.error) return { err: true, text: `${PROG[f.to] || f.to} did not start — ${h.error}`, acts: [["Retry", () => handRetry(openId)], [`Back to ${back}`, () => handBack(openId)]] };
+    if (row && (busy.has(row.id) || row.state === "sending" || row.state === "queued" || h?.pending)) return { text: `Starting ${PROG[f.to] || f.to}…` };
+    flows.delete(openId);
+  }
+  const t = handWaits(s) ? handTarget(s) : null;
+  if (sendErr?.agent === openId) return { err: true, text: sendErr.text, acts: t ? [["Stop and switch", () => stopAndSwitch(openId)]] : [] };
+  if (t) return { err: true, text: `${PROG[backendOf(s)] || "The agent"} is working — the switch to ${PROG[t.to] || t.to} waits for the turn to end`, acts: [["Stop and switch", () => stopAndSwitch(openId)]] };
+  return null;
+}
+function renderSendErr() {
+  const e = $("send-err"), l = handLine(), sig = l ? `${l.err}|${l.text}|${(l.acts || []).map((a) => a[0])}` : "";
+  e.hidden = !l;
+  if (e._sig === sig) return;
+  e._sig = sig; e.replaceChildren(); e.className = l?.err ? "note err" : "note";
+  if (!l) return;
+  e.appendChild(el("span", "se-text", l.text));
+  for (const [name, go] of l.acts || []) { const b = el("button", "link", name); b.type = "button"; b.addEventListener("click", go); e.appendChild(b); }
+}
+function putDraft(id, text) {
+  let cur = ""; try { cur = (localStorage.getItem(draftKey(id)) || "").replace(/\s+$/, ""); } catch {}
+  if (cur.includes(text)) return;
+  const v = cur ? `${cur}\n\n${text}` : text;
+  try { localStorage.setItem(draftKey(id), v); } catch {}
+  if (openId === id) { input.value = v; autosize(); }
+}
+async function handSend(agent, t, text) {
+  const typed = input.value;
+  handing = { agent, text, to: t.to }; sendErr = null;
+  if (openId === agent) { input.value = ""; autosize(); renderPending(true); renderSendStop(); }
+  try { localStorage.removeItem(draftKey(agent)); } catch {}
+  const req = handReq(t);
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(agent)}/handoff`, { method: "POST", body: req, timeout: 60000 }); } catch {}
+  handing = null;
+  const peer = r?.ok ? r.data?.peer : null;
+  if (!peer || typeof peer.id !== "string") {
+    // nothing changed on the server: the typed text, the attachments and the target stay
+    putDraft(agent, typed.replace(/\s+$/, ""));
+    sendErr = { agent, text: `Handoff not done — ${r?.data?.error || (r && !r.lost && r.status ? `HTTP ${r.status}` : "no answer from the server; check the agent list before trying again")}` };
+    if (openId === agent) { renderPending(); renderSendStop(); }
+    return;
+  }
+  // the handoff is made: the text belongs to the peer from here on
+  clearAtts(agent); store.set(handKey(agent), null);
+  const i = sessions.findIndex((x) => x.id === peer.id); if (i >= 0) sessions[i] = peer; else sessions.push(peer);
+  const row = { id: newId(), text, at: new Date().toISOString(), state: "sending", ord0: null, t: Date.now() };
+  rowsOf(peer.id).push(row); savePending(peer.id);
+  flows.set(peer.id, { src: agent, req, to: t.to, rowId: row.id, text });
+  if (openId === agent) { history.pushState({ id: peer.id, handFrom: agent }, "", `#${enc(peer.id)}`); openConv(peer.id, false); }
+  busy.add(row.id); if (openId === peer.id) renderPending(true);
+  let m = null;
+  try { m = await api(`/api/sessions/${enc(peer.id)}/message`, { method: "POST", body: { text, requestId: row.id, when: "auto", deviceId }, timeout: 20000 }); } catch {}
+  busy.delete(row.id);
+  const entry = m?.data?.entry;
+  if (!entry && m && !m.lost && m.data && m.status >= 400 && m.status < 500) {
+    // refused in full: the text goes to the peer's composer, no row
+    dropRow(peer.id, row); flows.delete(peer.id);
+    putDraft(peer.id, text);
+    sendErr = { agent: peer.id, text: `Not sent to ${PROG[t.to] || t.to} — ${m.data.error || `HTTP ${m.status}`}` };
+  } else {
+    if (entry) applyEntry(row, entry); else setState(row, "uncertain", m && !m.ok ? `HTTP ${m.status}` : null);
+    row.t = Date.now(); savePending(peer.id);
+  }
+  if (openId === peer.id) { renderPending(); renderSendStop(); }
+  refreshNow();
+}
+// The peer did not come up: the same handoff again (the server reuses the linked peer) ...
+async function handRetry(peerId) {
+  const f = flows.get(peerId); if (!f || handing) return;
+  handing = { agent: peerId, to: f.to }; renderSendStop();
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(f.src)}/handoff`, { method: "POST", body: f.req, timeout: 60000 }); } catch {}
+  handing = null;
+  const peer = r?.ok ? r.data?.peer : null;
+  if (peer && peer.id === peerId) { const i = sessions.findIndex((x) => x.id === peerId); if (i >= 0) sessions[i] = peer; }
+  else toast(`Retry not done — ${r?.data?.error || (r?.status ? `HTTP ${r.status}` : "no answer from the server")}`);
+  renderSendStop(); refreshNow();
+}
+// ... or back to the agent handed from: unparked, our queued message taken off the peer, the text in its composer.
+async function handBack(peerId) {
+  const f = flows.get(peerId); if (!f) return;
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(f.src)}`, { method: "PATCH", body: { parked: false }, timeout: 15000 }); } catch {}
+  if (!r?.ok) { toast(`Not done — ${r?.data?.error || (r?.status ? `HTTP ${r.status}` : "no answer from the server")}`); return; }
+  const row = rowsOf(peerId).find((x) => x.id === f.rowId);
+  if (row) {
+    if (row.state === "queued" || row.state === "sending") api(`/api/sessions/${enc(peerId)}/outbox/${enc(row.id)}`, { method: "DELETE", timeout: 15000 }).catch(() => {});
+    dropRow(peerId, row);
+  }
+  flows.delete(peerId);
+  const src = sess(f.src); if (src) src.parked = false;
+  putDraft(f.src, f.text);
+  // the peer was opened on top of the source: step back to it rather than stacking another entry
+  if (openId === peerId && history.state?.handFrom === f.src) history.back(); else openConv(f.src, true);
+}
+// Mid-turn with a target pending: stop the turn, wait for it to end, then the same send.
+async function stopAndSwitch(agent) {
+  if (stopSw || handing) return;
+  stopSw = agent; sendErr = null; renderSendStop();
+  const who = PROG[backendOf(sess(agent) || {})] || "the agent";
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(agent)}/interrupt`, { method: "POST", body: {}, timeout: 15000 }); } catch {}
+  if (!r?.ok) {
+    stopSw = null; sendErr = { agent, text: `Not stopped — ${r?.data?.error || (r?.status ? `HTTP ${r.status}` : "no answer from the server")}` };
+    renderSendStop(); return;
+  }
+  const until = Date.now() + 15000;
+  while (Date.now() < until && sess(agent)?.state === "working") { refreshNow(); await new Promise((ok) => setTimeout(ok, 500)); }
+  stopSw = null;
+  if (sess(agent)?.state === "working") { sendErr = { agent, text: `${who} did not stop within 15 s — nothing was handed off` }; renderSendStop(); return; }
+  if (openId !== agent) { renderSendStop(); return; }
+  renderSendStop(); send();
 }
 // Only a refusal the server answered in full (a 4xx with its body) proves the
 // message was not taken; anything else — no answer, a body that broke off, a
@@ -749,13 +922,15 @@ function syncPending() {
   savePending(agent);
   renderPending();
 }
-const LABEL = { sending: "Sending…", queued: "Will send after this turn", handed: "Sent", failed: "Not delivered", uncertain: "Not sure this was sent" };
+const LABEL = { handing: "Waiting for the handoff", sending: "Sending…", queued: "Will send after this turn", handed: "Sent", failed: "Not delivered", uncertain: "Not sure this was sent" };
 function renderPending(follow) {
   const rows = openId ? rowsOf(openId) : [];
   const units = rows.map((r) => {
     const b = busy.has(r.id), slow = r.state === "handed" && r.t && Date.now() - r.t > 20000;
     return { key: r.id, row: r, b, slow, sig: `${r.id}|${r.state}|${r.error}|${slow}|${b}|${r.stale}` };
   });
+  // the message waiting on a handoff in flight (in memory: on a refusal it goes back to the composer)
+  if (handing?.agent === openId && handing.text) units.push({ key: "handing", row: { id: "handing", text: handing.text, state: "handing" }, b: false, slow: false, sig: `handing|${handing.text}` });
   const was = atBottom;
   const fr = reconcile($("pending"), units, pendNodes, (u) => {
     const r = u.row, w = el("div", `msg user pend st-${u.b ? "sending" : r.state}`);
@@ -944,23 +1119,27 @@ function shRow(tag, name, dim) {
 function kv(body, k, v) { if (v == null || v === "") return; const r = el("div", "sh-kv"); r.append(el("span", null, k), el("span", null, String(v))); body.appendChild(r); }
 
 // ── model / effort ──
-// Claude aliases: the first three are the Anthropic group's rows, the rest sit
-// behind its "More models". Every claude model takes the same effort levels.
+// Claude aliases → the label each row shows: the version the alias names today. This table must
+// follow claude's own aliases (`/model <alias>`). The first three are the Anthropic group's rows,
+// Haiku sits behind its "More models"; no [1m] variants are offered. Every claude model takes the
+// same effort levels.
 const MODELS = [
-  { alias: "fable", label: "Fable", family: "fable", long: false }, { alias: "opus", label: "Opus", family: "opus", long: false },
-  { alias: "sonnet", label: "Sonnet", family: "sonnet", long: false }, { alias: "fable[1m]", label: "Fable · 1M", family: "fable", long: true },
-  { alias: "opus[1m]", label: "Opus · 1M", family: "opus", long: true }, { alias: "sonnet[1m]", label: "Sonnet · 1M", family: "sonnet", long: true },
-  { alias: "haiku", label: "Haiku", family: "haiku", long: false },
+  { alias: "fable", label: "Fable 5.2", family: "fable" }, { alias: "opus", label: "Opus 5.6", family: "opus" },
+  { alias: "sonnet", label: "Sonnet 5.6", family: "sonnet" }, { alias: "haiku", label: "Haiku 5.5", family: "haiku" },
 ];
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const EFF = { low: "Low", medium: "Med", high: "High", xhigh: "XHigh", max: "Max", ultra: "Ultra", persist: "Persist" };
 const SWITCH_BLOCKS = new Set(["Model unavailable", "Usage limit", "Context full", "Login needed"]);
 const cap = (e) => (e === "xhigh" ? "XHigh" : e ? e[0].toUpperCase() + e.slice(1) : "");
-function modelLabel(m) {
-  const x = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/i.exec(m || "");
-  return x ? `${cap(x[1].toLowerCase())} ${x[2]}${x[3] ? `.${x[3]}` : ""}${x[4] ? " (1M context)" : ""}` : m || "";
+// A recorded model id (claude-opus-5-5, with a date or [1m] suffix or not) → "Opus 5.5"; family null when it is no such id.
+function idLabel(m) {
+  const x = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:\[1m\])?$/i.exec(m || "");
+  return x ? { family: x[1].toLowerCase(), label: `${cap(x[1].toLowerCase())} ${x[2]}${x[3] ? `.${x[3]}` : ""}` } : { family: null, label: m || "" };
 }
-const isModel = (cur, m) => !!cur && cur.toLowerCase().includes(m.family) && /1m/i.test(cur) === m.long;
+const modelLabel = (m) => idLabel(m).label;
+const isModel = (cur, m) => !!cur && cur.toLowerCase().includes(m.family);
+// A row's label: the current row is named from the recorded id when that id names a version of its family.
+const rowLabel = (cur, m) => { const x = idLabel(cur); return isModel(cur, m) && x.family === m.family ? x.label : m.label; };
 function claudeBlock(s) {
   if (!conv?.conversationId) return "No claude conversation in this agent";
   if (s.state === "working") return "Claude is working — switch once the turn is over";
@@ -980,7 +1159,9 @@ let switching = null; // { agent, kind, want, at } — "Switching…" until the 
 function renderPill() {
   const s = sess(openId), b = $("model"), w = switching;
   if (w && w.agent === openId && conv?.id === openId && (Date.now() - w.at > 20000 || (w.kind === "model" ? isModel(conv.model, w.want) : conv.effort === w.want))) switching = null;
-  const t = !s ? "" : switching?.agent === openId ? "Switching…" : pillText(s), be = s ? backendOf(s) : "", sig = `${be}\n${t}`;
+  const ht = handTarget(s);
+  const t = !s ? "" : ht ? handParts(ht).join(" · ") || PROG[ht.to] || ht.to : switching?.agent === openId ? "Switching…" : pillText(s);
+  const be = !s ? "" : ht ? ht.to : backendOf(s), sig = `${be}\n${t}`;
   b.hidden = !t;
   if (b._sig !== sig) { b._sig = sig; b.className = `mpill be-${be}`; const lg = logo(be); b.replaceChildren(...(lg ? [lg] : []), el("span", "mpill-text", t)); }
 }
@@ -1026,7 +1207,7 @@ function modelSheetSig() {
   if (!s) return "";
   const c = conv?.id === st.agent ? conv : null;
   return JSON.stringify([backendOf(s), s.state, s.blockReason, !!s.dialog, s.handoffTo, codexPeers(s).map((p) => [p.id, !!p.running, p.model, p.effort]),
-    s.piControl, c && [c.conversationId, c.model, c.effort], codexGen, codexDefaults]);
+    s.piControl, c && [c.conversationId, c.model, c.effort], codexGen, codexDefaults, store.get(handKey(s.id))]);
 }
 function modelSheetTick() {
   const st = modelSheet;
@@ -1063,15 +1244,22 @@ function drawModelSheet() {
     }
     box.append(el("div", "sh-label", "Effort"), seg);
   };
-  const hand = (box, req, label) => row(box, label, false, () => confirmHandoff(s, req, label));
+  // across vendors a pick sends nothing: it is the target of the next message
+  const ht = handTarget(s);
+  const pick = (t) => { setHand(s.id, t); closeSheet(); };
+  const notice = (box, prog) => dimLine(box, `Switches this agent to ${prog} with your next message. A handoff carries the context over and takes a while.`);
+  const hand = (box, t, name) => row(box, name, !!ht && ht.to === t.to && !ht.model && ht.label === t.label, () => pick(t));
+  // the agent's own vendor while a target is set: a pick only drops the target
+  const own = (go) => (ht ? () => { setHand(s.id, null); closeSheet(); } : go);
   function anthropic(box) {
     if (be !== "claude") {
-      if (to.includes("claude")) hand(box, { to: "claude" }, "Claude"); else dimLine(box, "Not offered for this agent");
+      if (to.includes("claude")) { notice(box, "Claude"); hand(box, { to: "claude" }, "Claude"); } else dimLine(box, "Not offered for this agent");
       return;
     }
-    const why = claudeBlock(s); if (why) dimLine(box, why);
-    list(box, MODELS, (m) => row(box, m.label, isModel(cv?.model, m), () => { closeSheet(); claudeSwitch(s.id, "model", m); }, why), (m) => isModel(cv?.model, m), 3);
-    effRow(box, EFFORTS, cv?.effort, (e) => { closeSheet(); claudeSwitch(s.id, "effort", e); }, why);
+    const why = ht ? "" : claudeBlock(s); if (why) dimLine(box, why);
+    const on = (m) => !ht && isModel(cv?.model, m);
+    list(box, MODELS, (m) => row(box, rowLabel(cv?.model, m), on(m), own(() => { closeSheet(); claudeSwitch(s.id, "model", m); }), why), (m) => isModel(cv?.model, m), 3);
+    effRow(box, EFFORTS, ht ? null : cv?.effort, (e) => own(() => { closeSheet(); claudeSwitch(s.id, "effort", e); })(), why);
   }
   function openai(box) {
     if (be === "codex") {
@@ -1079,30 +1267,32 @@ function drawModelSheet() {
       dimLine(box, "Switch in its terminal"); return;
     }
     if (!to.includes("codex")) { dimLine(box, "Not offered for this agent"); return; }
+    notice(box, "Codex");
     // codex takes its model at launch: a running codex peer is handed to as it is.
     const live = codexPeers(s).find((p) => p.running);
     const ms = codexModels;
     if (!ms) { dimLine(box, "Loading…"); return; }
-    if (live) { const m = ms.find((x) => x.id === live.model); hand(box, { to: "codex" }, ["Codex", m?.label || live.model || "current", live.effort && (EFF[live.effort] || cap(live.effort))].filter(Boolean).join(" · ")); return; }
+    if (live) {
+      const m = ms.find((x) => x.id === live.model), label = [m?.label || live.model || "current", live.effort && (EFF[live.effort] || cap(live.effort))].filter(Boolean).join(" · ");
+      hand(box, { to: "codex", label }, `Codex · ${label}`); return;
+    }
     if (!ms.length) { dimLine(box, "Codex model list unavailable"); hand(box, { to: "codex" }, "Codex"); return; }
     if (!st.touched) { st.hi = codexInitial(s, ms); st.eff = null; }
     list(box, ms, (m) => row(box, m.label || m.id, st.hi === m.id, () => { st.touched = true; if (st.hi !== m.id) { st.hi = m.id; st.eff = null; } draw(); }), (m) => m.id === st.hi);
     const m = ms.find((x) => x.id === st.hi); if (!m) return;
     if (!m.efforts.includes(st.eff)) st.eff = codexEffort(m, s);
     effRow(box, m.efforts, st.eff, (e) => { st.touched = true; st.eff = e; draw(); });
-    const label = `Codex · ${m.label || m.id}`, go = el("button", "sh-btn primary sh-go", `Continue in ${label}`); go.type = "button";
+    const go = el("button", "sh-btn primary sh-go", ["Use " + (m.label || m.id), st.eff && (EFF[st.eff] || cap(st.eff))].filter(Boolean).join(" · ")); go.type = "button";
     go.addEventListener("click", () => {
       // checked again against the list as it is now
       const mm = (codexModels || []).find((x) => x.id === m.id) || m;
       const eff = mm.efforts.includes(st.eff) ? st.eff : codexEffort(mm, s);
-      confirmHandoff(s, { to: "codex", model: mm.id, ...(eff ? { effort: eff } : {}) }, eff ? `${label} · ${EFF[eff] || cap(eff)}` : label);
+      pick({ to: "codex", model: mm.id, label: mm.label || mm.id, ...(eff ? { effort: eff } : {}) });
     });
     box.appendChild(go);
   }
-  function google(box) { dimLine(box, "Not available yet"); }
   function pi(box) {
     const p = s.piControl;
-    if (be !== "pi") { dimLine(box, "Open a Pi agent to switch its model"); return; }
     if (!p?.connected) { dimLine(box, "Hadron's Pi extension is not connected — switch in Pi's terminal"); return; }
     const models = p.models || [], label = (m) => m.name || m.id;
     const n = new Map(); for (const m of models) n.set(label(m), (n.get(label(m)) || 0) + 1);
@@ -1114,55 +1304,30 @@ function drawModelSheet() {
     body._owner = st;
     for (const [g, name, lg] of GROUPS) {
       const open = st.open === g, h = el("button", "sh-ghead"), mark = lg && logo(lg);
-      h.type = "button"; h.dataset.g = g; h.setAttribute("aria-expanded", String(open));
+      h.type = "button"; h.dataset.g = g;
+      // Google, and Pi unless this agent runs Pi: a dimmed placeholder header that does nothing
+      if (g === "google" || (g === "pi" && be !== "pi")) {
+        h.classList.add("sh-off"); h.setAttribute("aria-disabled", "true");
+        h.append(...(mark ? [mark] : []), el("span", "sh-gname", name)); body.appendChild(h); continue;
+      }
+      h.setAttribute("aria-expanded", String(open));
       h.append(...(mark ? [mark] : []), el("span", "sh-gname", name), el("span", "sh-chev", "›"));
       h.addEventListener("click", () => { st.open = open ? null : g; st.more = false; st.hi = st.eff = null; st.touched = false; draw(); });
       body.appendChild(h);
       if (!open) continue;
       const box = el("div", "sh-gbody"); box.dataset.g = g; body.appendChild(box);
-      ({ anthropic, openai, google, pi })[g](box);
+      ({ anthropic, openai, pi })[g](box);
     }
   });
 }
 $("model").addEventListener("click", () => {
   const s = sess(openId); if (!s) return;
   const be = backendOf(s), to = Array.isArray(s.handoffTo) ? s.handoffTo : [];
-  modelSheet = { agent: s.id, open: be === "codex" ? "openai" : be === "pi" ? "pi" : "anthropic", more: false, hi: null, eff: null, touched: false };
+  const ht = handTarget(s), open = ht ? (ht.to === "codex" ? "openai" : "anthropic") : be === "codex" ? "openai" : be === "pi" ? "pi" : "anthropic";
+  modelSheet = { agent: s.id, open, more: false, hi: ht?.model || null, eff: ht?.model ? ht.effort || null : null, touched: !!ht?.model };
   drawModelSheet();
   if (be !== "codex" && to.includes("codex")) loadCodexModels().then(modelSheetTick);
 });
-// The confirm step, inside the sheet. Hand off sends ONE POST; a refusal shows
-// the server's words and leaves both buttons to try again or cancel; success
-// replaces the sheet's history entry with the peer's conversation (Back goes
-// to the agent handed from).
-function confirmHandoff(s, req, label) {
-  const prog = PROG[req.to] || req.to;
-  openSheet(`Hand off to ${label}?`, (body) => {
-    body.appendChild(el("p", "sh-text", `${prog} gets a summary of this session — task, recent messages, changed files — not the full history.`));
-    const err = el("p", "sh-err"); err.hidden = true;
-    const acts = el("div", "sh-acts"), go = el("button", "sh-btn primary", "Hand off"), no = el("button", "sh-btn", "Cancel");
-    go.type = no.type = "button";
-    no.addEventListener("click", () => closeSheet());
-    go.addEventListener("click", async () => {
-      if (go.disabled) return;
-      go.disabled = no.disabled = true; err.hidden = true;
-      const gen = sheetGen; let r = null;
-      try { r = await api(`/api/sessions/${enc(s.id)}/handoff`, { method: "POST", body: req, timeout: 60000 }); } catch {}
-      if (gen !== sheetGen) return;
-      const peer = r?.ok ? r.data?.peer : null;
-      if (peer && typeof peer.id === "string") {
-        if (!sess(peer.id)) sessions.push(peer);
-        closeSheet(true);
-        history.replaceState({ id: peer.id }, "", `#${enc(peer.id)}`);
-        openConv(peer.id, false);
-        return;
-      }
-      err.textContent = r?.data?.error || (r ? `Handoff not done (HTTP ${r.status})` : "No answer from the server — check the agent list before trying again");
-      err.hidden = false; go.disabled = no.disabled = false;
-    });
-    acts.append(no, go); body.append(err, acts);
-  });
-}
 // "Continued from <vendor>" above the conversation of an agent handed to:
 // a tap opens the agent it came from (Back returns).
 function renderFrom(s) {
@@ -1309,7 +1474,7 @@ function openConv(id, push) {
   }
   $("list-screen").hidden = true; $("conv-screen").hidden = false;
   if (fresh) { autosize(); refreshOutbox(id); } // measured once the screen is shown
-  renderChrome(); renderItems(); renderPending(); renderCard();
+  renderHandChip(); renderChrome(); renderItems(); renderPending(); renderCard();
   refreshNow();
 }
 function showList() {

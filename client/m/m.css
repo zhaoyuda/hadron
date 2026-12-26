@@ -197,7 +197,16 @@ button:disabled { opacity: .45; cursor: default; }
 .composer textarea:focus { max-height: 50dvh; }
 .composer textarea::placeholder { color: var(--muted); }
 .dock.noting .composer { display: none; }
-#note, #hand-err { padding: 0 16px 6px; }
+#note, #hand-err, #send-err { padding: 0 16px 6px; }
+#send-err { overflow-wrap: anywhere; }
+.hand-chip {
+  display: flex; align-items: center; gap: 8px; margin: 0 12px 6px; padding: 4px 4px 4px 12px; height: 36px;
+  border-radius: 18px; background: var(--surface2); font-size: 13.5px; color: var(--text);
+}
+.hand-chip svg { flex: none; width: 16px; height: 16px; }
+.hand-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hand-x { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; color: var(--muted); }
+.hand-x:active { background: var(--line); }
 #hand-err { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .send {
   flex: none; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
@@ -293,6 +302,7 @@ button.sh-row:active, a.sh-row:active { background: var(--surface2); }
 .sh-gname { flex: 1; }
 .sh-chev { color: var(--muted); transition: transform .15s; }
 .sh-ghead[aria-expanded="true"] .sh-chev { transform: rotate(90deg); }
+.sh-ghead.sh-off { opacity: .45; cursor: default; }
 .sh-gbody { padding: 0 0 8px 6px; }
 .sh-gbody .sh-row { min-height: 44px; }
 .sh-more .sh-name { color: var(--muted); }

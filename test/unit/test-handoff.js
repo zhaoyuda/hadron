@@ -249,6 +249,7 @@ mkdirSync(join(HOME, ".codex"), { recursive: true });
 const lv = (...e) => e.map((effort) => ({ effort, description: effort }));
 writeFileSync(join(HOME, ".codex", "models_cache.json"), JSON.stringify({ fetched_at: "2026-12-26T00:00:00Z", models: [
   { slug: "gpt-5.6-sol", display_name: "GPT-5.6 Sol", visibility: "list", priority: 6, default_reasoning_level: "medium", supported_reasoning_levels: lv("low", "medium", "high", "xhigh") },
+  { slug: "gpt-6.1-luna", display_name: "GPT-6.1 Luna", visibility: "list", priority: 1, default_reasoning_level: "low", supported_reasoning_levels: lv("low") },
   { slug: "gpt-reserve", display_name: "Reserve", visibility: "hide", priority: 0, default_reasoning_level: "low", supported_reasoning_levels: lv("low") },
   { slug: "gpt-6-astra", display_name: "GPT-6 Astra", visibility: "list", priority: 2, default_reasoning_level: "high", supported_reasoning_levels: lv("low", "medium", "high", "xhigh", "max", "ultra", "persist") },
 ] }));
@@ -335,7 +336,8 @@ async function live() {
     ok(JSON.stringify(w.json?.codexModels) === JSON.stringify([
       { id: "gpt-6-astra", label: "GPT-6 Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persist"], defaultEffort: "high" },
       { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium" },
-    ]), `GET /api/workspace: codexModels from codex's cache — listed only, by priority (${JSON.stringify(w.json?.codexModels)})`);
+      { id: "gpt-6.1-luna", label: "GPT-6.1 Luna", efforts: ["low"], defaultEffort: "low" },
+    ]), `GET /api/workspace: codexModels from codex's cache — listed only, the newest Astra and the newest Sol first, the rest by priority (${JSON.stringify(w.json?.codexModels)})`);
     ok(JSON.stringify(w.json?.codexDefaults) === JSON.stringify({ model: "gpt-5.6-sol", effort: "xhigh" }), `GET /api/workspace: codexDefaults = config.toml's top-level model and effort (${JSON.stringify(w.json?.codexDefaults)})`);
     ok(!JSON.stringify(w.json).includes("FAKE-NOT-A-KEY") && !JSON.stringify(w.json).includes("quick"), "…and nothing else from config.toml");
     ok((await api("GET", "/api/workspace", undefined, { Origin: BASE })).status === 401, "…token-gated");
@@ -569,6 +571,13 @@ async function live() {
     const xh = await handoff(did, { to: "codex", model: "gpt-5.6-sol", effort: "high" });
     const xp = xh.json?.peer?.id;
     ok(xh.status === 200 && xp === `${did}-codex` && xh.json.created === true, `no launcher named, codex not installed → the workspace's codex launcher; a new peer ${did}-codex beside the cursor one (${xh.status} ${xh.json?.error || xp})`);
+    // The phone's lazy handoff: the message typed with it goes to the peer right
+    // after the handoff answers — queued behind the handoff, never typed first.
+    const fm = await api("POST", `/api/sessions/${xp}/message`, { text: "follow-up for codex", requestId: "m-follow-1", when: "auto" });
+    ok(fm.status === 202 && fm.json?.queued === true, `a message to the peer while its handoff is pending is queued (${fm.status} ${fm.json?.error || ""})`);
+    const fs1 = await api("POST", `/api/sessions/${xp}/outbox/m-follow-1/send`);
+    // (the handoff may already have landed: then the entry is no longer queued and the route says so)
+    ok((fs1.status === 202 && fs1.json?.queued === true) || (fs1.status === 409 && fs1.json?.entry?.state !== "queued"), `…"Send now" on it while the handoff is pending stays queued (${fs1.status} ${fs1.json?.error || fs1.json?.reason || ""})`);
     const xpeer = onDisk(xp);
     ok(xpeer.backend === "codex" && xpeer.launchCommand === "cx-fix" && xpeer.handoff?.peer === did && onDisk(did).handoff?.peer === xp && onDisk(did).parked === true, "peer: codex backend, linked both ways, source parked");
     ok(await until(() => paneCmd(xp) === "codex", 15000), "codex runs in the peer's pane");
@@ -576,7 +585,9 @@ async function live() {
     ok(await until(() => read(XLOG).includes("# Handoff from Claude Code"), 20000) && await until(() => read(XLOG).includes("<ENTER>"), 5000), "the handoff reached codex's composer and was submitted");
     const xe = (await api("GET", `/api/sessions/${xp}/outbox`)).json?.outbox?.find((e) => /^handoff-/.test(e.id));
     ok(xe && !xe.idleOnly, "…as an ordinary outbox entry (codex takes input mid-turn)");
-    ok(await until(() => read(XLOG).includes("TURN DONE"), 10000) && await until(async () => ["idle", "done"].includes((await listed(xp))?.state), 10000), "codex at rest after its turn");
+    ok(await until(() => read(XLOG).includes("follow-up for codex"), 20000) && read(XLOG).indexOf("# Handoff from Claude Code") < read(XLOG).indexOf("follow-up for codex"), "the queued message reaches codex after the handoff");
+    const afterFollow = () => read(XLOG).slice(read(XLOG).indexOf("follow-up for codex"));
+    ok(await until(() => afterFollow().includes("TURN DONE"), 20000) && await until(async () => ["idle", "done"].includes((await listed(xp))?.state), 20000), `codex at rest after its turns (${(await listed(xp))?.state})`);
     // alpha and delta-cursor work in the same folder: codex's session is never taken
     // from a shared folder — the way back finds its rollout by time instead.
     ok(!onDisk(xp).runtime?.sessionId, "in a folder shared with other agents codex's session stays unpinned");

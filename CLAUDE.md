@@ -1325,7 +1325,9 @@ npm test
 #                            composer (fixtures/codex narrowed to 80 columns, bracketed paste, a turn writes a cli rollout
 #                            under CODEX_HOME): no launcher named and no codex installed → the workspace's codex-kind
 #                            launcher, a peer <id>-codex beside the cursor one, the handoff an ordinary (not idle-only)
-#                            outbox entry; the way back carries the rollout's exchanges (tools left out) — the rollout
+#                            outbox entry; while the peer's handoff is pending (handoff.dir "in") a message posted to it is
+#                            queued (202) and goes after the handoff ("# Handoff from Claude Code" first), and POST
+#                            …/outbox/:entryId/send answers 202 still queued; the way back carries the rollout's exchanges (tools left out) — the rollout
 #                            the checkpoint names (that one or nothing), else the newest interactive rollout of the folder
 #                            since the handoff in / autostart (none without a start time — codex has no id before a turn in
 #                            a folder of its own), never while another codex agent, parked included, works in that folder); delta-cursor → codex reuses delta-codex;
@@ -1359,7 +1361,9 @@ npm test
 #                            size); codexLaunchFlags(record, agentId, {models}) → `-m <model> [-c model_reasoning_effort=<effort>]`: a
 #                            model failing CODEX_MODEL_ID_RE or an effort failing CODEX_EFFORT_RE is dropped with a warnOnce
 #                            (codex-launch-model:<id> / codex-launch-effort:<id>), an effort not among a listed model's levels is
-#                            dropped the same way, with the list unreadable or the model unlisted the effort passes through)
+#                            dropped the same way, with the list unreadable or the model unlisted the effort passes through;
+#                            orderCodexModels / featuredCodexModels put the newest Astra and the newest Sol first (family + version
+#                            read off the id, highest version wins), the rest in codex's priority order — the wire's codexModels order)
 #   + test-pi-state.js      (Pi backend — server/pi.js, @earendil-works/pi-coding-agent 1.8 launched `pi --tui-mode regular
 #                            -e <checkout>/extensions/pi/hadron.ts --session-id <Hadron's uuid>` (the same --session-id opens it
 #                            again on resume; Pi reuses the cursor machinery: CursorRuntimeTracker runtime "pi", performResume,
@@ -2180,36 +2184,59 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            fixture), "Switching…" until the wire shows it or 20 s; the model sheet is four collapsible vendor groups
 #                            — Anthropic, OpenAI, Google, Pi — each header with its logo (claude, codex), one open at a time (tapping
 #                            one closes the others, tapping the open one closes it), the agent's vendor open by default (claude →
-#                            Anthropic, codex → OpenAI, pi → Pi); rows are single-line ≥ 44 px with ✓ on the current model and no
-#                            description text; a group shows its two strongest models (Anthropic three: Fable, Opus, Sonnet) and a
-#                            "More models" row that expands in place for that opening only (Anthropic: fable[1m], opus[1m], sonnet[1m], haiku); the effort row is
-#                            one segmented row (Low / Med / High / XHigh / Max / Ultra / Persist, 7 fit at 360 px) with the levels of
-#                            the selected model; claude rows only where the desktop barBlock allows, else the reason; on another backend
-#                            Anthropic is one "Claude" handoff row; OpenAI on a claude agent lists GET /api/workspace codexModels
-#                            (stubbed: a 7-level and a 5-level model + a third under More models; fetched when the sheet opens) — a tap
-#                            highlights the model and shows its levels; preselected effort = a codex peer's stored effort for that model, else
-#                            codexDefaults.effort when the model has it, else defaultEffort; the highlighted model on open = a stopped
-#                            peer's model, else codexDefaults.model (when listed); re-tapping the selected model keeps the effort; the
-#                            effort is checked against the model's levels on every draw and again at Go; an older /api/workspace answer
-#                            never replaces a newer one (request sequence); "Continue in Codex · <label>" confirms
-#                            {to: "codex", model, effort}; an empty list → "Codex model list unavailable" + a plain "Codex" row ({to:
-#                            "codex"}); a running codex peer in the wire's handoffPeers (running true — parked or not) → ONE row "Codex ·
-#                            <label> · <effort>" whose POST carries no model; on a codex agent OpenAI shows its current model and "Switch
-#                            in its terminal", nothing pickable; Google is "Not available yet"; Pi on a Pi agent with piControl.connected
-#                            (stubbed on the wire) lists Pi's models and its levels, a tap → POST /pi/setting {model} or {thinking};
-#                            elsewhere "Open a Pi agent to switch its model"; a Pi model name two providers share shows the provider
-#                            (dim), the rest none; the current model behind "More models" (Haiku, a [1m] variant, a lower codex / Pi model)
-#                            is drawn after the first rows, checked, on open; claude's effort marks nothing while the effort is unknown;
-#                            the open sheet follows the sessions / conversation polls (modelSheetTick: redrawn only when backend, state,
-#                            block, dialog, handoffTo, codex peers, piControl, the conversation's model / effort or the codex list
-#                            changed; open group, highlight, effort and scroll kept) — a turn starting disables the claude rows with
-#                            the note, a codex peer starting to run collapses OpenAI to its one row; a 10-level model's effort row
-#                            scrolls sideways at 360 px (.seg.sh-effort overflow-x auto) and every level can be tapped; Cursor is never offered; a handoff
-#                            row opens a confirm step in the sheet ("Hand off to Codex · Sol · High?", what the peer gets, Cancel / Hand
-#                            off): nothing is sent before Hand off, then exactly ONE POST /handoff {to, model?, effort?} with both buttons
-#                            disabled in flight (route stubbed); a refusal shows the server's error in the sheet with the buttons
-#                            back; success replaces the sheet's history entry with the peer's conversation, Back returns to the
-#                            agent handed from; a member with handoff.dir "in" opens with "Continued from <Claude|Codex|Cursor>"
+#                            Anthropic, codex → OpenAI, pi → Pi); Google, and Pi on an agent that is not Pi, are dimmed placeholder
+#                            headers (.sh-off) that open nothing; rows are single-line ≥ 44 px with ✓ on the current model and no
+#                            description text; Anthropic shows "Fable 5.2", "Opus 5.6", "Sonnet 5.6" and a "More models" row holding
+#                            "Haiku 5.5" (expands in place for that opening only; no 1M rows; the current row is named from the
+#                            recorded id, and the pill carries no 1M suffix); OpenAI shows the server's order (GET /api/workspace
+#                            codexModels: newest Astra, newest Sol, then the rest by priority) — its two first rows + "More models";
+#                            the effort row is one segmented row (Low / Med / High / XHigh / Max / Ultra / Persist, 7 fit at 360 px)
+#                            with the levels of the selected model only; claude rows only where the desktop barBlock allows, else the
+#                            reason; a model of the agent's own vendor is applied at once (claude: ONE POST /message "/model <alias>");
+#                            OpenAI on a claude agent (stubbed: gpt-9.9-astra 7 levels, gpt-9.8-sol 5 levels, gpt-9.7-luna "Luna" and
+#                            gpt-0.1-testwide under More models; fetched when the sheet opens) — a tap highlights the model and shows
+#                            its levels; preselected effort = a codex peer's stored effort for that model, else codexDefaults.effort
+#                            when the model has it, else defaultEffort; the highlighted model on open = a stopped peer's model, else
+#                            codexDefaults.model (when listed); re-tapping the selected model keeps the effort; the effort is checked
+#                            against the model's levels on every draw and again at the button; an older /api/workspace answer never
+#                            replaces a newer one (request sequence). Lazy handoff: a cross-vendor group starts with "Switches this
+#                            agent to <Codex|Claude> with your next message. A handoff carries the context over and takes a while.";
+#                            "Use <model> · <Effort>" (or the "Claude" row on a codex agent, the "Codex" row when the list is empty, ONE
+#                            "Codex · <label> · <effort>" row for a running codex peer in handoffPeers) sends NOTHING: it sets the
+#                            agent's pending target {to, model?, effort?, label?} in localStorage hadron-m-handoff-<id> and closes the
+#                            sheet; while it is set a chip above the composer reads "Next message → Codex · Sol · High" with the
+#                            target's logo and a ✕, the pill shows the target ("Sol · High", "Claude") with its logo, and the sheet
+#                            opens on the target's group with its model checked and its effort selected; ✕, or a pick in the agent's own
+#                            vendor, clears it with no request; it survives a reload with the typed text; dropped once the agent runs
+#                            that backend, or the target is no longer in handoffTo / codex's list; while the agent is working Send is
+#                            disabled and #send-err says "Claude is working — the switch to Codex waits for the turn to end" with a
+#                            "Stop and switch" button: ONE POST /interrupt, then the sessions poll until the agent leaves working (≤ 15 s),
+#                            then the same send — an interrupt refused says "Not stopped — <error>" and posts no handoff, a turn that
+#                            does not end says so and hands nothing off; Send
+#                            with a target = ONE POST /handoff {to, model?, effort?} (route stubbed, 1.2 s) — while it is in flight
+#                            #send-err reads "Handing off to Codex…" and the typed text is a pending row, the composer empty; a refusal
+#                            stays on the source, sends nothing and puts the text back, attachments and target kept ("Handoff not done —
+#                            <error>"; Send again retries); success opens the
+#                            peer's conversation (Back returns to the source, its chip and draft gone) and hands the text to the peer
+#                            through its outbox (ONE POST /message {text, requestId, when "auto", deviceId}, after the handoff); while
+#                            that entry is queued or the peer's handoff.pending holds, #send-err reads "Starting Codex…" with the text as
+#                            a pending row, gone once the peer took it; the peer's handoff.error (stubbed on the sessions poll) reads
+#                            "Codex did not start — <error>" with Retry (ONE more POST /handoff from the source, same body) and "Back
+#                            to Claude" (PATCH {parked:false} on the source, DELETE of our still-queued entry on the peer, back to the
+#                            source with the text in its composer, no target) — nothing happens without the tap; a
+#                            refused message keeps the text in the peer's composer with "Not sent to Codex — <error>"; a running
+#                            peer's target POSTs {to: "codex"} only; on a codex agent OpenAI shows its current model and "Switch in its
+#                            terminal", nothing pickable; Pi on a Pi agent with piControl.connected (stubbed on the wire) lists Pi's
+#                            models and its levels, a tap → POST /pi/setting {model} or {thinking}; a Pi model name two providers
+#                            share shows the provider (dim), the rest none; the current model behind "More models" (Haiku, a lower
+#                            codex / Pi model) is drawn after the first rows, checked, on open; claude's effort marks nothing while the
+#                            effort is unknown; the open sheet follows the sessions / conversation polls (modelSheetTick: redrawn only
+#                            when backend, state, block, dialog, handoffTo, codex peers, piControl, the conversation's model / effort,
+#                            the codex list or the pending target changed; open group, highlight, effort and scroll kept) — a turn
+#                            starting disables the claude rows with the note, a codex peer starting to run collapses OpenAI to its one
+#                            row; a 10-level model's effort row scrolls sideways at 360 px (.seg.sh-effort overflow-x auto) and every
+#                            level can be tapped; Cursor is never offered; a member with handoff.dir "in" opens with "Continued from
+#                            <Claude|Codex|Cursor>"
 #                            (#from, the source's logo) above its conversation, a tap opens the source, Back returns; the member's handoff.error is a
 #                            one-line notice directly above the composer "Handoff not delivered — <error>" (#hand-err in the
 #                            dock, in the viewport over a long transcript, gone once the error is); "+" attaches files (input multiple): each uploads at once to /upload (png/jpeg/gif/webp
@@ -2220,7 +2247,8 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            server's 415 text; a failed chip keeps its reason and holds Send (text typed too) until × removes it,
 #                            no retry; an upload with no answer for 60 s is failed "No answer from the server" with its request
 #                            aborted, also when the headers came and the body stalled (the page's setTimeout(…, 60000) shortened in
-#                            the test); m46-{list,conversation,permission,composer,sheets,360}.png, sheet-anthropic.png and sheet-openai.png at 360×780)
+#                            the test); m46-{list,conversation,permission,composer,sheets,360}.png, sheet-anthropic.png and sheet-openai.png at 360×780;
+#                            with M46_SHEET3=<dir> also sheet3-{anthropic,openai,pending}.png at 412×915)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`

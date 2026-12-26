@@ -43,6 +43,35 @@ export function parseCodexModels(raw) {
   return rows.slice(0, CODEX_MODELS_MAX).map(({ p, ...r }) => r);
 }
 
+// The two models the phone's sheet shows first (the rest sit behind "More
+// models"): the listed id ending in <version>-astra with the highest version,
+// then the one ending in <version>-sol (versions compared number by number:
+// 6.10 > 6.2 > 6 > 5.6; a tie keeps the list's first). A family the list lacks
+// is filled with the list's next model, so a list of two or more gives two ids.
+const familyVersion = (id, fam) => {
+  const m = new RegExp(`(?:^|[^0-9.])(\\d+(?:\\.\\d+)*)-${fam}$`).exec(id);
+  return m ? m[1].split(".").map(Number) : null;
+};
+const versionCmp = (a, b) => {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) { const d = (a[i] || 0) - (b[i] || 0); if (d) return d; }
+  return 0;
+};
+export function featuredCodexModels(models) {
+  const newest = (fam) => {
+    let best = null, bv = null;
+    for (const m of models) { const v = familyVersion(m.id, fam); if (v && (!bv || versionCmp(v, bv) > 0)) { best = m.id; bv = v; } }
+    return best;
+  };
+  const out = [newest("astra"), newest("sol")].filter(Boolean);
+  for (const m of models) { if (out.length >= 2) break; if (!out.includes(m.id)) out.push(m.id); }
+  return out;
+}
+// The wire order: the two featured models first, the rest in the list's order.
+export function orderCodexModels(models) {
+  const f = featuredCodexModels(models);
+  return [...f.map((id) => models.find((m) => m.id === id)), ...models.filter((m) => !f.includes(m.id))];
+}
+
 let cache = null; // {path, mtimeMs, size, models}
 export function readCodexModels() {
   const path = codexModelsPath();

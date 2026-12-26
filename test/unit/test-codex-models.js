@@ -16,7 +16,7 @@ process.env.CODEX_HOME = join(T, "codex");
 mkdirSync(process.env.CODEX_HOME);
 const FILE = join(process.env.CODEX_HOME, "models_cache.json");
 
-const { readCodexModels, parseCodexModels, codexModelsPath, CODEX_MODELS_MAX, CODEX_MODEL_ID_RE, readCodexDefaults, codexConfigPath, codexLaunchFlags } = await import("../../server/codex-models.js");
+const { readCodexModels, parseCodexModels, codexModelsPath, CODEX_MODELS_MAX, CODEX_MODEL_ID_RE, readCodexDefaults, codexConfigPath, codexLaunchFlags, featuredCodexModels, orderCodexModels } = await import("../../server/codex-models.js");
 const { firedWarnings, resetWarnOnce } = await import("../../server/log.js");
 
 let passed = 0, failed = 0;
@@ -122,6 +122,19 @@ try {
   resetWarnOnce();
   ok(fl({ codexModel: "-x; rm", codexEffort: "high" }) === "[]" && firedWarnings.has("codex-launch-model:ag"), "a stored model of another shape → dropped with a warning, never silent");
   ok(fl({ codexModel: "gpt_6", codexEffort: "HIGH" }) === JSON.stringify(["-m", "gpt_6"]) && firedWarnings.has("codex-launch-effort:ag"), "a stored effort of another shape → dropped with a warning");
+
+  console.log("\n10. the phone's two first rows: the newest Astra, then the newest Sol");
+  const ids = (...xs) => xs.map((id) => ({ id, label: id, efforts: ["low"], defaultEffort: "low" }));
+  const REAL = ids("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna");
+  ok(JSON.stringify(featuredCodexModels(REAL)) === JSON.stringify(["gpt-6.3-astra", "gpt-6.2-sol"]), `the real id set → gpt-6.3-astra, gpt-6.2-sol (${featuredCodexModels(REAL)})`);
+  const SHUF = ids("gpt-6-luna", "gpt-6-sol", "gpt-5.6-sol", "gpt-6-astra", "gpt-6.10-sol", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-astra");
+  ok(JSON.stringify(featuredCodexModels(SHUF)) === JSON.stringify(["gpt-6.3-astra", "gpt-6.10-sol"]), `versions compared numerically, not by list place or as text (6.10 > 6.2 > 6 > 5.6) (${featuredCodexModels(SHUF)})`);
+  ok(JSON.stringify(orderCodexModels(SHUF).map((m) => m.id)) === JSON.stringify(["gpt-6.3-astra", "gpt-6.10-sol", "gpt-6-luna", "gpt-6-sol", "gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-astra"]), "orderCodexModels: the two first, the rest in the list's order");
+  ok(JSON.stringify(featuredCodexModels(ids("gpt-6-luna", "gpt-6.2-sol", "gpt-5-mini"))) === JSON.stringify(["gpt-6.2-sol", "gpt-6-luna"]), "no Astra → Sol, then the list's next model");
+  ok(JSON.stringify(featuredCodexModels(ids("gpt-6-luna", "gpt-6-astra", "gpt-5-mini"))) === JSON.stringify(["gpt-6-astra", "gpt-6-luna"]), "no Sol → Astra, then the list's next model");
+  ok(JSON.stringify(featuredCodexModels(ids("a-1", "b-2", "c-3"))) === JSON.stringify(["a-1", "b-2"]), "neither family → the list's first two");
+  ok(JSON.stringify(featuredCodexModels(ids("gpt-6-astra"))) === JSON.stringify(["gpt-6-astra"]) && JSON.stringify(featuredCodexModels([])) === "[]", "one model → one row; none → none");
+  ok(JSON.stringify(featuredCodexModels(ids("gpt-6-astrabig", "gpt-6-solar", "x-astra"))) === JSON.stringify(["gpt-6-astrabig", "gpt-6-solar"]), "only an id ENDING in <version>-astra / -sol counts");
 } finally {
   console.warn = origWarn;
   rmSync(T, { recursive: true, force: true });
