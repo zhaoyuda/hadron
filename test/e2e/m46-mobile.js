@@ -29,6 +29,12 @@
  *   - the offline banner while /api fails, gone once it answers
  *   - a codex conversation (m38's rollout) paints
  *   - a hostile reply (<img onerror>, <script>, [x](javascript:)) renders inert
+ *   - bottom sheets (Back / backdrop close): ⋮ = Session details / Background tasks / Pin (PATCH,
+ *     pinned first with a mark); Files = download links; the context ring opens Usage with
+ *     the quota (stubbed /api/quota, fetched on open only); the model pill picks /model as ONE
+ *     idle outbox entry for that agent, codex says switch in the terminal
+ *   - "+" attachments: greyed while uploading (Send disabled), never attached to another agent,
+ *     paths appended to the message one per line; 13 MB image / .exe fail with reasons
  *   - the page requests none of the desktop client's files
  * marked is served from /m (no outside request is made). Screenshots: m46-list,
  * m46-conversation, m46-permission, m46-composer, m46-360 (360×780).
@@ -631,6 +637,157 @@ try {
   await page.unroute("**/api/sessions");
   for (const x of held) await x.abort().catch(() => {});
   r.ok(await until(() => page.locator("#offline").isHidden(), 10000), "…and recovers once the server answers");
+
+  // ── bottom sheets: ⋮ menu, Back closes, pin / unpin ──
+  const sheet = page.locator("#sheet"), sheetRows = page.locator("#sheet-body .sh-row");
+  const reqs = [];
+  page.on("request", (q) => { if (q.method() !== "GET" && q.url().includes("/api/")) reqs.push({ m: q.method(), p: new URL(q.url()).pathname, b: q.postData() }); });
+  await rows.locator('.row[data-id="alpha"]').tap();
+  r.ok(await until(async () => (await items.locator(".msg.user").count()) > 0), "alpha opens again");
+  await page.locator("#more").tap();
+  r.ok(await until(() => sheet.isVisible(), 3000), "⋮ opens a bottom sheet");
+  const menu = (await sheetRows.allTextContents()).map((t) => t.trim());
+  r.ok(menu.join("|") === "Session details|Background tasks|Pin", `the menu is exactly Session details / Background tasks / Pin (${menu.join(" / ")})`);
+  await page.goBack();
+  r.ok(await until(() => sheet.isHidden(), 3000) && new URL(page.url()).hash === "#alpha" && await page.locator("#conv-screen").isVisible(), "Back closes the sheet and stays on the conversation");
+  await page.locator("#more").tap(); await until(() => sheet.isVisible(), 3000);
+  await page.locator("#sheet-back").tap({ position: { x: 200, y: 40 } });
+  r.ok(await until(() => sheet.isHidden(), 3000) && new URL(page.url()).hash === "#alpha", "a backdrop tap closes it");
+  await page.goBack();
+  r.ok(await until(() => page.locator("#list-screen").isVisible(), 3000), "…and the next Back goes to the list (the sheet's history entry was taken off)");
+  await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  await page.locator("#more").tap(); await until(() => sheet.isVisible(), 3000);
+  await sheetRows.nth(0).tap();
+  const details = await page.locator("#sheet-body").textContent();
+  r.ok((await page.locator("#sheet-title").textContent()) === "Session details" && /Alpha/.test(details) && /claude/.test(details) && details.includes(ws) && /Workers/.test(details), "Session details: name, backend, folder, group");
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await page.locator("#more").tap(); await until(() => sheet.isVisible(), 3000);
+  await sheetRows.nth(1).tap();
+  r.ok(/Nothing running in the background/.test(await page.locator("#sheet-body").textContent()), "Background tasks: nothing running");
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await page.locator("#more").tap(); await until(() => sheet.isVisible(), 3000);
+  const nPatch = reqs.length;
+  await sheetRows.nth(2).tap();
+  r.ok(await until(async () => (await agentRec("alpha")).pinned === true, 5000), "Pin → PATCH {pinned: true} on the record");
+  const pinReq = reqs.slice(nPatch).filter((x) => x.m === "PATCH" && x.b && "pinned" in JSON.parse(x.b));
+  r.ok(pinReq.length === 1 && pinReq[0].p === "/api/sessions/alpha" && JSON.parse(pinReq[0].b).pinned === true, "…one PATCH to alpha");
+  r.ok(await until(() => sheet.isHidden(), 3000) && new URL(page.url()).hash === "#alpha", "…the sheet closes, still on alpha");
+  await page.locator("#back").tap();
+  r.ok(await until(async () => (await rows.locator(".row").first().getAttribute("data-id")) === "alpha" && await rows.locator('.row[data-id="alpha"] .pin-mark').count() === 1, 5000), "a pinned agent sorts first with a pin mark");
+
+  // ── Files sheet ──
+  await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  await page.locator("#files").tap(); await until(() => sheet.isVisible(), 3000);
+  const fileLink = page.locator('#sheet-body a.sh-row[download]').first();
+  r.ok(await until(async () => (await fileLink.count()) === 1, 3000), "Files: the file the session edited is a download link");
+  const href = await fileLink.getAttribute("href");
+  r.ok(href === `/api/file?path=${encodeURIComponent(join(ws, "server/index.js"))}` && (await fileLink.getAttribute("download")) === "index.js" && /server\/index\.js/.test(await fileLink.textContent()), `…href ${href}, download index.js, name + path`);
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await page.locator("#back").tap();
+  await rows.locator('.row[data-id="dave"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  await page.locator("#files").tap(); await until(() => sheet.isVisible(), 3000);
+  r.ok(/No files yet/.test(await page.locator("#sheet-body").textContent()), "a shell agent: \"No files yet\"");
+  r.ok(await page.locator("#model").isHidden() && await page.locator("#ctx").isHidden(), "…no model pill, no context ring");
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await page.locator("#back").tap();
+
+  // ── context ring + Usage sheet (sessions and /api/quota stubbed) ──
+  await page.route("**/api/sessions", async (route) => {
+    const res = await route.fetch(); const list = await res.json();
+    for (const s of list) if (s.id === "alpha") s.context = { pct: 64, level: "warn", source: "transcript", tokens: 128000, window: 200000 };
+    return route.fulfill({ response: res, json: list });
+  });
+  let quotaN = 0;
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  await page.route("**/api/quota", (route) => { quotaN++; return route.fulfill({ json: {
+    claude: { at: now(), windows: [{ key: "five_hour", label: "5h", usedPct: 61, resetsAt: reset }, { key: "seven_day", label: "7d", usedPct: 12, resetsAt: reset + 86400 * 3 }] },
+    codex: { at: now(), windows: [{ key: "primary", label: "5h", usedPct: 90, resetsAt: reset }] },
+    sources: [{ name: "modal", label: "Modal", at: now(), windows: [{ key: "m", label: "credits", usedPct: 40, resetsAt: null, detail: "$12 of $30", level: "ok" }] }],
+    sourceProblems: [{ name: "colab", file: "colab.json", error: "bad json" }], at: now() } }); });
+  await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  const ring = page.locator("#ctx");
+  r.ok(await until(async () => (await ring.isVisible()) && (await ring.textContent()).trim() === "64", 6000) && /warn/.test(await ring.getAttribute("class")), "the context ring shows 64 (amber)");
+  await ring.tap(); await until(() => sheet.isVisible(), 3000);
+  const usage = page.locator("#sheet-body");
+  r.ok(await until(async () => /Modal/.test(await usage.textContent()), 4000), "Usage sheet loads the quota");
+  const ut = await usage.textContent();
+  r.ok(/64% used · 128k of 200k tokens/.test(ut), "…context line: 64% used · 128k of 200k");
+  r.ok(/Claude/.test(ut) && /61%/.test(ut) && /12%/.test(ut) && /Codex/.test(ut) && /90%/.test(ut) && /\$12 of \$30/.test(ut) && /colab: bad json/.test(ut), "…Claude, Codex, the Modal source with its detail, the colab problem line");
+  r.ok(/resets \d\d:\d\d/.test(ut) && /resets [A-Z][a-z]{2} \d\d:\d\d/.test(ut), "…resets as HH:MM today, weekday HH:MM later");
+  r.ok(await usage.locator(".qbar.bad").count() === 1 && await usage.locator(".qbar.warn").count() === 1, "…90% red, 61% amber");
+  r.ok(quotaN === 1, `…fetched once on open (${quotaN})`);
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  await sleep(1500);
+  r.ok(quotaN === 1, "closed: no more quota requests");
+  await page.unroute("**/api/sessions"); await page.unroute("**/api/quota");
+
+  // ── model / effort picker (alpha runs the m33 fixture, not a real claude) ──
+  const mpill = page.locator("#model");
+  r.ok(await until(async () => /^Opus 5\.5/.test((await mpill.textContent()) || ""), 6000), `the pill shows the conversation's model (${await mpill.textContent()})`);
+  const ast = await until(async () => ["idle", "done"].includes((await agentRec("alpha")).state), 8000);
+  r.ok(ast, `alpha at its prompt before the pick (${(await agentRec("alpha")).state})`);
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  const mrows = (await sheetRows.allTextContents()).map((t) => t.trim());
+  r.ok(mrows.includes("Opus✓") && mrows.includes("Sonnet") && mrows.includes("XHigh") && mrows.length === 12, `rows: 7 models (Opus ✓) + 5 efforts (${mrows.join(", ")})`);
+  const nMsg = reqs.length;
+  await sheetRows.filter({ hasText: /^Sonnet$/ }).tap();
+  r.ok(await until(() => sheet.isHidden(), 3000) && /Switching…/.test(await mpill.textContent()), "a pick closes the sheet; the pill says Switching…");
+  await sleep(800);
+  const picks = reqs.slice(nMsg).filter((x) => x.p.endsWith("/message"));
+  const pb = picks[0] && JSON.parse(picks[0].b);
+  r.ok(picks.length === 1 && picks[0].p === "/api/sessions/alpha/message" && pb.text === "/model sonnet" && pb.when === "idle" && pb.requestId && pb.deviceId, `exactly one idle outbox entry to alpha: /model sonnet (${picks.length})`);
+  r.ok(await until(() => count("/model sonnet") === 1, 10000), "…typed into alpha's fixture once");
+  await page.locator("#back").tap();
+  await rows.locator('.row[data-id="cx"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  r.ok(await until(async () => /gpt/.test((await mpill.textContent()) || ""), 6000), `codex: the pill shows its model (${await mpill.textContent()})`);
+  await mpill.tap(); await until(() => sheet.isVisible(), 3000);
+  r.ok(/Switch in the terminal/.test(await page.locator("#sheet-body").textContent()) && await sheetRows.count() === 0, "…the sheet says Switch in the terminal, no rows");
+  await page.goBack(); await until(() => sheet.isHidden(), 3000);
+  r.ok(!reqs.slice(nMsg + 1).some((x) => x.p.endsWith("/message") && /\/(model|effort)/.test(x.b || "")), "no other /model or /effort was sent");
+  await page.locator("#back").tap();
+
+  // ── attachments ──
+  const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+  let release; const gate = new Promise((res) => { release = res; });
+  await page.route("**/api/sessions/alpha/upload", async (route) => { await gate; return route.continue(); });
+  await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  const chips = page.locator("#chips .chip"), sendBtn = page.locator("#send");
+  const nUp = reqs.length;
+  await page.setInputFiles("#file", [{ name: "shot.png", mimeType: "image/png", buffer: PNG }, { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hello\n") }]);
+  r.ok(await until(async () => (await chips.count()) === 2 && (await page.locator("#chips .chip.up").count()) === 2, 3000), "two files picked → two greyed chips");
+  r.ok(await page.locator("#chips .chip img").count() === 1, "…the image has a thumbnail");
+  await page.locator("#input").fill("看这两个");
+  r.ok(await sendBtn.isDisabled(), "Send is disabled while an upload is in flight");
+  await page.locator("#back").tap();
+  await rows.locator('.row[data-id="beta"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  release(); await sleep(1500);
+  r.ok(await page.locator("#chips").isHidden() && await chips.count() === 0, "an upload finishing while another agent is open attaches nothing there");
+  await page.locator("#back").tap();
+  await rows.locator('.row[data-id="alpha"]').tap(); await until(() => page.locator("#conv-screen").isVisible(), 3000);
+  r.ok(await until(async () => (await page.locator("#chips .chip.done").count()) === 2, 5000), "back on alpha: both chips solid");
+  const ups = reqs.slice(nUp).filter((x) => x.p.endsWith("/upload"));
+  r.ok(ups.length === 2 && ups.every((x) => x.p === "/api/sessions/alpha/upload"), "…two uploads, both to alpha");
+  if (!(await page.locator("#input").inputValue())) await page.locator("#input").fill("看这两个");
+  r.ok(await sendBtn.isEnabled(), "…Send enabled");
+  const nSend = reqs.length;
+  await sendBtn.tap();
+  await sleep(800);
+  const sent = reqs.slice(nSend).filter((x) => x.p.endsWith("/message")).map((x) => JSON.parse(x.b).text);
+  const lines = (sent[0] || "").split("\n");
+  r.ok(sent.length === 1 && lines[0] === "看这两个" && /\/\.hadron\/uploads\/alpha\/img-[^/]+\.png$/.test(lines[1]) && /\/\.hadron\/uploads\/alpha\/file-[^/]+\.txt$/.test(lines[2]) && lines.length === 3, `the message ends with the two uploaded paths, one per line (${JSON.stringify(sent)})`);
+  r.ok(await chips.count() === 0, "…the chips are gone after Send");
+  await page.unroute("**/api/sessions/alpha/upload");
+  const nBig = reqs.length;
+  await page.setInputFiles("#file", [{ name: "big.png", mimeType: "image/png", buffer: Buffer.alloc(13 * 1024 * 1024) }, { name: "tool.exe", mimeType: "application/x-msdownload", buffer: Buffer.from("MZ") }]);
+  r.ok(await until(async () => (await page.locator("#chips .chip.failed").count()) === 2, 5000), "a 13 MB image and an .exe fail");
+  const errs = await page.locator("#chips .chip-err").allTextContents();
+  r.ok(errs[0] === "Too large (13.0 MB, limit 12 MB)" && /\.exe files cannot be attached/.test(errs[1]), `…with their reasons (${errs.join(" | ")})`);
+  r.ok(reqs.slice(nBig).filter((x) => x.p.endsWith("/upload")).length === 1, "…the oversized image is never uploaded");
+  r.ok(await sendBtn.isDisabled() || await sendBtn.isHidden(), "…failed chips alone do not enable Send");
+  await page.locator("#chips .chip-x").first().tap(); await page.locator("#chips .chip-x").first().tap();
+  r.ok(await page.locator("#chips").isHidden(), "× removes them");
+  await shot(page, "sheets");
+  await page.locator("#back").tap();
 
   // ── 360 × 780 ──
   await page.setViewportSize({ width: 360, height: 780 });

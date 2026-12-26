@@ -25,6 +25,13 @@
         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
       <div class="bar-title"><div id="title"></div><div id="sub"></div></div>
+      <button id="ctx" class="ring" type="button" aria-label="Usage" hidden><span></span></button>
+      <button id="files" class="icon" type="button" aria-label="Files">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+      </button>
+      <button id="more" class="icon" type="button" aria-label="More">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="5" r="1.9" fill="currentColor"/><circle cx="12" cy="12" r="1.9" fill="currentColor"/><circle cx="12" cy="19" r="1.9" fill="currentColor"/></svg>
+      </button>
     </header>
     <main id="scroll" class="scroller conv">
       <button id="earlier" class="earlier" type="button" hidden>Load earlier</button>
@@ -38,14 +45,30 @@
       <div id="note" class="note" hidden></div>
       <div id="card" class="card" hidden></div>
       <div class="composer">
+        <div id="chips" class="chips" hidden></div>
         <textarea id="input" rows="1" placeholder="Message" enterkeyhint="enter" autocomplete="off"></textarea>
+        <div class="tools">
+        <button id="attach" class="tool" type="button" aria-label="Attach files">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+        </button>
+        <input id="file" type="file" multiple hidden />
+        <button id="model" class="mpill" type="button" hidden></button>
+        <span class="grow"></span>
         <button id="send" class="send" type="button" aria-label="Send">
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <button id="stop" class="send stop" type="button" aria-label="Stop" hidden><span></span></button>
+        </div>
       </div>
     </footer>
   </section>
+
+  <div id="sheet-back" class="sheet-back" hidden></div>
+  <div id="sheet" class="sheet" role="dialog" aria-labelledby="sheet-title" hidden>
+    <div class="sheet-grip"></div>
+    <h2 id="sheet-title"></h2>
+    <div id="sheet-body"></div>
+  </div>
 
   <div id="toast" class="toast" role="status" hidden></div>
 

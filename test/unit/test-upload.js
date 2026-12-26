@@ -124,6 +124,34 @@ async function main() {
     ok(rBig.status === 413, `oversize body (13mb > 12mb limit) → 413 (got ${rBig.status})`);
   }
 
+  console.log("\n[non-image files: X-Upload-Ext]");
+  {
+    const TXT = Buffer.from("第一行\nline two\n");
+    const r = await upload(`/api/sessions/${A}/upload`, TXT, "application/octet-stream", { "X-Upload-Ext": "md" });
+    const j = await r.json();
+    ok(r.status === 200 && /\/file-\d+-[a-z0-9]{4}\.md$/.test(j.path || "") && (j.path || "").startsWith(join(WS, ".hadron", "uploads", A) + "/"), `octet-stream + X-Upload-Ext md → file-<ts>-<rand>.md in the agent's uploads (${(j.path || "").split("/").pop()})`);
+    ok(readFileSync(j.path).equals(TXT) && j.bytes === TXT.length, "…bytes on disk match");
+    const rPdf = await upload(`/api/sessions/${A}/upload`, Buffer.from("%PDF-1.4"), "application/pdf", { "X-Upload-Ext": "PDF" });
+    ok(rPdf.status === 200 && /\.pdf$/.test((await rPdf.json()).path || ""), "application/pdf + PDF (case folded) → .pdf");
+    const rTxt = await upload(`/api/sessions/${A}/upload`, TXT, "text/plain", { "X-Upload-Ext": "txt" });
+    ok(rTxt.status === 200 && /\.txt$/.test((await rTxt.json()).path || ""), "text/plain + txt → .txt");
+    for (const bad of ["html", "svg", "htm", "exe", "a.b", "../x", "toolongext", ""]) {
+      const rb = await upload(`/api/sessions/${A}/upload`, TXT, "application/octet-stream", bad ? { "X-Upload-Ext": bad } : {});
+      ok(rb.status === 415, `X-Upload-Ext ${JSON.stringify(bad)} → 415 (got ${rb.status})`);
+    }
+    const rNoExt = await upload(`/api/sessions/${A}/upload`, Buffer.alloc(13 * 1024 * 1024, 65), "text/plain");
+    ok(rNoExt.status === 415, `a header-less text/plain body over 12 MB is still 415, never read (got ${rNoExt.status})`);
+    const rBigF = await upload(`/api/sessions/${A}/upload`, Buffer.alloc(13 * 1024 * 1024, 65), "application/octet-stream", { "X-Upload-Ext": "txt" });
+    ok(rBigF.status === 413, `a 13 MB file → 413 (got ${rBigF.status})`);
+    const rImg = await upload(`/api/sessions/${A}/upload`, PNG, "image/png", { "X-Upload-Ext": "txt" });
+    const ji = await rImg.json();
+    ok(rImg.status === 200 && /\/img-\d+-[a-z0-9]{4}\.png$/.test(ji.path || ""), "an image ignores X-Upload-Ext (img-…png)");
+    const rSvg = await upload(`/api/sessions/${A}/upload`, Buffer.from("<svg/>"), "image/svg+xml", { "X-Upload-Ext": "txt" });
+    ok(rSvg.status === 415, "svg with X-Upload-Ext txt → still 415");
+    const rJson = await upload(`/api/sessions/${A}/upload`, Buffer.from("{}"), "application/json", { "X-Upload-Ext": "json" });
+    ok(rJson.status === 415, `application/json is not an upload type (the client sends octet-stream) → 415 (got ${rJson.status})`);
+  }
+
   console.log("\n[uploads accumulate, never clobber]");
   {
     const r1 = await upload(`/api/sessions/${A}/upload`, PNG, "image/png");

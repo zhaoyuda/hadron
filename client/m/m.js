@@ -176,17 +176,18 @@ function snippet(s) {
   return t.replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>|]/g, "").replace(/\s+/g, " ").trim().slice(0, 160);
 }
 function renderList() {
-  const list = [...sessions].sort((a, b) => rank(a) - rank(b) || lastAt(b) - lastAt(a));
+  const list = [...sessions].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || rank(a) - rank(b) || lastAt(b) - lastAt(a));
   const units = list.map((s) => {
     const st = stateOf(s), be = backendOf(s);
-    const d = { name: s.name || s.id, be, st, snip: snippet(s), when: ago(s.transcript?.lastActivityAt), parked: !!s.parked };
+    const d = { name: s.name || s.id, be, st, snip: snippet(s), when: ago(s.transcript?.lastActivityAt), parked: !!s.parked, pinned: !!s.pinned };
     return { key: s.id, d, sig: JSON.stringify(d) };
   });
   reconcile($("rows"), units, rowNodes, (u) => {
     const d = u.d, row = el("button", `row st-${d.st.cls}${d.parked ? " parked" : ""}`);
     row.type = "button"; row.dataset.id = u.key;
     const body = el("span", "row-body");
-    const l1 = el("span", "row-l1"); l1.append(el("span", "row-name", d.name), el("span", "row-when", d.when));
+    const l1 = el("span", "row-l1"); const nm = el("span", "row-name", d.name); if (d.pinned) nm.prepend(el("span", "pin-mark", "📌"));
+    l1.append(nm, el("span", "row-when", d.when));
     const l2 = el("span", "row-l2");
     if (d.st.label) l2.appendChild(el("span", "row-state", d.st.label));
     l2.appendChild(el("span", "row-snip", d.snip));
@@ -233,6 +234,7 @@ function applyPage(c, data, fromCursor) {
     if (fromCursor) return false;
   }
   c.conversationId = data.conversationId; c.generation = data.generation;
+  c.model = data.model || null; c.effort = data.effort || null;
   c.rev = data.more ? data.nextAfter : data.rev;
   setField(c, "readable", data.readable !== false); setField(c, "reason", null);
   if (!fromCursor) setField(c, "earlier", data.earlier === true || data.more === true);
@@ -295,7 +297,7 @@ async function pollConv() {
     if (!c.okAt) c.dirty = true; // the first answer turns "Loading…" into what it says
     c.okAt = Date.now();
   } catch { if (conv === c) { fail("c"); c.okAt = 0; c.tailSince = 0; } }
-  if (conv === c) { renderItems(); syncPending(); maybeAck(); }
+  if (conv === c) { renderItems(); syncPending(); maybeAck(); renderPill(); }
 }
 
 // ── items → units → DOM ──
@@ -503,6 +505,7 @@ function renderChrome() {
   const st = s ? stateOf(s) : { label: "", cls: "idle" }, sub = $("sub");
   sub.hidden = !st.label;
   sub.textContent = st.label; sub.className = `st-${st.cls}`;
+  renderRing(s); renderPill();
   renderSendStop();
 }
 
@@ -527,8 +530,9 @@ function canStop(s) {
 let stopping = false;
 function renderSendStop() {
   $("stop").hidden = !canStop(sess(openId)); $("stop").disabled = stopping;
-  $("send").hidden = !$("stop").hidden && !input.value.trim();
-  $("send").disabled = !input.value.trim();
+  const atts = attsOf(openId), ready = atts.some((a) => a.state === "done");
+  $("send").hidden = !$("stop").hidden && !input.value.trim() && !ready;
+  $("send").disabled = (!input.value.trim() && !ready) || atts.some((a) => a.state === "up"); // an upload in flight holds Send
 }
 for (const id of ["send", "stop"]) $(id).addEventListener("pointerdown", (e) => e.preventDefault()); // keep the keyboard up
 $("send").addEventListener("click", () => { if (!composing) send(); }); // mid-composition the text is not committed: the tap is ignored
@@ -608,9 +612,11 @@ async function refreshOutbox(agent) {
   if (openId === agent) renderPending();
 }
 function send() {
-  const text = input.value.replace(/\s+$/, "");
-  if (!text.trim() || !openId) return;
-  const agent = openId;
+  if (!openId || $("send").disabled) return;
+  const agent = openId, paths = attsOf(agent).filter((a) => a.state === "done").map((a) => a.path);
+  const text = [input.value.replace(/\s+$/, ""), ...paths].filter((x) => x.trim()).join("\n"); // attached files as bare paths, one per line
+  if (!text) return;
+  clearAtts(agent);
   const row = { id: newId(), text, at: new Date().toISOString(), state: "sending", ord0: conv?.id === agent && conv.okAt ? lastOrd(conv) : null, t: Date.now() };
   rowsOf(agent).push(row); savePending(agent); // kept before the composer is cleared
   input.value = ""; autosize();
@@ -808,6 +814,253 @@ async function answer(d, body) {
   refreshNow();
 }
 
+// ── attachments: each file uploads as soon as it is picked; Send waits for them ──
+// In memory only, per agent (a file picked for one agent never goes to another).
+const atts = new Map(); // agentId → [{ id, name, ext, img, url, state: up|done|failed, path, error }]
+const attsOf = (id) => atts.get(id) || [];
+const IMG_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const UPLOAD_MAX = 12 * 1024 * 1024;
+function clearAtts(agent) { for (const a of attsOf(agent)) if (a.url) URL.revokeObjectURL(a.url); atts.delete(agent); if (openId === agent) renderChips(); }
+$("attach").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", () => {
+  const agent = openId, files = [...$("file").files]; $("file").value = "";
+  if (!agent || !files.length) return;
+  const list = attsOf(agent); atts.set(agent, list);
+  for (const f of files) {
+    const img = IMG_TYPES.has(f.type), ext = (/\.([A-Za-z0-9]{1,8})$/.exec(f.name)?.[1] || "bin").toLowerCase();
+    const a = { id: newId(), name: f.name || "file", ext, img, url: img ? URL.createObjectURL(f) : null, state: "up" };
+    list.push(a);
+    if (f.size > UPLOAD_MAX) { a.state = "failed"; a.error = `Too large (${(f.size / 1048576).toFixed(1)} MB, limit 12 MB)`; } else upload(agent, a, f);
+  }
+  renderChips(); renderSendStop();
+});
+async function upload(agent, a, f) {
+  const headers = { "content-type": a.img ? f.type : "application/octet-stream" };
+  if (!a.img) headers["x-upload-ext"] = a.ext;
+  if (TOKEN) headers["x-hadron-token"] = TOKEN;
+  try {
+    const res = await fetch(`/api/sessions/${enc(agent)}/upload`, { method: "POST", headers, body: f });
+    let j = null; try { j = await res.json(); } catch {}
+    if (res.ok && j?.path) { a.state = "done"; a.path = j.path; } else { a.state = "failed"; a.error = j?.error || `HTTP ${res.status}`; }
+  } catch { a.state = "failed"; a.error = "No answer from the server"; }
+  if (openId === agent) { renderChips(); renderSendStop(); }
+}
+function renderChips() {
+  const box = $("chips"), list = attsOf(openId);
+  box.hidden = !list.length;
+  box.replaceChildren(...list.map((a) => {
+    const c = el("div", `chip ${a.state}`); c.dataset.id = a.id;
+    if (a.url) { const im = el("img"); im.src = a.url; im.alt = ""; c.appendChild(im); } else c.appendChild(el("span", "ext", a.ext));
+    const t = el("span", "chip-text"); t.appendChild(el("span", "chip-name", a.name));
+    if (a.error) t.appendChild(el("span", "chip-err", a.error));
+    const x = el("button", "chip-x", "×"); x.type = "button"; x.setAttribute("aria-label", `Remove ${a.name}`);
+    x.addEventListener("click", () => { const l = attsOf(openId), i = l.indexOf(a); if (i >= 0) l.splice(i, 1); if (a.url) URL.revokeObjectURL(a.url); renderChips(); renderSendStop(); });
+    c.append(t, x); return c;
+  }));
+}
+
+// ── bottom sheet: one at a time; it pushes a history entry so Back closes it ──
+let sheetOpen = false, sheetTimer = 0, sheetGen = 0;
+function openSheet(title, render) {
+  if (!sheetOpen) { history.pushState({ id: openId, sheet: true }, "", location.href); sheetOpen = true; }
+  clearInterval(sheetTimer); sheetTimer = 0; sheetGen++;
+  $("sheet-title").textContent = title;
+  const body = $("sheet-body"); body.replaceChildren(); render(body);
+  $("sheet").hidden = false; $("sheet-back").hidden = false;
+}
+function closeSheet(quiet) {
+  if (!sheetOpen) return;
+  sheetOpen = false; clearInterval(sheetTimer); sheetTimer = 0; sheetGen++;
+  $("sheet").hidden = true; $("sheet-back").hidden = true; $("sheet-body").replaceChildren();
+  if (!quiet && history.state?.sheet) history.back();
+}
+$("sheet-back").addEventListener("click", () => closeSheet());
+function shRow(tag, name, dim) {
+  const r = el(tag, "sh-row"); if (tag === "button") r.type = "button";
+  const m = el("span", "sh-main"); m.appendChild(el("span", "sh-name", name));
+  if (dim) m.appendChild(el("span", "sh-dim", dim));
+  r.appendChild(m); return r;
+}
+function kv(body, k, v) { if (v == null || v === "") return; const r = el("div", "sh-kv"); r.append(el("span", null, k), el("span", null, String(v))); body.appendChild(r); }
+
+// ── model / effort (the desktop composer bar's rules) ──
+const MODELS = [
+  { alias: "fable", label: "Fable", family: "fable", long: false }, { alias: "fable[1m]", label: "Fable · 1M context", family: "fable", long: true },
+  { alias: "opus", label: "Opus", family: "opus", long: false }, { alias: "opus[1m]", label: "Opus · 1M context", family: "opus", long: true },
+  { alias: "sonnet", label: "Sonnet", family: "sonnet", long: false }, { alias: "sonnet[1m]", label: "Sonnet · 1M context", family: "sonnet", long: true },
+  { alias: "haiku", label: "Haiku", family: "haiku", long: false },
+];
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const SWITCH_BLOCKS = new Set(["Model unavailable", "Usage limit", "Context full", "Login needed"]);
+const cap = (e) => (e === "xhigh" ? "XHigh" : e ? e[0].toUpperCase() + e.slice(1) : "");
+function modelLabel(m) {
+  const x = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/i.exec(m || "");
+  return x ? `${cap(x[1].toLowerCase())} ${x[2]}${x[3] ? `.${x[3]}` : ""}${x[4] ? " (1M context)" : ""}` : m || "";
+}
+const isModel = (cur, m) => !!cur && cur.toLowerCase().includes(m.family) && /1m/i.test(cur) === m.long;
+function switchBlock(s) {
+  const be = backendOf(s);
+  if (be === "pi") return s.piControl?.connected ? "" : "Hadron's Pi extension is not connected — switch in Pi's terminal";
+  if (be !== "claude") return "Switch in the terminal";
+  if (!conv?.conversationId) return "No claude conversation in this agent";
+  if (s.state === "working") return "Claude is working — switch once the turn is over";
+  if (s.state === "blocked") return !s.dialog && SWITCH_BLOCKS.has(s.blockReason) ? "" : "Claude is waiting on a dialog — answer it first";
+  return s.state === "idle" || s.state === "done" ? "" : "Claude is not at its prompt";
+}
+function pillText(s) {
+  const be = backendOf(s), p = s.piControl;
+  if (be === "shell") return "";
+  if (be === "pi" && p?.connected) {
+    const m = (p.models || []).find((x) => x.provider === p.model?.provider && x.id === p.model?.id);
+    return [m?.name || p.model?.id, p.thinking].filter(Boolean).join(" · ");
+  }
+  return [modelLabel(conv?.model), cap(conv?.effort)].filter(Boolean).join(" · ");
+}
+let switching = null; // { agent, kind, want, at } — "Switching…" until the conversation shows it, at most 20 s
+function renderPill() {
+  const s = sess(openId), b = $("model"), w = switching;
+  if (w && w.agent === openId && conv?.id === openId && (Date.now() - w.at > 20000 || (w.kind === "model" ? isModel(conv.model, w.want) : conv.effort === w.want))) switching = null;
+  const t = !s ? "" : switching?.agent === openId ? "Switching…" : pillText(s);
+  b.hidden = !t; b.textContent = t;
+}
+function pick(body, name, on, why, go, dim) {
+  const r = shRow("button", name, dim); if (on) r.appendChild(el("span", "sh-check", "✓"));
+  r.disabled = !!why; r.addEventListener("click", () => { closeSheet(); go(); });
+  body.appendChild(r);
+}
+$("model").addEventListener("click", () => {
+  const s = sess(openId); if (!s) return;
+  openSheet("Model", (body) => {
+    const why = switchBlock(s), be = backendOf(s), p = s.piControl;
+    if (why) body.appendChild(el("p", "sh-note", why));
+    if (be === "claude") {
+      body.appendChild(el("div", "sh-label", "Model"));
+      for (const m of MODELS) pick(body, m.label, isModel(conv?.model, m), why, () => claudeSwitch(s.id, "model", m));
+      body.appendChild(el("p", "sh-note", "Sends /model — claude also saves it as the default for new sessions."));
+      body.appendChild(el("div", "sh-label", "Effort"));
+      for (const e of EFFORTS) pick(body, cap(e), conv?.effort === e, why, () => claudeSwitch(s.id, "effort", e));
+      body.appendChild(el("p", "sh-note", "Sends /effort to this session."));
+    } else if (be === "pi" && !why) {
+      body.appendChild(el("div", "sh-label", "Model"));
+      for (const m of p.models || []) pick(body, m.name || m.id, m.provider === p.model?.provider && m.id === p.model?.id, "", () => piSwitch(s.id, { model: { provider: m.provider, id: m.id } }), m.provider);
+      body.appendChild(el("div", "sh-label", "Thinking"));
+      for (const l of p.levels || []) pick(body, cap(l), p.thinking === l, "", () => piSwitch(s.id, { thinking: l }));
+    }
+  });
+});
+async function claudeSwitch(agent, kind, v) {
+  switching = { agent, kind, want: v, at: Date.now() }; renderPill();
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(agent)}/message`, { method: "POST", body: { text: kind === "model" ? `/model ${v.alias}` : `/effort ${v}`, requestId: newId(), when: "idle", deviceId }, timeout: 20000 }); } catch {}
+  if (!r?.ok) { if (switching?.agent === agent) switching = null; toast(r?.data?.error || (r ? `Not sent (HTTP ${r.status})` : "No answer from the server")); }
+  renderPill(); refreshNow();
+}
+async function piSwitch(agent, body) {
+  let r = null;
+  try { r = await api(`/api/sessions/${enc(agent)}/pi/setting`, { method: "POST", body }); } catch {}
+  if (!r?.ok) toast(r?.data?.error || (r ? `Not switched (HTTP ${r.status})` : "No answer from the server"));
+  refreshNow();
+}
+
+// ── context ring + Usage sheet (quota fetched on open and every 60 s while open) ──
+function renderRing(s) {
+  const c = s?.context, b = $("ctx");
+  b.hidden = typeof c?.pct !== "number"; if (b.hidden) return;
+  b.style.setProperty("--p", Math.max(0, Math.min(100, c.pct)));
+  b.className = `ring ${c.level === "hot" || c.level === "warn" ? c.level : ""}`;
+  b.firstElementChild.textContent = Math.round(c.pct);
+}
+const kfmt = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1000)}k`);
+function resetText(v) {
+  const ms = typeof v === "number" ? (v < 1e12 ? v * 1000 : v) : Date.parse(v || "");
+  if (!ms) return "";
+  const d = new Date(ms), hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return `resets ${d.toDateString() === new Date().toDateString() ? hm : `${d.toLocaleDateString([], { weekday: "short" })} ${hm}`}`;
+}
+function quotaRow(box, w) {
+  const r = el("div", "qrow"), line = el("div", "qline");
+  line.append(el("span", null, w.label || w.key || ""), el("span", "sh-dim", [`${Math.round(w.usedPct)}%`, resetText(w.resetsAt)].filter(Boolean).join(" · ")));
+  const lvl = w.level ? (w.level === "ok" ? "" : w.level) : w.usedPct >= 80 ? "bad" : w.usedPct >= 50 ? "warn" : "";
+  const bar = el("div", `qbar ${lvl}`), fill = el("span"); fill.style.width = `${Math.max(0, Math.min(100, w.usedPct))}%`; bar.appendChild(fill);
+  r.append(line, bar); if (w.detail) r.appendChild(el("div", "sh-dim", w.detail));
+  box.appendChild(r);
+}
+$("ctx").addEventListener("click", () => openSheet("Usage", (body) => {
+  const c = sess(openId)?.context;
+  body.appendChild(el("div", "sh-label", "Context"));
+  body.appendChild(el("div", "qrow", c ? `${Math.round(c.pct)}% used${c.tokens && c.window ? ` · ${kfmt(c.tokens)} of ${kfmt(c.window)} tokens` : ""}` : "Not known"));
+  const q = el("div"); q.appendChild(el("p", "sh-note", "Loading…")); body.appendChild(q);
+  const gen = sheetGen, load = async () => {
+    let d = null; try { d = await getJson("/api/quota"); } catch {}
+    if (gen !== sheetGen) return;
+    q.replaceChildren();
+    if (!d) { q.appendChild(el("p", "sh-note", "Quota not available")); return; }
+    for (const [label, ws] of [["Claude", d.claude?.windows], ["Codex", d.codex?.windows], ...(d.sources || []).map((x) => [x.label || x.name, x.windows])]) {
+      const shown = (ws || []).filter((w) => typeof w.usedPct === "number");
+      if (!shown.length) continue;
+      q.appendChild(el("div", "sh-label", label)); for (const w of shown) quotaRow(q, w);
+    }
+    for (const p of d.sourceProblems || []) q.appendChild(el("p", "sh-note", `${p.label || p.name}: ${p.stale ? "stale" : p.error || "unreadable"}`));
+    if (!q.childNodes.length) q.appendChild(el("p", "sh-note", "No quota sources"));
+  };
+  load(); sheetTimer = setInterval(load, 60000);
+}));
+
+// ── Files sheet: pinned files + files this session changed; a tap downloads (the cookie covers the GET) ──
+$("files").addEventListener("click", () => {
+  const s = sess(openId);
+  openSheet("Files", (body) => {
+    const done = new Set();
+    for (const [label, paths] of [["Pinned", (s?.artifacts || []).filter((a) => a.type === "file").map((a) => a.value)], ["Changed", (s?.files?.changed || []).map((f) => f.path)]]) {
+      const list = paths.filter((p) => typeof p === "string" && p && !done.has(p) && done.add(p));
+      if (!list.length) continue;
+      body.appendChild(el("div", "sh-label", label));
+      for (const p of list) {
+        const name = p.split("/").pop() || p, a = shRow("a", name, p);
+        a.href = `/api/file?path=${enc(p)}`; a.setAttribute("download", name);
+        body.appendChild(a);
+      }
+    }
+    if (!done.size) body.appendChild(el("p", "sh-note", "No files yet"));
+  });
+});
+
+// ── ⋮ menu: Session details, Background tasks, Pin / Unpin ──
+$("more").addEventListener("click", () => {
+  const s = sess(openId); if (!s) return;
+  openSheet(s.name || s.id, (body) => {
+    const item = (name, go) => { const r = shRow("button", name); r.addEventListener("click", go); body.appendChild(r); };
+    item("Session details", detailsSheet);
+    item("Background tasks", backgroundSheet);
+    item(s.pinned ? "Unpin" : "Pin", () => { closeSheet(); togglePin(s.id); });
+  });
+});
+function detailsSheet() {
+  const s = sess(openId); if (!s) return;
+  openSheet("Session details", (b) => {
+    kv(b, "Name", s.name || s.id); kv(b, "Backend", NAME[backendOf(s)]); kv(b, "State", stateOf(s).label || s.state);
+    kv(b, "Folder", s.cwd); kv(b, "Model", pillText(s));
+    kv(b, "Context", typeof s.context?.pct === "number" ? `${Math.round(s.context.pct)}% used` : "");
+    kv(b, "Goal", s.checkpoint?.goal); kv(b, "Next", s.checkpoint?.next); kv(b, "Group", s.group);
+  });
+}
+function backgroundSheet() {
+  const s = sess(openId); if (!s) return;
+  openSheet("Background tasks", (b) => {
+    const n = s.substatus?.count || 0, q = (s.outbox || []).filter((e) => e.state === "queued").length, plural = (k, w) => `${k} ${w}${k > 1 ? "s" : ""}`;
+    if (n && s.substatus.type === "shell") b.appendChild(shRow("div", plural(n, "background shell")));
+    if (n && s.substatus.type === "agents") b.appendChild(shRow("div", plural(n, "background agent")));
+    if (q) b.appendChild(shRow("div", plural(q, "queued message")));
+    if (!b.childNodes.length) b.appendChild(el("p", "sh-note", "Nothing running in the background"));
+  });
+}
+async function togglePin(id) {
+  const s = sess(id); if (!s) return;
+  const want = !s.pinned;
+  let r = null; try { r = await api(`/api/sessions/${enc(id)}`, { method: "PATCH", body: { pinned: want } }); } catch {}
+  if (r?.ok) { s.pinned = want; renderList(); toast(want ? "Pinned" : "Unpinned"); } else toast(r?.data?.error || "Not changed");
+}
+
 // ── attention: an agent whose conversation was read for a second is acked ──
 const acked = new Map();
 function maybeAck() {
@@ -831,6 +1084,7 @@ function openConv(id, push) {
     atBottom = true; unseen = false; $("pill").hidden = true; cardSt = null; $("card")._sig = "";
     let draft = ""; try { draft = localStorage.getItem(draftKey(id)) || ""; } catch {}
     input.value = draft;
+    renderChips();
   }
   $("list-screen").hidden = true; $("conv-screen").hidden = false;
   if (fresh) { autosize(); refreshOutbox(id); } // measured once the screen is shown
@@ -838,13 +1092,14 @@ function openConv(id, push) {
   refreshNow();
 }
 function showList() {
+  closeSheet(true);
   openId = null; conv = null; health.c = 0; renderOffline();
   $("items").replaceChildren(); $("pending").replaceChildren(); pendNodes.clear();
   const card = $("card"); card.replaceChildren(); card.hidden = true; card._sig = ""; cardSt = null; card.parentElement.classList.remove("noting");
   $("conv-screen").hidden = true; $("list-screen").hidden = false;
   renderList(); refreshNow();
 }
-function route() { const id = decodeURIComponent(location.hash.slice(1)); if (id) openConv(id, false); else showList(); }
+function route() { if (sheetOpen && !history.state?.sheet) { closeSheet(true); return; } const id = decodeURIComponent(location.hash.slice(1)); if (id) openConv(id, false); else showList(); }
 window.addEventListener("popstate", route);
 $("back").addEventListener("click", () => { if (history.state && history.state.id) history.back(); else { history.replaceState(null, "", location.pathname); showList(); } });
 

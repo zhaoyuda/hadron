@@ -3444,22 +3444,33 @@ async function deliverToPane(tmuxName, text, enter = true, guard = null, beforeE
   }
 }
 
-// Paste-to-upload: raw image bytes in, server-constructed absolute path out. The
-// client supplies NO path — extension comes from a Content-Type whitelist, the
-// directory from workspace + agent id, so there is no traversal surface. No svg:
-// pasted screenshots never are, and svg is a script vector.
+// Paste-to-upload: raw bytes in, server-constructed absolute path out. The
+// client supplies NO path — an image's extension comes from a Content-Type
+// whitelist, any other file's from the X-Upload-Ext header checked against
+// UPLOAD_FILE_EXTS, the directory from workspace + agent id, so there is no
+// traversal surface. No svg / html: script vectors. A non-image upload without
+// X-Upload-Ext is 415 (the desktop composer's large text paste relies on it).
 const UPLOAD_EXTS = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
-app.post("/api/sessions/:id/upload", express.raw({ type: "image/*", limit: "12mb" }), (req, res) => {
+const UPLOAD_FILE_EXTS = new Set(["txt", "md", "csv", "tsv", "json", "jsonl", "log", "pdf", "zip", "gz", "tar", "py", "ipynb", "js", "ts", "tsx", "jsx", "sh", "sql", "yaml", "yml", "toml", "r", "go", "rs", "java", "c", "h", "cpp", "diff", "patch"]);
+const UPLOAD_FILE_TYPE = (ct) => ct === "application/octet-stream" || ct === "application/pdf" || ct.startsWith("text/");
+const uploadCt = (req) => (req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+app.post("/api/sessions/:id/upload", express.raw({ type: (req) => { const ct = uploadCt(req); return ct.startsWith("image/") || (UPLOAD_FILE_TYPE(ct) && !!req.headers["x-upload-ext"]); }, limit: "12mb" }), (req, res) => {
   const { id } = req.params;
   if (!isValidId(id)) return res.status(400).json({ error: "invalid id" });
   if (!sessions.has(id)) return res.status(404).json({ error: "session not found" });
-  const ct = (req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
-  const ext = UPLOAD_EXTS[ct];
+  const ct = uploadCt(req);
+  let ext = UPLOAD_EXTS[ct], prefix = "img";
+  if (!ext && UPLOAD_FILE_TYPE(ct)) {
+    const want = String(req.headers["x-upload-ext"] || "").toLowerCase();
+    if (!want) return res.status(415).json({ error: `unsupported type: ${ct}` });
+    if (!/^[a-z0-9]{1,8}$/.test(want) || !UPLOAD_FILE_EXTS.has(want)) return res.status(415).json({ error: `.${want.slice(0, 8)} files cannot be attached` });
+    ext = want; prefix = "file";
+  }
   if (!ext) return res.status(415).json({ error: `unsupported image type: ${ct || "(none)"}` });
   if (!Buffer.isBuffer(req.body) || req.body.length === 0) return res.status(400).json({ error: "empty body" });
   const dir = join(getWorkspaceDir(), ".hadron", "uploads", id);
   const rand = randomBytes(4).readUInt32BE(0).toString(36).padStart(4, "0").slice(-4);
-  const file = join(dir, `img-${Date.now()}-${rand}.${ext}`);
+  const file = join(dir, `${prefix}-${Date.now()}-${rand}.${ext}`);
   try {
     mkdirSync(dir, { recursive: true });
     writeFileSync(file, req.body);

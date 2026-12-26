@@ -320,6 +320,9 @@ npm test
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
 #                            bare-shell pane is refused 409 unless force — no paste into zsh; an annotation on a file
 #                            outside the workspace is 403 until the file is pinned, then scope external, stored absolute;
+#                            test-upload: a non-image file is taken only with an X-Upload-Ext header (octet-stream, pdf or
+#                            text/* body; the extension from an allowlist — txt md csv json log pdf zip py ipynb sh sql yaml
+#                            …, else 415 ".<ext> files cannot be attached"), saved as file-<ts>-<rand>.<ext> beside the images;
 #                            test-annotations runs on a
 #                            private tmux socket against the claude-m34 fixture: the review trigger types "/hadron-review"
 #                            once, a pane at a bare shell gets nothing and the comment's dispatchError says "not running —
@@ -2119,7 +2122,25 @@ npm run test:e2e   # requires: npx playwright install chromium (one-time)
 #                            same item ids repaints; a conversation answering 500, empty, readable:false or complete:false is never acked (re-checked when the
 #                            ack would go), once it shows (complete, readable, non-empty) a 1-s dwell acks that attentionRev; a hung GET /api/sessions times out (8 s, body read included) and
 #                            polling goes on; 360×780 has no horizontal overflow; none of chat.js/markdown.js/tool-lines.js/
-#                            chat.css/app.js/style.css/xterm requested; m46-{list,conversation,permission,composer,360}.png)
+#                            chat.css/app.js/style.css/xterm requested; one bottom sheet (#sheet) for everything below, opened
+#                            with a history entry: Back or a backdrop tap closes it and the next Back goes to the list; ⋮ =
+#                            exactly Session details (name, backend, state, folder, model, context, goal/next, group) /
+#                            Background tasks (shells, agents, queued messages) / Pin|Unpin (one PATCH {pinned}; pinned
+#                            agents sort first with 📌); Files = pinned file artifacts + files.changed as <a href=/api/file?path=…
+#                            download>, "No files yet" when none (a shell agent); the context ring (#ctx, amber/red by the
+#                            wire's level) opens Usage: the context line + every /api/quota window (claude, codex, sources
+#                            with detail, sourceProblems as a line) with a thin bar and "resets HH:MM" / "resets Fri HH:MM",
+#                            quota fetched on open and every 60 s while open only (stubbed in the test); the model pill shows
+#                            the conversation's model · effort, a claude pick is ONE POST /message {text "/model <alias>" or
+#                            "/effort <level>", when "idle", requestId, deviceId} to that agent (typed once into the m33
+#                            fixture), "Switching…" until the wire shows it or 20 s; rows only where the desktop barBlock allows,
+#                            else the reason; Pi with piControl.connected → POST /pi/setting; codex / cursor "Switch in the
+#                            terminal"; "+" attaches files (input multiple): each uploads at once to /upload (png/jpeg/gif/webp
+#                            with their type, else octet-stream + X-Upload-Ext), a greyed pulsing chip until done, Send disabled
+#                            while any is in flight, chips belong to the agent they were picked for (in memory only; an upload
+#                            finishing while another agent is open shows nothing there), Send appends the paths one per line;
+#                            an image over 12 MB is "Too large (N MB, limit 12 MB)" and never uploaded, a refused type shows the
+#                            server's 415 text, × removes, no retry; m46-{list,conversation,permission,composer,sheets,360}.png)
 ```
 
 `npm run test:e2e` runs `test/e2e/run-all.js`, which executes every `m*.js`
