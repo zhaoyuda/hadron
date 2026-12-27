@@ -778,9 +778,37 @@ function dialogAtBottom(rawLines, dialog) {
 // limit, Model unavailable, …) is no dialog: typing at claude's prompt is how
 // it is left.
 export function claudeDialogHold(lines, opts = {}) {
+  return claudeDialogHoldRule(lines, opts) ? "Needs input" : null;
+}
+// The reads between a paste and its Enter. `read()` answers the rule holding
+// the keystroke on a fresh capture (null = clear). A clear first read sends at
+// once. After a held read, Enter goes only after two clear reads in a row —
+// one clear frame between two frames of a dialog never lets it in — within
+// `reads` reads, `gapMs` apart. → { hold, first, last, n }.
+export async function enterHoldReads(read, { reads = 5, gapMs = 600, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  let first = null, last = null, clear = 0;
+  for (let n = 1; ; n++) {
+    const rule = await read();
+    if (!rule) {
+      if (!first) return { hold: false, first, last, n };
+      if (++clear >= 2) return { hold: false, first, last, n };
+    } else {
+      clear = 0;
+      first ||= rule;
+      last = rule;
+    }
+    if (n >= reads) return { hold: true, first, last, n };
+    await sleep(gapMs);
+  }
+}
+// Which reader holds the keystroke: "verdict" (detectState reads Needs input),
+// "parse" (the parse guard) or "hint" (a hint row) — for the log line of a
+// held Enter, which names the rule and never the screen.
+export function claudeDialogHoldRule(lines, opts = {}) {
   const snap = detectState(lines);
-  if (snap.state === "blocked" && snap.blockReason === "Needs input") return "Needs input";
-  return parseGuard(lines, opts.pasted) || hintGuard(lines, opts.pasted) ? "Needs input" : null;
+  if (snap.state === "blocked" && snap.blockReason === "Needs input") return "verdict";
+  if (parseGuard(lines, opts.pasted)) return "parse";
+  return hintGuard(lines, opts.pasted) ? "hint" : null;
 }
 // The box exactly as the paste wrote it (spacing aside — claude wraps it and
 // indents its continuation rows): every row from the ❯ row to the closing rule.
@@ -1170,11 +1198,15 @@ function staleIndicator(above, hasPrompt) {
 // The input box's rules: a row of ─ / ━ only, or one carrying a label
 // ("──── refactor-auth ────…", the session's name on the top border).
 const RULE_ROW_RE = /^[─━]+$/;
+// "──── name ─": a run of dashes, the label between single spaces, one dash.
+const NAMED_RULE_RE = /^[─━]{2,} \S(?:.*\S)? [─━]$/;
 const RULE_CH = (c) => c === "─" || c === "━";
 function isRuleRow(trimmed) {
   if (RULE_ROW_RE.test(trimmed)) return true;
   const n = trimmed.length;
-  return n >= 6 && RULE_CH(trimmed[0]) && RULE_CH(trimmed[1]) && RULE_CH(trimmed[n - 1]) && RULE_CH(trimmed[n - 2]);
+  // A named session's border ends " <name> ─": one dash after the label.
+  if (n >= 6 && RULE_CH(trimmed[0]) && RULE_CH(trimmed[1]) && RULE_CH(trimmed[n - 1]) && RULE_CH(trimmed[n - 2])) return true;
+  return NAMED_RULE_RE.test(trimmed);
 }
 const PROMPT_ROW = (t) => t.startsWith("❯") && !/^❯\s+\d+\./.test(t);
 // The composer row inside the box: claude's ❯, or "!" in its bash mode.

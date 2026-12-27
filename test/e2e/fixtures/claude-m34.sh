@@ -20,6 +20,11 @@
 # spaces, a pasted newline starts a new indented row), a rule, and the bypass-
 # permissions footer ("shift+tab to cycle"); bracketed paste is on, Enter
 # outside a paste logs SUBMIT=<the box's text, base64> and empties the box.
+# "named" is that box as claude draws it for a NAMED session: the top border
+# ends " refactor-auth ─" and, while the box holds more than one line, the
+# statusline row ends "ctrl+g to edit in Vim". "flash" is the box, but the end
+# of a paste draws the Bash dialog's screen for FLASH_S (1.2) seconds first —
+# a frame that reads as a dialog and is gone on a later read.
 if [ -z "$HADRON_FIX_REEXEC" ]; then HADRON_FIX_REEXEC=1 exec -a claude bash "$0" "$@"; fi
 LOG="$1"
 log() { printf '%q\n' "$1" >> "$LOG"; }
@@ -85,7 +90,10 @@ answered() { # a digit, Enter or Escape took the dialog
 RULE='──────────────────────────────────────────────────────────────────────'
 BUF=""; INPASTE=0
 composer() { MODE=composer; fresh
+  if [ "$NAMED" = 1 ]; then printf '%s refactor-auth \xe2\x94\x80\n' '────────────────────────────────────────────────────────────'
+  else
   printf '%s\n' '──────────────────────────────────────────────────────────────────────'
+  fi
   local first=1 line rest
   while IFS= read -r line; do
     rest="$line"
@@ -95,17 +103,23 @@ composer() { MODE=composer; fresh
     done
   done <<< "$BUF"
   printf '%s\n' '──────────────────────────────────────────────────────────────────────'
+  if [ "$NAMED" = 1 ]; then
+    case "$BUF" in *$'\n'*) printf '  \xe2\x97\x8f Opus \xc2\xb7 main \xc2\xb7 58%%                              ctrl+g to edit in Vim\n';; *) printf '  \xe2\x97\x8f Opus \xc2\xb7 main \xc2\xb7 58%%\n';; esac
+  fi
   printf '  \xe2\x8f\xb5\xe2\x8f\xb5 bypass permissions on (shift+tab to cycle)\n'
   printf '\e[?2004h'
 }
-case "$2" in idle) idle;; trust) dialog_trust;; composer) composer;; *) dialog_bash;; esac
+NAMED=0; FLASH=0
+case "$2" in idle) idle;; trust) dialog_trust;; composer) composer;; named) NAMED=1; composer;; flash) FLASH=1; composer;; *) dialog_bash;; esac
 while [ "$MODE" = composer ] && IFS= read -rsN1 ch; do
   case "$ch" in
     $'\e')
       rest=""; IFS= read -rsN5 -t 0.2 rest
       case "$rest" in
         "[200~") INPASTE=1;;
-        "[201~") INPASTE=0; composer;;
+        "[201~") INPASTE=0
+          if [ "$FLASH" = 1 ]; then dialog_bash; MODE=composer; sleep "${FLASH_S:-1.2}"; fi
+          composer;;
         *) log "ESC$rest";;
       esac;;
     $'\r'|$'\n')

@@ -22,7 +22,7 @@ import { fileURLToPath } from "url";
 import { createServer } from "net";
 import { parseDialog, DIALOG_MAX_BODY_LINES, DIALOG_MAX_LINE } from "../../server/dialog.js";
 import { findComposer, liveDialog, editorChromeRows } from "../../server/composer.js";
-import { detectState, claudeDialogHold } from "../../server/state-detector.js";
+import { detectState, claudeDialogHold, enterHoldReads } from "../../server/state-detector.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..");
@@ -324,6 +324,7 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
     return !s.dialog && d === null && (h === null || !!parseDialog(L, { draft: true })); // the hold beyond the verdict is the parse guard's
   };
   const quoted = ["● The captured menu looks like this:", "  ❯ 1. Yes", "    2. No", "  Esc to cancel"];
+  const LBL = "─".repeat(60) + " refactor-auth ─";
   const cases = [
     // [name, lines, state, substatus | null, options | undefined]
     // every case is read alone and under an earlier exchange (PAD)
@@ -356,6 +357,12 @@ console.log("1c. verdict, card and keystroke gates (reviews 2026-12-25)");
     ["nano on claude's prompt file, the name on its top row", ["  GNU nano 8.4       /tmp/claude-prompt-deadbeef.md", "", "Please check the deployment configuration.", "", "", "^G Help       ^O Write Out    ^W Where Is", "^X Exit       ^R Read File    ^\\ Replace"], "blocked", null],
     ["vi on claude's prompt file whose text has a ❯ line", ["❯ check the deployment", "please look at it", "~", "~", "\"/tmp/claude-prompt-deadbeef.md\" 2L, 40B"], "blocked", null],
     ["a quoted menu above a drawn, empty box", ["● The captured menu looks like this:", "  ❯ 1. Yes", "    2. No", "  Esc to cancel", "✻ Worked for 4s · done 6:01 PM", R, "❯ ", R], null, null, undefined, false, "free"],
+    // prod 2026-12-27: a `hadron message` pasted into the box of a NAMED session — the top border ends
+    // "─ <name> ─" (one dash after the label) and claude adds "ctrl+g to edit in Vim" to the statusline
+    // row while the box holds a multi-line draft. Read as a select dialog: the Enter was held (409).
+    ["a multi-line paste in a named session's box, \"ctrl+g to edit in Vim\" on the statusline", ["● Done.", "", "✻ Sautéed for 14s · done 7:22 AM", "", LBL, "❯ [hadron message from Build Bot (build-bot)]", "  请把入口改回原来的地址，改完以后回我一句，", "  并且告诉另一位同事。", R, "  Opus 5.6  |  ctx [█████░░░░░] 54% (200k)  |  $1.6372" + " ".repeat(30) + "ctrl+g to edit in Vim", "  ⏵⏵ auto mode on (shift+tab to cycle)"], null, null, undefined, false, "free"],
+    ["an empty box in a named session", ["● Done.", "", "✻ Sautéed for 14s · done 7:22 AM", "", LBL, "❯ ", R, "  Opus 5.6  |  ctx 54%" + " ".repeat(30) + "/rc", "  ⏵⏵ auto mode on (shift+tab to cycle)"], null, null, undefined, false, "free"],
+    ["a picker under \"❯ /model\" in a named session's box", [LBL, "❯ /model", R, "❯ 1. Red", "  2. Green", "  3. Blue", "  Enter to confirm · Esc to cancel"], "blocked", null, 3],
   ];
   for (const [name, L0, state, sub, nopts, bare, free] of cases) for (const [tag, L] of [["", L0], ...(bare ? [] : [[" (under an earlier exchange)", [...PAD, ...L0]]])]) {
     const s = detectState(L);
@@ -641,6 +648,8 @@ const LOG_TRUST = join(T, "claude-trust-keys.log");     // autostart into a fold
 const LOG_STUCK = join(T, "claude-stuck-keys.log");     // autostart into a folder-trust screen, never answered
 const LOG_COMP = join(T, "claude-composer-keys.log");   // claude's input box under the bypass-permissions footer
 const LOG_NK = join(T, "claude-nokind-keys.log");       // a launcher with no kind whose pane runs claude (tasks are lower case: the fixture's capitals are its commands)
+const LOG_NAMED = join(T, "claude-named-keys.log");     // a named session's box: labelled top border, "ctrl+g to edit in Vim"
+const LOG_FLASH = join(T, "claude-flash-keys.log");     // a dialog-looking frame for 1.2 s after each paste
 const LOG_RE1 = join(T, "claude-re1-keys.log");         // spawn → force delete → spawn the same id: the first
 const LOG_RE2 = join(T, "claude-re2-keys.log");         // …and the second claude
 const WS_NAME = WS.split("/").pop().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -657,6 +666,8 @@ writeFileSync(join(WS, ".hadron", "config.json"), JSON.stringify({
     "cc-trust": { argv: [FIXTURE, LOG_TRUST, "trust"], kind: "claude" },
     "cc-stuck": { argv: [FIXTURE, LOG_STUCK, "trust"], kind: "claude" },
     "cc-comp": { argv: [FIXTURE, LOG_COMP, "composer"], kind: "claude" },
+    "cc-named": { argv: [FIXTURE, LOG_NAMED, "named"], kind: "claude" },
+    "cc-flash": { argv: [FIXTURE, LOG_FLASH, "flash"], kind: "claude" },
     "cc-nokind": { argv: [FIXTURE, LOG_NK, "trust"] },
     "cc-re1": { argv: [FIXTURE, LOG_RE1, "trust"], kind: "claude" },
     "cc-re2": { argv: [FIXTURE, LOG_RE2, "trust"], kind: "claude" },
@@ -715,6 +726,25 @@ const dialogUp = (id, pred = () => true) => until(async () => { const s = await 
 const idleAgain = (id) => until(async () => { const s = await listed(id); return s?.state === "idle" && !s.dialog; }, 12000);
 
 async function main() {
+  // The reads between a paste and its Enter (enterHoldReads): D = a read that
+  // holds, C = a clear read. No real waiting: sleep is a no-op.
+  {
+    const run = async (seq) => { let i = 0; const r = await enterHoldReads(async () => (seq[i++] === "D" ? "verdict" : null), { reads: 5, gapMs: 1, sleep: async () => {} }); return { ...r, used: i }; };
+    let r = await run("C");
+    ok(!r.hold && r.n === 1 && r.used === 1 && !r.first, "enter reads: a clear first read sends at once, one read");
+    r = await run("DCC");
+    ok(!r.hold && r.n === 3 && r.first === "verdict", "enter reads: held, then two clear reads in a row → Enter on read 3");
+    r = await run("DCDDD");
+    ok(r.hold && r.n === 5, "enter reads: a dialog, ONE clear frame, the dialog again → Enter never sent");
+    r = await run("DCDCD");
+    ok(r.hold && r.n === 5, "enter reads: clear frames that never come twice in a row → held");
+    r = await run("DDDCC");
+    ok(!r.hold && r.n === 5, "enter reads: two clear reads at the end of the budget → Enter");
+    r = await run("DDDDC");
+    ok(r.hold && r.n === 5, "enter reads: one clear read as the last of the budget → held");
+    r = await run("DDDDD");
+    ok(r.hold && r.n === 5 && r.last === "verdict", "enter reads: a dialog that stays → held after 5 reads");
+  }
   bootServer();
   await waitForServer();
   TOKEN = readFileSync(join(WS, ".hadron", "token"), "utf-8").trim();
@@ -898,14 +928,21 @@ async function main() {
     const cliEnv = { ...process.env, HADRON_PORT: String(PORT), HADRON_TOKEN: TOKEN };
     delete cliEnv.TMUX; delete cliEnv.TMUX_PANE;
     let out = "", code = 0;
-    try { execFileSync("node", [join(REPO, "bin", "hadron.js"), "message", id, "hello world", "--raw"], { env: cliEnv, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }); }
+    try { out = execFileSync("node", [join(REPO, "bin", "hadron.js"), "message", id, "queued by the cli", "--raw"], { env: cliEnv, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }); }
     catch (e) { code = e.status; out = String(e.stderr || "") + String(e.stdout || ""); }
-    ok(code === 1 && /→ 409: agent is showing a dialog \(Needs input\) — not sent/.test(out), `\`hadron message\` exits 1 and says why (${code}: ${out.trim().slice(0, 140)})`);
+    ok(code === 0 && /^queued for .*nothing was typed/.test(out.trim()), `\`hadron message\` with a dialog up: queued, exit 0 (${code}: ${out.trim().slice(0, 160)})`);
   }
-  await sleep(400);
-  ok(keysLog().length === n0, `…still nothing typed after POST, force and the CLI (${keysLog().slice(n0).join(",")})`);
+  await sleep(2500);
+  ok(keysLog().length === n0, `…still nothing typed after POST, force and the CLI — two dispatcher ticks later (${keysLog().slice(n0).join(",")})`);
   ok(d.key === (await listed(id)).dialog?.key && (await listed(id)).state === "blocked", "the dialog is still up, unanswered");
-  await press(id, "4"); await idleAgain(id); n0 = keysLog().length;
+  ok(((await listed(id)).outbox || []).filter((e) => e.state === "queued").length === 1, "the CLI's message is one queued outbox entry");
+  await press(id, "4");
+  // the answer ("4"), then the queued message by itself — once, with its Enter
+  const sinceAnswer = () => keysLog().slice(n0 + 1);
+  ok(await until(() => sinceAnswer().at(-1) === "ENTER" && typedText(sinceAnswer().slice(0, -1)) === "queued by the cli", 15000), `the dialog answered → the queued message is typed and submitted with no one's Enter (${typedText(sinceAnswer())})`);
+  await sleep(2500);
+  ok(sinceAnswer().filter((k) => k === "ENTER").length === 1 && typedText(sinceAnswer().slice(0, -1)) === "queued by the cli", `…exactly once (${typedText(sinceAnswer())})`);
+  await idleAgain(id); n0 = keysLog().length;
   m = await api("POST", `/api/sessions/${id}/message`, { text: "hello world" });
   ok(m.status === 200 && m.json.ok, `once the dialog is gone the same message is delivered (${m.status})`);
   ok(await until(() => keysLog().at(-1) === "ENTER" && typedText(keysLog().slice(n0, -1)) === "hello world", 4000), `claude got "hello world" + Enter (${typedText(keysLog().slice(n0, -1))})`);
@@ -1014,6 +1051,65 @@ async function main() {
     const n0 = submits().length;
     const r = await api("POST", `/api/sessions/${cid}/message`, { text: "x", requestId: "comp-now", when: "now" });
     ok(r.status === 200 && await until(() => submits().length === n0 + 1, 4000), `when:"now" at the box → handed and submitted (${r.status})`);
+  }
+
+  console.log("\n13b. a named session's box (labelled top border, ctrl+g hint on the statusline) gets its Enter; a dialog-looking frame that clears is re-read");
+  {
+    const mk = async (name, launcher) => {
+      const r = await api("POST", "/api/sessions", { name, cwd: join(WS, "a1"), launchCommand: launcher, group: "Workers", autostart: true });
+      const aid = r.json.id;
+      tmuxSafe(["resize-window", "-t", paneOf(aid), "-x", "130", "-y", "40"]);
+      await until(() => paneCmd(aid) === "claude", 15000);
+      return (await until(async () => (await listed(aid))?.state === "idle", 12000)) ? aid : null;
+    };
+    const subs = (file) => keysLog(file).filter((t) => t.startsWith("SUBMIT=")).map((t) => Buffer.from(t.slice(7), "base64").toString("utf-8"));
+    const cli = (aid, text) => {
+      let code = 0, out = "";
+      try { out = execFileSync("node", [join(REPO, "bin", "hadron.js"), "message", aid, text, "--raw"], { env: cliIn, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }); }
+      catch (e) { code = e.status; out = String(e.stderr || "") + String(e.stdout || ""); }
+      return { code, out: out.trim().slice(0, 160) };
+    };
+    const nid = await mk("dl-named", "cc-named");
+    ok(!!nid, "a claude whose box is a named session's reads idle");
+    const brief = "please pick this up:\n- the phone build is at /tmp/app.apk\n- version 0.1.4\nthanks";
+    const logAt = serverLog.length;
+    for (const via of ["cli", "legacy", "outbox"]) {
+      await until(async () => (await listed(nid))?.state === "idle", 8000);
+      const n0 = subs(LOG_NAMED).length;
+      let r;
+      if (via === "cli") { const c = cli(nid, brief); r = { status: c.code === 0 && /^(delivered|queued for)/.test(c.out) ? 200 : 409, json: { error: c.out } }; }
+      else if (via === "legacy") r = await api("POST", `/api/sessions/${nid}/message`, { text: brief });
+      else r = await api("POST", `/api/sessions/${nid}/message`, { text: brief, requestId: "named-1", when: "auto" });
+      await until(() => subs(LOG_NAMED).length > n0, 12000);
+      await sleep(400);
+      ok(r.status === 200 && subs(LOG_NAMED).length === n0 + 1 && subs(LOG_NAMED)[n0] === brief, `a multi-line message via ${via}: delivered with its Enter, once (${r.status} ${r.json?.error || r.json?.entry?.state || ""})`);
+    }
+    {
+      const s = await listed(nid);
+      ok(s.state !== "blocked" && !s.dialog, `…and the agent never reads blocked over it (${s.state})`);
+      ok(!/Enter not sent|read as a dialog/.test(serverLog.slice(logAt)), "no hold and no re-read was needed");
+    }
+    const fid = await mk("dl-flash", "cc-flash");
+    ok(!!fid, "a claude that shows a dialog-looking frame for 1.2 s after a paste reads idle");
+    for (const via of ["legacy", "outbox"]) {
+      await until(async () => (await listed(fid))?.state === "idle", 8000);
+      const n0 = subs(LOG_FLASH).length, at = serverLog.length, text = `after the flash, ${via}`;
+      const r = await api("POST", `/api/sessions/${fid}/message`, via === "outbox" ? { text, requestId: "flash-1", when: "now" } : { text });
+      await sleep(600);
+      ok(r.status === 200 && subs(LOG_FLASH).length === n0 + 1 && subs(LOG_FLASH)[n0] === text, `via ${via}: the frame cleared on a later read → Enter sent, submitted once (${r.status} ${r.json?.error || ""})`);
+      ok(/\[message\] \S+: the screen read as a dialog \((verdict|parse|hint)\) after the paste and read clear twice in a row by read \d — Enter sent/.test(serverLog.slice(at)), "…and server.log names the rule and the read, not the screen");
+      ok(!serverLog.slice(at).includes("Do you want to proceed"), "…no screen text in the log");
+    }
+    {
+      // The CLI: delivered at once, or queued while the detector still reads the
+      // frame — either way submitted once with nobody's Enter.
+      await until(async () => (await listed(fid))?.state === "idle", 8000);
+      const n0 = subs(LOG_FLASH).length, text = "after the flash, cli";
+      const c = cli(fid, text);
+      await until(() => subs(LOG_FLASH).length > n0, 15000);
+      await sleep(2500);
+      ok(c.code === 0 && /^(delivered|queued for)/.test(c.out) && subs(LOG_FLASH).length === n0 + 1 && subs(LOG_FLASH)[n0] === text, `via cli: exit 0 and submitted once with no manual Enter (${c.code} ${c.out.slice(0, 40)})`);
+    }
   }
 
   console.log("\n14. autostart: a kind-less launcher running claude waits for the prompt; pending until typed; a respawned id never gets the old task");

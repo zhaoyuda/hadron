@@ -12,8 +12,9 @@
 // keystroke gate's parse guard reads them — state-detector.js claudeDialogHold).
 import { HUD_RE } from "./dialog.js";
 
-// A rule row: a pure run of ─, or one carrying a label ("──── name ────").
-const RULE_RE = /^(?:─{8,}|─{2,} \S.* ─{2,})$/;
+// A rule row: a pure run of ─, or one carrying a label ("──── name ────"; a named session's top
+// border ends " name ─", one dash after the label).
+const RULE_RE = /^(?:─{8,}|─{2,} \S.* ─+)$/;
 // Rows under the box's closing rule are claude's footer — the mode line, task
 // rows and the operator's own statusline, which may say anything ("● Opus ·
 // Enter to select a task", "ctrl+g to edit", a lone "~"). They are never read

@@ -7,6 +7,7 @@
  * by asking the SERVER to resolve its tmux session — it never reverse-engineers ids.
  */
 import { execFileSync } from "child_process";
+import { randomUUID } from "crypto";
 import { readFileSync, existsSync, writeSync, statSync, readdirSync } from "fs";
 import { homedir } from "os";
 import { join, dirname } from "path";
@@ -113,7 +114,7 @@ async function api(method, path, body, { tolerate = [] } = {}) {
   try { json = text ? JSON.parse(text) : null; } catch { json = text; }
   if (!res.ok) {
     const detail = json && json.error ? json.error : res.statusText;
-    if (tolerate.includes(res.status)) return { status: res.status, error: detail };
+    if (tolerate.includes(res.status)) return { status: res.status, error: detail, body: json };
     if (res.status === 401 && !TOKEN) die(`${method} ${path} → 401: no Hadron token found (.hadron/token or HADRON_TOKEN). Are you inside a Hadron workspace?`);
     die(`${method} ${path} → ${res.status}: ${detail}`);
   }
@@ -545,8 +546,43 @@ async function main() {
       }
       // force: paste even when the pane is a bare shell (default: the server
       // refuses — a shell would execute the text and the message would be lost).
-      const out = await api("POST", `/api/sessions/${agent.id}/message`, { text, enter: !flags["no-enter"], force: !!flags.force });
-      console.log(`delivered ${out.bytes} bytes${flags["no-enter"] ? " (no Enter)" : ""}`);
+      const path = `/api/sessions/${agent.id}/message`;
+      const legacy = async () => {
+        const out = await api("POST", path, { text, enter: !flags["no-enter"], force: !!flags.force });
+        console.log(`delivered ${out.bytes} bytes${flags["no-enter"] ? " (no Enter)" : ""}`);
+      };
+      // --no-enter stages the text and --force pastes into a shell: both are a
+      // plain paste. Every other message is an outbox entry on the agent's
+      // record: delivered now when the screen takes it, else queued and sent by
+      // the server once the agent is back at its prompt (a dialog answered, a
+      // block over) — never left in the input box for someone's Enter.
+      if (flags["no-enter"] || flags.force) { await legacy(); break; }
+      const requestId = `cli-${randomUUID()}`;
+      const out = await api("POST", path, { text, requestId, when: "auto", ifShell: "refuse", conversation: "any" }, { tolerate: [400, 409, 429] });
+      if (out.status === 429) die(`not sent to ${agent.name} (${agent.id}): ${out.error} — nothing was typed or queued`);
+      // Text the outbox does not take (control characters, over its size cap)
+      // goes the plain way, with that path's own checks.
+      if (out.status === 400) {
+        if (!/^text (over|has control)/.test(out.error || "")) die(`${agent.name} (${agent.id}): ${out.error}`);
+        await legacy();
+        break;
+      }
+      if (out.status === 409) {
+        const state = out.body?.entry?.state;
+        // Refused before anything was typed (the pane is at a shell prompt):
+        // the entry is taken off the record, the sender decides what to do.
+        if (state === "failed") {
+          await api("DELETE", `/api/sessions/${agent.id}/outbox/${requestId}`, undefined, { tolerate: [404, 409] });
+          die(`not delivered to ${agent.name} (${agent.id}): ${out.error}`);
+        }
+        die(`${agent.name} (${agent.id}): ${out.error}${state === "uncertain" ? " — do not send it again before checking the agent" : ""}`);
+      }
+      if (out.queued) {
+        const why = typeof out.error === "string" ? out.error.replace(/ — nothing was typed.*$/, "") : null;
+        console.log(`queued for ${agent.name} (${agent.id})${why ? ` — ${why}` : ""}; nothing was typed, Hadron sends it when the agent is back at its prompt (no need to send it again)`);
+        break;
+      }
+      console.log(`delivered ${out.bytes} bytes`);
       break;
     }
     case "pin":
@@ -1329,8 +1365,10 @@ Commands:
                                            a hadron agent session, the text is prefixed with a
                                            sender-attribution line (--raw suppresses it).
                                            Refused when the agent's pane is a bare shell
-                                           (agent exited) — --force pastes anyway — and
-                                           while it shows a dialog (never typed into one)
+                                           (agent exited) — --force pastes anyway. Never typed
+                                           into a dialog: while one is up the message is queued
+                                           on the agent ("queued …", exit 0) and Hadron sends it
+                                           once the agent is back at its prompt — do not resend
   hadron send <name|id> "keys"             low-level: type raw keys + Enter into a pane, unconditionally —
                                            into a dialog they are its answer; use \`hadron message\` for messages
 

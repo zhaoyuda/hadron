@@ -318,7 +318,8 @@ npm test
 #                            /m/manifest.webmanifest is open, no-cache, the same allowlisted fields with id/start_url/scope "/m",
 #                            named "Hadron — <workspace>", never the token, and the page links it)
 #   + test-annotations.js / test-message.js / test-upload.js (v0.8 surfaces; message to a
-#                            bare-shell pane is refused 409 unless force — no paste into zsh; an annotation on a file
+#                            bare-shell pane is refused 409 unless force — no paste into zsh, and `hadron message` without --force
+#                            exits 1 with that reason, nothing queued (ifShell "refuse"); an annotation on a file
 #                            outside the workspace is 403 until the file is pinned, then scope external, stored absolute;
 #                            test-upload: a non-image file is taken only with an X-Upload-Ext header (octet-stream, pdf or
 #                            text/* body; the extension from an allowlist — txt md csv json log pdf zip py ipynb sh sql yaml
@@ -970,9 +971,25 @@ npm test
 #                            options and its hint row is held); so it never holds less than
 #                            a5d73e2's bare parseDialog check, a quoted menu that check held included; an API-error block is
 #                            no dialog), force included (force = paste into a bare
-#                            shell, never answer a dialog), `hadron message` exits 1, the same message goes once the dialog
-#                            is answered; the screen is read again between the paste and the Enter — a dialog that came up
-#                            in between gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`; claude's input
+#                            shell, never answer a dialog), `hadron message` (an outbox entry: requestId cli-<uuid>, when auto,
+#                            ifShell "refuse" — a pane at a shell prompt is refused 409 before anything is queued; --no-enter /
+#                            --force keep the legacy path) prints "queued for …; nothing was typed" and exits 0, nothing in the
+#                            pane, and the dispatcher types and submits it once the dialog is answered — once; the screen is
+#                            read again between the paste and the Enter (claudeEnterHold over state-detector enterHoldReads: a
+#                            clear first read sends at once; after a read that is a dialog, up to 5 reads 600 ms apart, and
+#                            Enter goes only after TWO clear reads in a row — one clear frame between two frames of a dialog
+#                            never lets it in (unit: D C D D D, D C D C D, D D D D C held; D C C, D D D C C sent) — logged
+#                            "[message] <tmux>: the screen read as a dialog (verdict|parse|hint) after the paste and read clear
+#                            twice in a row by read N — Enter sent" / "Enter not sent — … did not read clear twice in a row
+#                            within N reads"; the rule and the read, never the screen; a `hadron message` entry carries
+#                            conversation "any": no conversation stamp, a /clear before delivery does not make it stale) — a dialog that came
+#                            up in between and stays gets no Enter: legacy 409 {pasted:true}, an outbox entry `uncertain`;
+#                            13b: a NAMED session's box (top border "──── <name> ─", one dash after the label — composer.js
+#                            RULE_RE / state-detector isRuleRow) holding a multi-line paste, with "ctrl+g to edit in Vim" on its
+#                            statusline row, is the composer: the message via cli, legacy and outbox is submitted once each, the
+#                            agent never reads blocked, no re-read needed (prod 2026-12-27: such a box read "Needs input", the
+#                            Enter was held and a human pressed it; fixture claude-m34.sh modes `named` / `flash`); a
+#                            dialog-looking frame drawn for 1.2 s after the paste is re-read and gets its Enter; claude's input
 #                            box is never a dialog (server/composer.js findComposer: a column-0 ❯ row under a ──── rule —
 #                            or two rows under it when the row between is the short rest of that rule wrapped —, its
 #                            two-space continuation rows (a frame whose top rule closes a box of its own ❯ row is what that

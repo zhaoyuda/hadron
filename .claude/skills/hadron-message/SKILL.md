@@ -14,6 +14,16 @@ hadron message <agent-id> "Your prompt here."
 That delivers the text into the target's input box *and presses Enter*, so the agent
 actually starts working. Find the id with `hadron ls`.
 
+The message goes through the target's outbox. Two answers mean success (exit 0):
+
+- `delivered N bytes to …` — typed and submitted.
+- `queued for … ; nothing was typed, Hadron sends it …` — the target is answering a dialog
+  or is blocked. Hadron types and submits it once the agent is back at its prompt.
+  **Do not send it again** and do not press Enter for it.
+  This holds for every agent program (claude, cursor, codex, Pi). A message queued behind
+  earlier queued messages goes after them, in order. It is for the agent, not for the
+  conversation on its screen: a `/clear` before delivery does not drop it.
+
 ## Do not hand-roll tmux
 
 `tmux send-keys` looks like it would work and is the single most common way this goes
@@ -51,6 +61,12 @@ through argv or a shell.
 | `--no-enter` | Deliver without submitting — leaves the text sitting in the input box. Only for staging something a human will review and send. |
 
 ## Failure modes
+
+- **`…: the text was pasted but Enter was not sent … — do not send it again before checking
+  the agent` (exit 1)** — a dialog came up between the paste and the Enter and stayed. The
+  text is in the target's input box; look at the agent before doing anything else.
+- **`not delivered to …: … its pane is at a <shell> prompt` (exit 1)** — the agent's program
+  is not running; nothing was typed and nothing is queued.
 
 - **`agent tmux session … is not running` (409)** — the agent exists but isn't started.
   Start it from the dashboard, or spawn with `--start` (see the **hadron-spawn** skill).

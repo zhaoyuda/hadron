@@ -11,7 +11,7 @@ import { connect as netConnect } from "net";
 import { networkInterfaces, hostname, tmpdir, homedir } from "os";
 import { URL } from "url";
 import { randomBytes, createHash, createHmac, timingSafeEqual } from "crypto";
-import { StateDetector, detectState, staleLabel, claudeDialogHold, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend, retryBannerLine, paneProgramOf } from "./state-detector.js";
+import { StateDetector, detectState, staleLabel, claudeDialogHold, claudeDialogHoldRule, enterHoldReads, isShellCmd, POLL_INTERVAL_MS, raiseAttention, ackByTurn, setProbeObserver, CURSOR_UNKNOWN_POLLS, isScreenBackend, retryBannerLine, paneProgramOf } from "./state-detector.js";
 import { probeClaudeCaps, RuntimeTracker, performResume, BOOT, isClaudeCmd, decideResume, verifyAdoption, UUID_RE, PINNED_CONFIDENCE, sessionFileExists, claudeProjectDir } from "./resume.js";
 import { randomUUID } from "crypto";
 import { loadAgents, loadAgent, saveAgent, saveAgentLocked, archiveAgent, deleteAgent, initWorkspace, getWorkspaceDir, appendAgentField, removeAgentArtifact, isSelfWrite, readWorkspaceConfig, updateWorkspaceConfig, workspaceConfigProblem } from "./agent-store.js";
@@ -2911,12 +2911,25 @@ app.post("/api/sessions/:id/message", async (req, res) => {
     if (!outboxMakeRoom(s.outbox)) return res.status(429).json({ error: `outbox full (${OUTBOX_MAX} entries) — cancel or dismiss some first` });
     const entry = v.entry;
     const curConv = currentConversationId(s);
-    if (curConv) entry.conversationId = curConv;
+    // `conversation: "any"` (`hadron message`): written for the agent, not for
+    // the conversation on its screen — a /clear before delivery does not strand it.
+    if (curConv && req.body.conversation !== "any") entry.conversationId = curConv;
     // Anything still queued ahead of it (a held dialog, a model pick waiting
     // for the prompt) goes first: the new entry queues behind it.
     const ahead = outboxHeldBehind(s, entry, s.outbox, (e) => outboxEntryStale(e, curConv));
     s.outbox.push(entry);
     if (handoffWaiting(s) || when !== "now" && (ahead || !outboxEntryReady(s, monitors.get(s.id)?.verdictSeen, entry) || (entry.idleOnly && (outboxRecentlyHanded(s.outbox) || staleSettled(s.id))))) {
+      // `hadron message` asks for this: a sender that will not look again is
+      // not told "queued" for a pane at a shell prompt (the agent's program
+      // exited) — refused now, nothing on the record. A handoff's peer is
+      // exempt: its program is still starting.
+      if (req.body.ifShell === "refuse" && !handoffWaiting(s)) {
+        let shell = null; try { shell = paneShellCheck(tmuxSessionName(id))(); } catch { /* unreadable pane: queued, the dispatcher decides */ }
+        if (shell) {
+          s.outbox.splice(s.outbox.indexOf(entry), 1);
+          return res.status(409).json({ error: `agent is not running — its pane is at a ${shell} prompt (pass force to paste into the shell anyway)`, shell });
+        }
+      }
       // Not persisted = not queued: a 500 must not be followed by a delivery.
       try { await saveAgentLocked(s); } catch (e) {
         s.outbox.splice(s.outbox.indexOf(entry), 1);
@@ -3427,10 +3440,28 @@ async function claudePaneHold(tmuxName) {
 // it, is that text ("1. fix …", a quoted menu), no hold; detectState never
 // reads the composer's rows as a dialog (server/composer.js).
 // A capture that fails throws: deliverToPane reports it as its own error.
+// One read is one frame: claude redraws its box and footer while it takes a
+// paste in, and a frame in between can read like a dialog. A first read that
+// shows no dialog sends Enter. After a held read the screen is read again,
+// ENTER_HOLD_GAP_MS apart, up to ENTER_HOLD_READS reads in all, and Enter goes
+// only after TWO clear reads in a row (no dialog, the box holding exactly the
+// paste): one clear frame between two frames of a real dialog never lets
+// Enter in. A dialog that stays keeps the hold. The log names the pane and
+// the rule that held, never the screen.
+const ENTER_HOLD_READS = 5;
+const ENTER_HOLD_GAP_MS = 600;
 async function claudeEnterHold(tmuxName, pasted = "") {
-  const lines = (await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n");
-  const hold = claudeDialogHold(lines, { pasted });
-  return hold ? `agent is showing a dialog (${hold})` : null;
+  const r = await enterHoldReads(
+    async () => claudeDialogHoldRule((await tmuxAsync(["capture-pane", "-t", tmuxName, "-p"], { timeout: 2000 })).split("\n"), { pasted }),
+    { reads: ENTER_HOLD_READS, gapMs: ENTER_HOLD_GAP_MS },
+  );
+  if (!r.first) return null;
+  if (!r.hold) {
+    console.log(`[message] ${tmuxName}: the screen read as a dialog (${r.first}) after the paste and read clear twice in a row by read ${r.n} — Enter sent`);
+    return null;
+  }
+  console.log(`[message] ${tmuxName}: Enter not sent — the screen read as a dialog (${r.last}${r.last === r.first ? "" : `, first ${r.first}`}) and did not read clear twice in a row within ${r.n} reads over ${((r.n - 1) * ENTER_HOLD_GAP_MS / 1000).toFixed(1)} s`);
+  return "agent is showing a dialog (Needs input)";
 }
 // Test hook: a pasted text containing this marker finds the step after the
 // paste failing — the pre-Enter capture where there is one, else the Enter.
